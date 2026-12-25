@@ -1,0 +1,16 @@
+# LEAN_NAT_MAX_SIZE=unset Lean (version 4.37.0, x86_64-unknown-linux-gnu, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d, Release)
+let-name-99	aa07fd148423563e	1	parse	uncaught exception: Name not found 99 
+let-name-good	3259112f40c2f149	0	none	Lean default kernel accepts the solution 
+level-identity-us2-type0	98616babf02fddad	0	none	Lean default kernel accepts the solution 
+level-identity-us2-type1	ee19818cb7599239	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) declaration type mismatch,
+level-identity-us6-type0	30ed322fabd3b1d7	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) declaration type mismatch,
+level-identity-us6-type1	86c3a68340cf3fb7	0	none	Lean default kernel accepts the solution 
+list-block-indices-12	d8d09f7696bb8eb1	0	none	Lean default kernel accepts the solution 
+list-block	847f2e4d81428957	0	none	Lean default kernel accepts the solution 
+nat-add-redefined-p1	f1e45a5bf48cff5f	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'test': (kernel) declaration type mismat
+nat-add-redefined-p3	46d0df075be667d7	0	none	Lean default kernel accepts the solution 
+order-later	ce26577b05f90a8f	0	none	Lean default kernel accepts the solution 
+order-missing	483075615a60d3bd	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'x': (kernel) unknown constant 'A' 
+order-self	f840a14a06ae4436	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'A': (kernel) unknown constant 'A' 
+safety-partial	d481aefcca1561df	0	none	Lean default kernel accepts the solution 
+safety-safe	270ab6a8f02909b2	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'x': (kernel) declaration type mismatch,
