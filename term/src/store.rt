@@ -35,6 +35,11 @@ pub struct Store {
     /// For each name, one more than the index of its declaration, or 0.
     pub decl_of: Vec<u32>,
     pub blocks: u32,
+    /// Two tables that a kernel fills once, before it checks, or leaves empty. For each term, a
+    /// hash of its content as that kernel compares it, and 1 if more than one term has it as an
+    /// operand.
+    pub hashes: Vec<u32>,
+    pub shared: Vec<u8>,
 }
 
 const LIMIT: usize = 0xffff_ffff;
@@ -63,6 +68,8 @@ impl Store {
             decls: Vec::new(),
             decl_of: Vec::new(),
             blocks: 0,
+            hashes: Vec::new(),
+            shared: Vec::new(),
         }
     }
 

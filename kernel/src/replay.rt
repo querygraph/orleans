@@ -8,7 +8,7 @@
 //! Not built yet: inductive types, constructors, recursors and the quotient. A file that has one
 //! of them among what is replayed is declined.
 
-use crate::check::{Checker, Env, NEVER, name_text};
+use crate::check::{Checker, Env, NEVER, name_text, prepare};
 use std::time::Instant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -340,7 +340,9 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
 
 /// Replays the file on this many threads. A record is checked in the environment of its place
 /// in the replay, whatever the other threads have done, so the answer is that of one thread.
-pub fn replay(store: &Store, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
+pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
+    prepare(store)?;
+    let store: &Store = store;
     let plan = plan(store);
     let next = AtomicUsize::new(0);
     let stop = AtomicUsize::new(NONE);

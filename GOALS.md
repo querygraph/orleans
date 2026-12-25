@@ -296,10 +296,20 @@ record and a name number above 32 bits.
   - Oracle cases: Lean's verdict on the 14 without an inductive type, and on
     the other four well-formed ones the answer Lean gives, reported as a
     decline because the block isn't checked yet.
-  - **`Lean.ndjson`: every plain declaration that Lean replays passes (of 172,612; unsafe and
-    partial ones are skipped, as Lean skips them), in 85.6 s on one
-    thread and 644 MB** (one run, bench container). Lean's checker takes 234 s
-    there for everything, slean 68 s on one thread, Gruszka 14 s.
+  - **`Lean.ndjson`: every plain declaration that Lean replays passes** (of
+    172,612; unsafe and partial ones are skipped, as Lean skips them), with
+    inductive blocks taken as the file gives them: **about 60 s on one thread,
+    11 s on eight and 9.4 to 11.8 s on sixteen, 1.2 GB** (bench container,
+    a loaded VM, single runs). Lean's checker takes 234 s there for
+    everything, slean 68 s on one thread and 10.5 s on eight, Gruszka 14 s
+    and 1.9 s. Not a comparison yet: the blocks aren't checked.
+  - Threads: a record is checked in the environment of its place in the
+    replay (`Plan`), so jobs are independent; the 512 largest records go
+    first. The store carries the terms' hashes and which terms have two
+    parents, filled once (`prepare`).
+  - Measured on the way: the tables' hash spread badly (65% of the time in
+    one insert; fixed, 84 s to 60 s). Then `look` 19%, `walk` 15%, the
+    traversal memo 13%, the tables' lookups 11%.
   - Not built: `add_inductive` (checking a block and making its recursors,
     `inductive.cpp`), `add_quot`, unsafe and partial definitions; so no file
     with an inductive type is called accepted yet. Then threads.

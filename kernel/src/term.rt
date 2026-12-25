@@ -189,9 +189,11 @@ pub struct Terms {
     base: usize,
     /// How many words the store's list pool has.
     list_base: usize,
-    /// The hashes of the store's terms.
+    /// The hashes of the store's terms, unless the store has them (`prepare`).
     hashes: Vec<u32>,
     made: Vec<Tm>,
+    /// For each term made, how many made terms have it as an operand, up to 2.
+    parents: Vec<u8>,
     lists: Vec<u32>,
     /// The limbs of the literals of 2^64 and more: the store's, then the ones made.
     pool: Vec<u32>,
@@ -213,8 +215,9 @@ impl Terms {
         let mut terms = Terms {
             base: store.nodes.len(),
             list_base: store.lists.len(),
-            hashes: Vec::zeroed(store.nodes.len()),
+            hashes: Vec::new(),
             made: Vec::new(),
+            parents: Vec::new(),
             lists: Vec::new(),
             pool: Vec::new(),
             pool_base: 0,
@@ -236,10 +239,17 @@ impl Terms {
                 terms.big_len.push(limbs.len() as u32);
                 terms.pool.extend_from_slice(&limbs);
             }
-            let t = terms.look(store, k as u32);
-            let h = terms.hash_of(store, levels, t.kind, t.a, t.b, t.c);
-            terms.hashes[k] = h;
             k += 1;
+        }
+        if store.hashes.len() != store.nodes.len() {
+            terms.hashes = Vec::zeroed(store.nodes.len());
+            k = 0;
+            while k < store.nodes.len() {
+                let t = terms.look(store, k as u32);
+                let h = terms.hash_of(store, levels, t.kind, t.a, t.b, t.c);
+                terms.hashes[k] = h;
+                k += 1;
+            }
         }
         terms.pool_base = terms.pool.len();
         terms
@@ -248,6 +258,7 @@ impl Terms {
     /// Takes off every term made since `new` or the last `reset`.
     pub fn reset(&mut self) {
         self.made.truncate(0);
+        self.parents.truncate(0);
         self.lists.truncate(0);
         self.pool.truncate(self.pool_base);
         self.fvars = 0;
@@ -280,7 +291,8 @@ impl Terms {
                 b = self.big_len[i as usize];
             }
         }
-        Tm { kind, a, b, c: node.c, bits, loose: node.head >> expr::LOOSE_SHIFT, hash: self.hashes[at] }
+        let hash = if self.hashes.len() > 0 { self.hashes[at] } else { store.hashes[at] };
+        Tm { kind, a, b, c: node.c, bits, loose: node.head >> expr::LOOSE_SHIFT, hash }
     }
 
     /// The levels of a constant, from its `b`.
@@ -296,9 +308,22 @@ impl Terms {
         }
     }
 
-    pub fn hash_at(&self, id: u32) -> u32 {
+    pub fn hash_at(&self, store: &Store, id: u32) -> u32 {
         let at = id as usize;
-        if at < self.base { self.hashes[at] } else { self.made[at - self.base].hash }
+        if at >= self.base {
+            self.made[at - self.base].hash
+        } else if self.hashes.len() > 0 {
+            self.hashes[at]
+        } else {
+            store.hashes[at]
+        }
+    }
+
+    /// Gives the hashes of the store's terms away, for the store to keep.
+    pub fn take_hashes(&mut self) -> Vec<u32> {
+        let mut out = Vec::new();
+        std::mem::swap(&mut out, &mut self.hashes);
+        out
     }
 
     /// A hash that agrees with `equal`: binders' names and marks aren't in it, and a level is in
@@ -319,11 +344,11 @@ impl Terms {
             }
             h
         } else if kind == APP || kind == LAM || kind == PI {
-            mix(mix(h, self.hash_at(a)), self.hash_at(b))
+            mix(mix(h, self.hash_at(store, a)), self.hash_at(store, b))
         } else if kind == LET {
-            mix(mix(mix(h, self.hash_at(a)), self.hash_at(b)), self.hash_at(c))
+            mix(mix(mix(h, self.hash_at(store, a)), self.hash_at(store, b)), self.hash_at(store, c))
         } else if kind == PROJ {
-            mix(mix(mix(h, a), b), self.hash_at(c))
+            mix(mix(mix(h, a), b), self.hash_at(store, c))
         } else if kind == NAT {
             mix(mix(h, a), b)
         } else if kind == BIGNAT {
@@ -337,7 +362,7 @@ impl Terms {
         } else if kind == STR {
             bytes_hash(h, &store.text[a as usize..(a + b) as usize])
         } else {
-            mix(h, self.hash_at(a))
+            mix(h, self.hash_at(store, a))
         }
     }
 
@@ -346,8 +371,37 @@ impl Terms {
             return Err(Stop::TooMany);
         }
         let hash = self.hash_of(store, levels, kind, a, b, c);
+        // Its operands have one more parent.
+        if kind == APP || kind == LAM || kind == PI || kind == LET || kind == MDATA {
+            self.parent(a);
+        }
+        if kind == APP || kind == LAM || kind == PI || kind == LET {
+            self.parent(b);
+        }
+        if kind == LET || kind == PROJ {
+            self.parent(c);
+        }
         self.made.push(Tm { kind, a, b, c, bits, loose, hash });
+        self.parents.push(0);
         Ok((self.len() - 1) as u32)
+    }
+
+    fn parent(&mut self, of: u32) {
+        let at = of as usize;
+        if at >= self.base && self.parents[at - self.base] < 2 {
+            self.parents[at - self.base] += 1;
+        }
+    }
+
+    /// Whether a traversal can come to the term by two ways: Lean asks whether an object has
+    /// more than one reference, which is no fewer terms. Only such a term's result is kept.
+    fn is_shared(&self, store: &Store, e: u32) -> bool {
+        let at = e as usize;
+        if at >= self.base {
+            self.parents[at - self.base] > 1
+        } else {
+            store.shared.len() == 0 || store.shared[at] != 0
+        }
     }
 
     pub fn bvar(&mut self, store: &Store, levels: &Levels, index: u32) -> Result<u32, Stop> {
@@ -498,8 +552,11 @@ impl Terms {
             return Err(Stop::TooDeep);
         }
         let key = ((i as u64) << 32) | e as u64;
-        if let Some(r) = self.lifts.get(key) {
-            return Ok(r == 1);
+        let shared = self.is_shared(store, e);
+        if shared {
+            if let Some(r) = self.lifts.get(key) {
+                return Ok(r == 1);
+            }
         }
         let r = if t.kind == APP {
             self.occurs(store, t.a, i, depth + 1)? || self.occurs(store, t.b, i, depth + 1)?
@@ -514,7 +571,9 @@ impl Terms {
         } else {
             self.occurs(store, t.a, i, depth + 1)?
         };
-        self.lifts.put(key, if r { 1 } else { 0 });
+        if shared {
+            self.lifts.put(key, if r { 1 } else { 0 });
+        }
         Ok(r)
     }
 
@@ -591,9 +650,12 @@ impl Terms {
             return Err(Stop::TooDeep);
         }
         let key = ((offset as u64) << 32) | e as u64;
-        let known = if op == Op::Lift || op == Op::Lower { self.lifts.get(key) } else { self.memo.get(key) };
-        if let Some(r) = known {
-            return Ok(r);
+        let shared = self.is_shared(store, e);
+        if shared {
+            let known = if op == Op::Lift || op == Op::Lower { self.lifts.get(key) } else { self.memo.get(key) };
+            if let Some(r) = known {
+                return Ok(r);
+            }
         }
         let n = subst.len() as u32;
         let r = if t.kind == BVAR {
@@ -678,10 +740,12 @@ impl Terms {
         } else {
             e
         };
-        if op == Op::Lift || op == Op::Lower {
-            self.lifts.put(key, r);
-        } else {
-            self.memo.put(key, r);
+        if shared {
+            if op == Op::Lift || op == Op::Lower {
+                self.lifts.put(key, r);
+            } else {
+                self.memo.put(key, r);
+            }
         }
         Ok(r)
     }
@@ -692,7 +756,7 @@ impl Terms {
         if x == y {
             return Ok(true);
         }
-        if self.hash_at(x) != self.hash_at(y) {
+        if self.hash_at(store, x) != self.hash_at(store, y) {
             return Ok(false);
         }
         self.equals.clear();
@@ -712,7 +776,8 @@ impl Terms {
             return Err(Stop::TooDeep);
         }
         let key = if x < y { ((x as u64) << 32) | y as u64 } else { ((y as u64) << 32) | x as u64 };
-        if self.equals.get(key).is_some() {
+        let shared = self.is_shared(store, x) && self.is_shared(store, y);
+        if shared && self.equals.get(key).is_some() {
             return Ok(true);
         }
         let same = if s.kind == BVAR || s.kind == FVAR {
@@ -750,7 +815,7 @@ impl Terms {
         } else {
             self.equal_at(store, levels, s.a, t.a, depth + 1)?
         };
-        if same {
+        if same && shared {
             self.equals.put(key, 1);
         }
         Ok(same)

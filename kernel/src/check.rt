@@ -184,6 +184,52 @@ fn is_structure(s: &Store, d: usize) -> bool {
         && decl.flags & IS_REC == 0
 }
 
+/// Fills the store's two tables for the kernel, once, before any thread checks: the hashes of
+/// its terms and which of them have more than one parent.
+pub fn prepare(store: &mut Store) -> Result<(), Stop> {
+    let levels = Levels::new(store)?;
+    let mut terms = Terms::new(store, &levels);
+    store.hashes = terms.take_hashes();
+    let n = store.nodes.len();
+    let mut shared: Vec<u8> = Vec::zeroed(n);
+    let mut parents: Vec<u8> = Vec::zeroed(n);
+    let mut k = 0;
+    while k < n {
+        let node = store.nodes[k];
+        let kind = node.head & 15;
+        let (a, b, c) = if kind == APP || kind == LAM || kind == PI {
+            (node.a, node.b, NONE)
+        } else if kind == LET {
+            (node.a, node.b, node.c)
+        } else if kind == PROJ {
+            (node.c, NONE, NONE)
+        } else if kind == MDATA {
+            (node.a, NONE, NONE)
+        } else {
+            (NONE, NONE, NONE)
+        };
+        for child in [a, b, c] {
+            if child != NONE {
+                if parents[child as usize] != 0 {
+                    shared[child as usize] = 1;
+                }
+                parents[child as usize] = 1;
+            }
+        }
+        k += 1;
+    }
+    // A declaration's type and value are held by the declaration too.
+    k = 0;
+    while k < store.decls.len() {
+        let decl = store.decls[k];
+        shared[decl.ty as usize] = 1;
+        shared[decl.value as usize] = 1;
+        k += 1;
+    }
+    store.shared = shared;
+    Ok(())
+}
+
 /// A name as Lean writes it, for a message.
 pub fn name_text(store: &Store, id: u32) -> String {
     let mut parts: Vec<u32> = Vec::new();
@@ -386,7 +432,7 @@ impl Checker {
     }
 
     fn map_find(&mut self, s: &Store, which: usize, key: u32) -> Result<Option<u32>, Stop> {
-        let hash = self.terms.hash_at(key);
+        let hash = self.terms.hash_at(s, key);
         let mask = self.maps[which].slots.len() - 1;
         let mut slot = slot_of(hash, mask);
         loop {
@@ -405,15 +451,15 @@ impl Checker {
         }
     }
 
-    fn map_add(&mut self, which: usize, key: u32, value: u32) {
-        let hash = self.terms.hash_at(key);
+    fn map_add(&mut self, s: &Store, which: usize, key: u32, value: u32) {
+        let hash = self.terms.hash_at(s, key);
         self.maps[which].add(hash, &self.map_hashes[which], key, value);
         self.map_hashes[which].push(hash);
     }
 
     /// Whether the pair is in the set, in either order.
     fn pair_find(&mut self, s: &Store, which: usize, t: u32, u: u32) -> Result<bool, Stop> {
-        let hash = pair_hash(self.terms.hash_at(t), self.terms.hash_at(u));
+        let hash = pair_hash(self.terms.hash_at(s, t), self.terms.hash_at(s, u));
         let mask = self.pairs[which].slots.len() - 1;
         let mut slot = slot_of(hash, mask);
         loop {
@@ -436,8 +482,8 @@ impl Checker {
         }
     }
 
-    fn pair_add(&mut self, which: usize, t: u32, u: u32) {
-        let hash = pair_hash(self.terms.hash_at(t), self.terms.hash_at(u));
+    fn pair_add(&mut self, s: &Store, which: usize, t: u32, u: u32) {
+        let hash = pair_hash(self.terms.hash_at(s, t), self.terms.hash_at(s, u));
         self.pairs[which].add(hash, &self.pair_hashes[which], t, u);
         self.pair_hashes[which].push(hash);
     }
@@ -807,7 +853,7 @@ impl Checker {
         } else {
             self.infer_let(s, env, e, infer_only)?
         };
-        self.map_add(which, e, r);
+        self.map_add(s, which, e, r);
         self.depth -= 1;
         Ok(r)
     }
@@ -1327,7 +1373,7 @@ impl Checker {
             self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
         };
         if !cheap_rec && !cheap_proj {
-            self.map_add(WHNF_CORE, e, r);
+            self.map_add(s, WHNF_CORE, e, r);
         }
         self.depth -= 1;
         Ok(r)
@@ -1361,7 +1407,7 @@ impl Checker {
                 return Ok(Some(r));
             }
             let r = self.instantiate_decl(s, d, s.decls[d].value, t.b)?;
-            self.map_add(UNFOLD, e, r);
+            self.map_add(s, UNFOLD, e, r);
             Ok(Some(r))
         } else {
             Ok(Some(self.instantiate_decl(s, d, s.decls[d].value, t.b)?))
@@ -1516,13 +1562,13 @@ impl Checker {
         loop {
             let t1 = self.whnf_core(s, env, t, false, false)?;
             if let Some(v) = self.reduce_nat(s, env, t1)? {
-                self.map_add(WHNF, e, v);
+                self.map_add(s, WHNF, e, v);
                 return Ok(v);
             }
             match self.unfold_definition(s, env, t1)? {
                 Some(next) => t = next,
                 None => {
-                    self.map_add(WHNF, e, t1);
+                    self.map_add(s, WHNF, e, t1);
                     return Ok(t1);
                 }
             }
@@ -1846,7 +1892,7 @@ impl Checker {
                             if self.is_def_eq_levels(s, at1, at2)? && self.is_def_eq_args(s, env, *t_n, *u_n)? {
                                 return Ok(EQUAL);
                             }
-                            self.pair_add(FAILURE, *t_n, *u_n);
+                            self.pair_add(s, FAILURE, *t_n, *u_n);
                         }
                     }
                     *t_n = self.unfold_and_reduce(s, env, *t_n)?;
@@ -1988,7 +2034,7 @@ impl Checker {
     pub fn is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
         let r = self.is_def_eq_core(s, env, t, u)?;
         if r {
-            self.pair_add(SUCCESS, t, u);
+            self.pair_add(s, SUCCESS, t, u);
         }
         Ok(r)
     }
