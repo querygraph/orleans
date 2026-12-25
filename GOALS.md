@@ -253,34 +253,50 @@ Take the ratios as rough.
 
 ### Reviewed on 2026-12-25
 
-- **slean to 9e2e6eb1e955**, in `reviews/2026-12-25-slean.md`, and pinned. It
-  gave up its unproved shortcuts for Lean's verdict and now checks
-  Lean.ndjson in about 10 s on eight threads where the revision of a week
-  before took 5.4 s (single runs under load). Gruszka takes 1.9 to 2.9 s.
-- The review changed G3 and G6 above, and the reader: metadata stays a term,
-  and blank lines, unknown keys and format 3.2 are refused.
-- Lean itself: the exporter is in Lean's own tree now (`src/LeanExport`), and
-  v4.38 brings format 3.2 (flags on inductive types, byte array literals) and
-  new kernel rules (complete level equality, wider unit-like eta, theorems
-  opaque, no large elimination of recursive `Prop` types). Not reviewed in
-  detail yet.
+Four reviews, in `reviews/`:
+
+- **slean to 9e2e6eb1e955** (pinned). It gave up its unproved shortcuts for
+  Lean's verdict and now checks Lean.ndjson in about 10 s on eight threads
+  where the revision of a week before took 5.4 s (single runs under load).
+- **Gruszka 0.4.2.** 1.9 to 2.9 s on the same file, by the shortcuts slean
+  deleted: variables reused (it accepted proofs of `False` in 0.3.8 and
+  0.4.0), sessions across declarations, every failed comparison remembered.
+  Its layout is worth having; its shortcuts need proofs.
+- **Lean 4.38's export format, 3.2**: five flags on inductive types,
+  `isReflexive` gone, byte array literals; Lean's own reader is strict now.
+- **The Lean Kernel Arena's Rust checkers** (aitp, hyperlean, nano-lean,
+  kefir). The Arena ranks by wrong verdicts, then by instructions on Mathlib;
+  Gruszka is in the middle of it. Best ideas: proofs kept apart and dropped
+  when done (Mathlib in 0.8 GB), 8-byte terms, fast paths that may only say
+  "equal", a serial replay in file order that decides every failure.
+
+What they change: G3's contract and G6's table above; metadata stays a term;
+the reader refuses blank lines, unknown keys and format 3.2. Run over both
+projects' 710 crafted files, the reader wrongly declines a repeated name
+record and a name number above 32 bits.
 
 ### Next
 
-1. **Review Gruszka** (`docs/architecture.md` and `src`): it is five times
-   faster than slean now. For each of its shortcuts, is it one that slean
-   deleted, and if so why is it sound there?
-2. **Place terms in parallel**, as slean's reader does: ids are places, so
-   each decoding thread writes its terms at their ids into a zeroed array,
-   reports the first id, the count and the largest need of each kind, and
-   builds the loose bound and mask for terms whose children are built. The
-   thread that works in order then only joins the reports, interns names and
-   declares.
-3. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body, and
-   revise the roxie, so the kernel can depend on `rox:num-bigint`.
-4. **Kernel** (G9.2), in `kernel/`: levels first, with Lean's order by name;
-   then lazy values, `whnf`, inference and conversion in Lean's order of
-   steps, with tests that hold each rule against Lean's verdict.
-5. **Lean 4.38**: read format 3.2 and review the new kernel rules.
-6. **Mathlib.ndjson** in the container (6.5 GB to copy).
-7. `rat run --with FILE` in rat, so a program can be given its input.
+1. **Reader**: place terms in parallel, as slean does: ids are places, each
+   decoding thread writes its terms at their ids into a zeroed array, reports
+   the first id, the count and the largest need of each kind, and builds the
+   loose bound and mask for terms whose children are built. Take a repeated
+   name record and name numbers of any size.
+2. **Format 3.2 and Lean 4.38** (`reviews/2026-12-25-lean-4.38-format.md`):
+   the flags, byte arrays, UTF-8 checked; an export of `Lean` by 4.38 to test
+   with. The Arena needs this.
+3. **Store**: 16 or 8 bytes a term with cold fields beside; proofs' terms
+   apart from the rest, so they can be dropped when their theorem is checked.
+4. **Kernel** (G9.2), in `kernel/`: levels first, by Lean 4.38's complete
+   comparison; then the checker that follows `type_checker.cpp`, each
+   declaration from nothing, fresh variables always. Fast paths come after,
+   may only say "equal", and each needs its proof.
+5. **Tools before tricks**: a build that computes every memo hit again; the
+   mutator turned on the kernel; both projects' 710 crafted files and the
+   Arena's tests as `tools/bench.sh arena`.
+6. **Measure what a sound Gruszka costs**: `SK_SESSION_DECLS=1` ends its
+   session at each declaration; that time is the target that can be reached
+   with Lean's verdict.
+7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
+8. **Mathlib.ndjson** in the container (6.5 GB to copy).
+9. `rat run --with FILE` in rat, so a program can be given its input.

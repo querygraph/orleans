@@ -18,4 +18,6 @@ Orleans differs on purpose, the difference is in the last column.
 Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), reviewed at
 v4.37.0; the export format is `~/src/lean/lean4export`, format 3.1.0.
 
-Reviews of the references are in `reviews/`, one file a review, named by its date.
+Reviews of the references are in `reviews/`, one file a review, named by its date. The Arena's
+checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under
+`~/src/lean/arena` and are not followed commit by commit.
