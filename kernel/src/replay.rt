@@ -205,7 +205,7 @@ pub fn plan(store: &Store) -> Plan {
             let mut k = from;
             while k < to {
                 pos[k] = place;
-                if store.decls[k].kind == DeclKind::Quot {
+                if store.decls[k].kind == DeclKind::Quot && quot == NEVER {
                     quot = place;
                 }
                 k += 1;

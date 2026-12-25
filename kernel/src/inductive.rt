@@ -1,24 +1,24 @@
 //! Inductive types and the quotient, after `inductive.cpp` and `quot.cpp` of Lean 4.37.0:
-//! `environment::add_inductive` with `add_inductive_fn`, and `environment::add_quot`.
+//! `environment::add_inductive` with `elim_nested_inductive_fn`, `add_inductive_fn` and
+//! `restore_nested`, and `environment::add_quot`.
 //!
 //! Lean's replay gives the kernel a block's types and constructors, and the kernel makes the
-//! rest: each type's `numIndices` and `isRec`, the constructors' numbers, and the recursors with
-//! their rules. At the end the replay compares the file's constructors and recursors with the
-//! kernel's, by `==`. Here the file's are compared as soon as Lean has made its own, and from
-//! then on the file's stand for them: a difference is a rejection either way.
+//! rest: each type's `numIndices`, `isRec` and `numNested`, the constructors' numbers, and the
+//! recursors with their rules. Here they are made as declarations of the checker (`Extra`),
+//! which stand in the environment while the block is added, and for a nested block the
+//! auxiliary types with them, under names that no file has. At its end the replay compares the
+//! file's constructors and recursors with the kernel's, by `==`: so does `compare`.
 //!
 //! What the replay never compares (a type's `numIndices`, `isRec` and `numNested`, and the four
 //! constants of the quotient) Lean takes from its kernel whatever the file says. A file that
-//! says otherwise is declined, since the checker reads those from the file.
-//!
-//! Not built yet: nested inductive types (`elim_nested_inductive_fn`). A block that has a nested
-//! occurrence is declined, as is one that lacks a recursor that Lean would make.
+//! says otherwise is declined, since later declarations are checked against the file's. So is a
+//! record that lacks a recursor that Lean would make.
 
-use crate::check::{induct_ctors, reject, Checker, Env, NONE, SAFE_MODE};
+use crate::check::{reject, Checker, Env, NONE, SAFE_MODE};
 use crate::level::Stop;
-use crate::term::{APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
+use crate::term::{Tm, APP, BVAR, CONST, LAM, LET, MDATA, NONDEP, PI, PROJ};
 use orleans_term::decl::{IS_REC, K, UNSAFE};
-use orleans_term::{DeclKind, Store};
+use orleans_term::{Decl, DeclKind, Store};
 
 const NO_DECL: usize = 0xffff_ffff_ffff;
 /// How deep a term may be for a walk here.
@@ -34,33 +34,65 @@ struct Info {
     minors: Vec<u32>,
 }
 
-/// The fields of `add_inductive_fn`, and where the file has the block's declarations.
+/// `inductive_type`: a type of the declaration that `add_inductive_fn` is given.
+#[derive(Drop)]
+struct Type {
+    name: u32,
+    ty: u32,
+    ctor_names: Vec<u32>,
+    ctor_tys: Vec<u32>,
+    /// For an auxiliary type: the declaration of the type that it is a copy of, and that type
+    /// applied to its parameters, over `Block::nest_params` (`m_nested_aux`).
+    source: usize,
+    nested: u32,
+}
+
+/// The fields of `elim_nested_inductive_fn` and of `add_inductive_fn`, and where the file has
+/// the block's declarations.
 #[derive(Drop)]
 struct Block {
-    /// `m_lparams`, names, and `m_levels`, the levels that are those parameters.
+    /// The file's record.
+    from: usize,
+    to: usize,
+    /// `m_lparams`, names, where the store has them as a list, and `m_levels`.
     lparams: Vec<u32>,
+    params_at: u32,
     levels: Vec<u32>,
     nparams: usize,
-    /// The types' names, their declarations, their constructors' declarations and their
-    /// recursors' declarations, in the order of `all`.
-    names: Vec<u32>,
-    types: Vec<usize>,
-    ctors: Vec<Vec<usize>>,
-    recs: Vec<usize>,
+    /// `m_ind_types`: the block's own types, `norig` of them, then the auxiliary ones.
+    types: Vec<Type>,
+    norig: usize,
+    /// The file's declarations of the block's own types and of their constructors, and of each
+    /// type's recursor, the auxiliary ones too.
+    ftypes: Vec<usize>,
+    fctors: Vec<Vec<usize>>,
+    frecs: Vec<usize>,
     /// How many constructors and recursors the file's record has.
     file_ctors: usize,
     file_recs: usize,
+    /// `elim_nested_inductive_fn::m_params`.
+    nest_params: Vec<u32>,
+    /// The names made for auxiliary types and their constructors start here; for each, which
+    /// type it is or is of, and which constructor, `NONE` for a type.
+    virt_base: u32,
+    virt_type: Vec<u32>,
+    virt_ctor: Vec<u32>,
     nindices: Vec<usize>,
     result_level: u32,
     is_not_zero: bool,
+    is_rec: bool,
     params: Vec<u32>,
     ind_cnsts: Vec<u32>,
     elim_level: u32,
     k_target: bool,
     infos: Vec<Info>,
-    /// `get_rec_lparams` and `get_rec_levels`.
+    /// `get_rec_lparams`, where the checker has them as a list, and `get_rec_levels`.
     rec_lparams: Vec<u32>,
+    rec_params_at: u32,
     rec_levels: Vec<u32>,
+    /// What was declared: each type's constructors and its recursor.
+    ctor_decls: Vec<Vec<usize>>,
+    rec_decls: Vec<usize>,
 }
 
 /// Whether a name is this string under this prefix.
@@ -126,6 +158,24 @@ fn same_list(s: &Store, at1: usize, at2: usize) -> bool {
         k += 1;
     }
     true
+}
+
+/// A string and a number after it: `rec_` and 2 for `rec_2`.
+fn numbered(text: &[u8], n: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(text);
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = n;
+    while n > 0 {
+        digits.push(48 + (n % 10) as u8);
+        n /= 10;
+    }
+    let mut d = digits.len();
+    while d > 0 {
+        d -= 1;
+        out.push(digits[d]);
+    }
+    out
 }
 
 impl Checker {
@@ -210,8 +260,8 @@ impl Checker {
 
     fn is_block_type(&self, b: &Block, name: u32) -> bool {
         let mut k = 0;
-        while k < b.names.len() {
-            if b.names[k] == name {
+        while k < b.types.len() {
+            if b.types[k].name == name {
                 return true;
             }
             k += 1;
@@ -353,67 +403,332 @@ impl Checker {
         Ok(())
     }
 
-    /// The body of `e` under this many pis, or `NONE` if it has fewer: `get_params` of
-    /// `elim_nested_inductive_fn`, which doesn't reduce.
-    fn under_pis(&self, s: &Store, e: u32, n: usize) -> u32 {
-        let mut e = e;
-        let mut i = 0;
-        while i < n {
-            let t = self.look(s, e);
-            if t.kind != PI {
-                return NONE;
+    /// `e` with these parts in place of its own: `e` itself if they are its own.
+    fn with_parts(&mut self, s: &Store, e: u32, t: Tm, a: u32, b: u32, c: u32) -> Result<u32, Stop> {
+        if t.kind == APP {
+            if a == t.a && b == t.b { Ok(e) } else { self.terms.app(s, &self.levels, a, b) }
+        } else if t.kind == LAM || t.kind == PI {
+            if a == t.a && b == t.b { Ok(e) } else { self.terms.binder(s, &self.levels, t.kind, t.info(), t.c, a, b) }
+        } else if t.kind == LET {
+            if a == t.a && b == t.b && c == t.c {
+                Ok(e)
+            } else {
+                self.terms.let_in(s, &self.levels, t.bits & NONDEP != 0, a, b, c)
             }
-            e = t.b;
-            i += 1;
+        } else if t.kind == PROJ {
+            if c == t.c { Ok(e) } else { self.terms.proj(s, &self.levels, t.a, t.b, c) }
+        } else if t.kind == MDATA {
+            if a == t.a { Ok(e) } else { self.terms.mdata(s, &self.levels, a) }
+        } else {
+            Ok(e)
         }
-        e
     }
 
-    /// Whether `is_nested_inductive_app` holds of a part of `e`: an inductive type of the
-    /// environment applied to parameters that have a type of the block in them.
-    fn has_nested(&mut self, s: &Store, env: &Env, b: &Block, e: u32) -> Result<bool, Stop> {
-        self.seen.clear();
-        let mut work: Vec<u64> = Vec::new();
-        let mut args: Vec<u32> = Vec::new();
-        work.push(e as u64);
-        while work.len() > 0 {
-            let x = (work[work.len() - 1] & 0xffff_ffff) as u32;
-            work.truncate(work.len() - 1);
-            if self.seen.get(x as u64).is_some() {
-                continue;
-            }
-            self.seen.put(x as u64, 1);
-            let t = self.look(s, x);
-            if t.kind == APP {
-                args.truncate(0);
-                let f = self.args_of(s, x, &mut args);
-                let head = self.look(s, f);
-                if head.kind == CONST {
-                    if let Some(d) = self.find(s, env, head.a) {
-                        if s.decls[d].kind == DeclKind::Induct {
-                            let nparams = s.lists[s.decls[d].more as usize] as usize;
-                            if nparams <= args.len() {
-                                let mut i = 0;
-                                while i < nparams {
-                                    if self.has_ind_occ(s, b, args[i], 0)? {
-                                        return Ok(true);
-                                    }
-                                    i += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let from = work.len();
-            self.operands(s, x, 0, &mut work);
-            let mut k = from;
-            while k < work.len() {
-                work[k] &= 0xffff_ffff;
-                k += 1;
-            }
+    fn levels_at(&self, s: &Store, at: u32) -> Vec<u32> {
+        let mut list: Vec<u32> = Vec::new();
+        list.extend_from_slice(self.terms.levels_of(s, at));
+        list
+    }
+
+    /// A declaration's universe parameters.
+    fn lparams_of(&self, s: &Store, d: usize) -> Vec<u32> {
+        let at = self.decl(s, d).params as usize;
+        let n = self.word(s, at) as usize;
+        let mut list: Vec<u32> = Vec::new();
+        let mut k = 0;
+        while k < n {
+            list.push(self.word(s, at + 1 + k));
+            k += 1;
         }
-        Ok(false)
+        list
+    }
+
+    /// `get_params` of `elim_nested_inductive_fn` and the start of `restore_nested`: the first
+    /// `nparams` binders of `e` as new free variables in `into`, and what is under them.
+    fn open_params(&mut self, s: &Store, e: u32, nparams: usize, lambdas: bool, into: &mut Vec<u32>) -> Result<u32, Stop> {
+        let mut e = e;
+        let mut i = 0;
+        while i < nparams {
+            let n = self.look(s, e);
+            if n.kind != PI && !(lambdas && n.kind == LAM) {
+                return Err(Stop::Reject(reject::IND_PARAMS));
+            }
+            let p = self.local(s, n.c, n.a, NONE, n.info())?;
+            into.push(p);
+            e = self.inst1(s, n.b, p)?;
+            i += 1;
+        }
+        Ok(e)
+    }
+
+    /// `replace_params`: `e` over `as_`, over the block's own parameters instead.
+    fn replace_params(&mut self, s: &Store, b: &Block, e: u32, as_: &[u32]) -> Result<u32, Stop> {
+        let e = self.terms.abstract_fvars(s, &mut self.levels, e, as_)?;
+        self.terms.instantiate_rev(s, &mut self.levels, e, &b.nest_params)
+    }
+
+    /// `instantiate_pi_params`.
+    fn instantiate_pi_params(&mut self, s: &Store, e: u32, params: &[u32]) -> Result<u32, Stop> {
+        let mut e = e;
+        let mut i = 0;
+        while i < params.len() {
+            let n = self.look(s, e);
+            if n.kind != PI {
+                return Err(Stop::Reject(reject::NESTED_ILL));
+            }
+            e = n.b;
+            i += 1;
+        }
+        self.terms.instantiate_rev(s, &mut self.levels, e, params)
+    }
+
+    fn fresh_aux(&mut self, s: &Store, b: &mut Block, of: usize, ctor: u32) -> u32 {
+        let name = self.fresh_name(s);
+        if b.virt_type.len() == 0 {
+            b.virt_base = name;
+        }
+        b.virt_type.push(of as u32);
+        b.virt_ctor.push(ctor);
+        name
+    }
+
+    /// `replace_if_nested`.
+    fn replace_if_nested(&mut self, s: &Store, env: &Env, b: &mut Block, as_: &[u32], e: u32) -> Result<Option<u32>, Stop> {
+        // `is_nested_inductive_app`.
+        if self.look(s, e).kind != APP {
+            return Ok(None);
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.args_of(s, e, &mut args);
+        let head = self.look(s, f);
+        if head.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = self.find(s, env, head.a) else { return Ok(None) };
+        let decl = self.decl(s, d);
+        if decl.kind != DeclKind::Induct {
+            return Ok(None);
+        }
+        let m = decl.more as usize;
+        let i_nparams = self.word(s, m) as usize;
+        if i_nparams > args.len() {
+            return Ok(None);
+        }
+        let mut is_nested = false;
+        let mut loose = false;
+        let mut i = 0;
+        while i < i_nparams {
+            if self.look(s, args[i]).loose != 0 {
+                loose = true;
+            }
+            if self.has_ind_occ(s, b, args[i], 0)? {
+                is_nested = true;
+            }
+            i += 1;
+        }
+        if !is_nested {
+            return Ok(None);
+        }
+        if loose {
+            return Err(Stop::Reject(reject::NESTED_LOOSE));
+        }
+        let i_levels = self.levels_at(s, head.b);
+        let ias = self.mk_app(s, f, &args[0..i_nparams])?;
+        let iparams = self.replace_params(s, b, ias, as_)?;
+        let mut k = b.norig;
+        while k < b.types.len() {
+            if self.equal(s, b.types[k].nested, iparams)? {
+                let aux = self.terms.constant(s, &self.levels, b.types[k].name, &b.levels)?;
+                let aux = self.mk_app(s, aux, as_)?;
+                return Ok(Some(self.mk_app(s, aux, &args[i_nparams..args.len()])?));
+            }
+            k += 1;
+        }
+        // A copy of each type of `I`'s block, as a new auxiliary type.
+        let mut result = None;
+        let count = self.word(s, m + 3) as usize;
+        let mut jn = 0;
+        while jn < count {
+            let j_name = self.word(s, m + 4 + jn);
+            let Some(jd) = self.find(s, env, j_name) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+            let jdecl = self.decl(s, jd);
+            let j_lparams = self.lparams_of(s, jd);
+            if jdecl.kind != DeclKind::Induct || j_lparams.len() != i_levels.len() {
+                // Lean goes on with what it has, and what that does isn't followed here.
+                return Err(Stop::Given);
+            }
+            let j = self.terms.constant(s, &self.levels, j_name, &i_levels)?;
+            let jas = self.mk_app(s, j, &args[0..i_nparams])?;
+            let at = b.types.len();
+            let aux_name = self.fresh_aux(s, b, at, NONE);
+            let mut aux_ty = self.terms.instantiate_lparams(s, &mut self.levels, jdecl.ty, &j_lparams, &i_levels)?;
+            aux_ty = self.instantiate_pi_params(s, aux_ty, &args[0..i_nparams])?;
+            aux_ty = self.mk_binding(s, PI, as_, aux_ty, false)?;
+            let nested = self.replace_params(s, b, jas, as_)?;
+            if j_name == head.a {
+                let aux = self.terms.constant(s, &self.levels, aux_name, &b.levels)?;
+                let aux = self.mk_app(s, aux, as_)?;
+                result = Some(self.mk_app(s, aux, &args[i_nparams..args.len()])?);
+            }
+            let mut ctor_names: Vec<u32> = Vec::new();
+            let mut ctor_tys: Vec<u32> = Vec::new();
+            let ctors = self.ctor_count(s, jd);
+            let mut c = 0;
+            while c < ctors {
+                let c_name = self.ctor_at(s, jd, c);
+                let Some(cd) = self.find(s, env, c_name) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+                let c_lparams = self.lparams_of(s, cd);
+                if c_lparams.len() != i_levels.len() {
+                    return Err(Stop::Given);
+                }
+                let c_ty = self.decl(s, cd).ty;
+                let mut ty = self.terms.instantiate_lparams(s, &mut self.levels, c_ty, &c_lparams, &i_levels)?;
+                ty = self.instantiate_pi_params(s, ty, &args[0..i_nparams])?;
+                ty = self.mk_binding(s, PI, as_, ty, false)?;
+                ctor_names.push(self.fresh_aux(s, b, at, c as u32));
+                ctor_tys.push(ty);
+                c += 1;
+            }
+            b.types.push(Type { name: aux_name, ty: aux_ty, ctor_names, ctor_tys, source: jd, nested });
+            jn += 1;
+        }
+        Ok(result)
+    }
+
+    /// `replace_all_nested`.
+    fn replace_all_nested(&mut self, s: &Store, env: &Env, b: &mut Block, as_: &[u32], e: u32, depth: u32) -> Result<u32, Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        // Without a type of the block in it, a term has no nested occurrence.
+        if !self.has_ind_occ(s, b, e, 0)? {
+            return Ok(e);
+        }
+        if let Some(r) = self.seen.get(e as u64) {
+            return Ok(r);
+        }
+        let r = match self.replace_if_nested(s, env, b, as_, e)? {
+            Some(r) => r,
+            None => {
+                let t = self.look(s, e);
+                let (mut x, mut y, mut z) = (t.a, t.b, t.c);
+                if t.kind == APP || t.kind == LAM || t.kind == PI {
+                    x = self.replace_all_nested(s, env, b, as_, t.a, depth + 1)?;
+                    y = self.replace_all_nested(s, env, b, as_, t.b, depth + 1)?;
+                } else if t.kind == LET {
+                    x = self.replace_all_nested(s, env, b, as_, t.a, depth + 1)?;
+                    y = self.replace_all_nested(s, env, b, as_, t.b, depth + 1)?;
+                    z = self.replace_all_nested(s, env, b, as_, t.c, depth + 1)?;
+                } else if t.kind == PROJ {
+                    z = self.replace_all_nested(s, env, b, as_, t.c, depth + 1)?;
+                } else if t.kind == MDATA {
+                    x = self.replace_all_nested(s, env, b, as_, t.a, depth + 1)?;
+                }
+                self.with_parts(s, e, t, x, y, z)?
+            }
+        };
+        self.seen.put(e as u64, r);
+        Ok(r)
+    }
+
+    /// `elim_nested_inductive_fn::operator()`: the declaration with an auxiliary type for each
+    /// nested occurrence.
+    fn elim_nested(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let mut params: Vec<u32> = Vec::new();
+        self.open_params(s, b.types[0].ty, b.nparams, false, &mut params)?;
+        b.nest_params = params;
+        let mut q = 0;
+        while q < b.types.len() {
+            let mut j = 0;
+            while j < b.types[q].ctor_tys.len() {
+                let ty = b.types[q].ctor_tys[j];
+                let mut as_: Vec<u32> = Vec::new();
+                let rest = self.open_params(s, ty, b.nparams, false, &mut as_)?;
+                self.seen.clear();
+                let new = self.replace_all_nested(s, env, b, &as_, rest, 0)?;
+                // With nothing replaced, Lean's new type is the old one bound again.
+                if new != rest {
+                    let bound = self.mk_binding(s, PI, &as_, new, false)?;
+                    b.types[q].ctor_tys[j] = bound;
+                }
+                j += 1;
+            }
+            q += 1;
+        }
+        Ok(())
+    }
+
+    /// The `replace` of `restore_nested`: an auxiliary type applied gives the nested type, and
+    /// an auxiliary constructor the nested type's own.
+    fn restore_walk(&mut self, s: &Store, b: &Block, as_: &[u32], e: u32, depth: u32) -> Result<u32, Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        if let Some(r) = self.seen.get(e as u64) {
+            return Ok(r);
+        }
+        let t = self.look(s, e);
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.args_of(s, e, &mut args);
+        let head = self.look(s, f);
+        let r = if head.kind == CONST && b.virt_type.len() > 0 && head.a >= b.virt_base {
+            let v = (head.a - b.virt_base) as usize;
+            let k = b.virt_type[v] as usize;
+            if args.len() < b.nparams {
+                return Err(Stop::Reject(reject::NESTED_ILL));
+            }
+            let nested = self.terms.abstract_fvars(s, &mut self.levels, b.types[k].nested, &b.nest_params)?;
+            let nested = self.terms.instantiate_rev(s, &mut self.levels, nested, as_)?;
+            if b.virt_ctor[v] == NONE {
+                self.mk_app(s, nested, &args[b.nparams..args.len()])?
+            } else {
+                let mut i_args: Vec<u32> = Vec::new();
+                let i = self.args_of(s, nested, &mut i_args);
+                let il = self.look(s, i);
+                if il.kind != CONST {
+                    return Err(Stop::Reject(reject::NESTED_ILL));
+                }
+                let levels = self.levels_at(s, il.b);
+                let name = self.ctor_at(s, b.types[k].source, b.virt_ctor[v] as usize);
+                let new_fn = self.terms.constant(s, &self.levels, name, &levels)?;
+                let new_fn = self.mk_app(s, new_fn, &i_args)?;
+                self.mk_app(s, new_fn, &args[b.nparams..args.len()])?
+            }
+        } else {
+            let (mut x, mut y, mut z) = (t.a, t.b, t.c);
+            if t.kind == APP || t.kind == LAM || t.kind == PI {
+                x = self.restore_walk(s, b, as_, t.a, depth + 1)?;
+                y = self.restore_walk(s, b, as_, t.b, depth + 1)?;
+            } else if t.kind == LET {
+                x = self.restore_walk(s, b, as_, t.a, depth + 1)?;
+                y = self.restore_walk(s, b, as_, t.b, depth + 1)?;
+                z = self.restore_walk(s, b, as_, t.c, depth + 1)?;
+            } else if t.kind == PROJ {
+                z = self.restore_walk(s, b, as_, t.c, depth + 1)?;
+            } else if t.kind == MDATA {
+                x = self.restore_walk(s, b, as_, t.a, depth + 1)?;
+            }
+            self.with_parts(s, e, t, x, y, z)?
+        };
+        self.seen.put(e as u64, r);
+        Ok(r)
+    }
+
+    /// `restore_nested`, or `e` itself when the block has nothing nested.
+    fn restore_nested(&mut self, s: &Store, b: &Block, e: u32) -> Result<u32, Stop> {
+        if b.types.len() == b.norig {
+            return Ok(e);
+        }
+        let pi = self.look(s, e).kind == PI;
+        let mut as_: Vec<u32> = Vec::new();
+        let rest = match self.open_params(s, e, b.nparams, true, &mut as_) {
+            Ok(rest) => rest,
+            Err(Stop::Reject(_)) => return Err(Stop::Reject(reject::NESTED_ILL)),
+            Err(stop) => return Err(stop),
+        };
+        self.seen.clear();
+        let r = self.restore_walk(s, b, &as_, rest, 0)?;
+        self.mk_binding(s, if pi { PI } else { LAM }, &as_, r, false)
     }
 
     /// What the file's record has, in the shape that Lean's replay gives the kernel. Declines a
@@ -454,25 +769,37 @@ impl Checker {
             return Err(Stop::Given);
         }
         let mut b = Block {
+            from,
+            to,
             lparams: Vec::new(),
+            params_at: head.params,
             levels: Vec::new(),
             nparams,
-            names: Vec::new(),
             types: Vec::new(),
-            ctors: Vec::new(),
-            recs: Vec::new(),
+            norig: count,
+            ftypes: Vec::new(),
+            fctors: Vec::new(),
+            frecs: Vec::new(),
             file_ctors,
             file_recs,
+            nest_params: Vec::new(),
+            virt_base: 0,
+            virt_type: Vec::new(),
+            virt_ctor: Vec::new(),
             nindices: Vec::new(),
             result_level: 0,
             is_not_zero: false,
+            is_rec: false,
             params: Vec::new(),
             ind_cnsts: Vec::new(),
             elim_level: 0,
             k_target: false,
             infos: Vec::new(),
             rec_lparams: Vec::new(),
+            rec_params_at: 0,
             rec_levels: Vec::new(),
+            ctor_decls: Vec::new(),
+            rec_decls: Vec::new(),
         };
         let at = head.params as usize;
         let n = s.lists[at] as usize;
@@ -493,13 +820,14 @@ impl Checker {
             if s.lists[dm] as usize != nparams || !same_list(s, dm + 3, m + 3) || !same_list(s, decl.params as usize, at) {
                 return Err(Stop::Given);
             }
-            b.names.push(name);
-            b.types.push(d);
             let mut list: Vec<usize> = Vec::new();
-            let ctors = induct_ctors(s, d);
+            let mut ctor_names: Vec<u32> = Vec::new();
+            let mut ctor_tys: Vec<u32> = Vec::new();
+            let ctors = dm + 4 + count;
             let mut j = 0;
-            while j < ctors.len() {
-                let c = s.decl_of[ctors[j] as usize];
+            while j < s.lists[ctors] as usize {
+                let c_name = s.lists[ctors + 1 + j];
+                let c = s.decl_of[c_name as usize];
                 if c == 0 {
                     return Err(Stop::Given);
                 }
@@ -508,12 +836,41 @@ impl Checker {
                     return Err(Stop::Given);
                 }
                 list.push(c);
+                ctor_names.push(c_name);
+                ctor_tys.push(s.decls[c].ty);
                 j += 1;
             }
-            b.ctors.push(list);
+            b.types.push(Type { name, ty: decl.ty, ctor_names, ctor_tys, source: d, nested: NONE });
+            b.ftypes.push(d);
+            b.fctors.push(list);
             i += 1;
         }
         Ok(b)
+    }
+
+    /// The file's recursor of each type of the declaration: `I.rec` for a type of the block,
+    /// and `I.rec_1`, `I.rec_2` and so on under the first type for the auxiliary ones
+    /// (`mk_aux_rec_name_map`).
+    fn file_recs(&self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+        let mut i = 0;
+        while i < b.types.len() {
+            let pre = if i < b.norig { b.types[i].name } else { b.types[0].name };
+            let text = if i < b.norig { numbered(b"rec", 0) } else { numbered(b"rec_", (i - b.norig + 1) as u64) };
+            let mut found = NO_DECL;
+            let mut k = b.from;
+            while k < b.to {
+                if s.decls[k].kind == DeclKind::Rec && name_is(s, s.decls[k].name, pre, &text) {
+                    found = k;
+                }
+                k += 1;
+            }
+            if found == NO_DECL {
+                return Err(Stop::Given);
+            }
+            b.frecs.push(found);
+            i += 1;
+        }
+        Ok(())
     }
 
     /// `environment::add_inductive` for the record `from..to` of the store, or `add_quot` if it
@@ -529,7 +886,8 @@ impl Checker {
         let mut b = self.shape(s, from, to)?;
         self.begin(SAFE_MODE);
         let r = self.add_inductive(s, env, &mut b);
-        self.stage = 0;
+        // The declarations made for the block go with it.
+        self.begin(SAFE_MODE);
         r
     }
 
@@ -538,14 +896,13 @@ impl Checker {
         // `environment::add_inductive`: no loose variable and no name under `_nested`.
         let mut i = 0;
         while i < b.types.len() {
-            let ty = s.decls[b.types[i]].ty;
-            if self.look(s, ty).loose != 0 {
+            if self.look(s, b.types[i].ty).loose != 0 {
                 return Err(Stop::Reject(reject::LOOSE));
             }
-            self.check_no_nested_aux(s, ty)?;
+            self.check_no_nested_aux(s, b.types[i].ty)?;
             let mut j = 0;
-            while j < b.ctors[i].len() {
-                let ty = s.decls[b.ctors[i][j]].ty;
+            while j < b.types[i].ctor_tys.len() {
+                let ty = b.types[i].ctor_tys[j];
                 if self.look(s, ty).loose != 0 {
                     return Err(Stop::Reject(reject::LOOSE));
                 }
@@ -563,39 +920,14 @@ impl Checker {
         i = 0;
         while i < b.types.len() {
             let mut j = 0;
-            while j < b.ctors[i].len() {
-                self.check_uniform_ind_occs(s, b, s.decls[b.ctors[i][j]].ty)?;
+            while j < b.types[i].ctor_tys.len() {
+                self.check_uniform_ind_occs(s, b, b.types[i].ctor_tys[j])?;
                 j += 1;
             }
             i += 1;
         }
-        // `elim_nested_inductive_fn`: the parameters are there as written, and nothing is nested.
-        if self.under_pis(s, s.decls[b.types[0]].ty, b.nparams) == NONE {
-            return Err(Stop::Reject(reject::IND_PARAMS));
-        }
-        i = 0;
-        while i < b.types.len() {
-            let mut j = 0;
-            while j < b.ctors[i].len() {
-                if self.under_pis(s, s.decls[b.ctors[i][j]].ty, b.nparams) == NONE {
-                    return Err(Stop::Reject(reject::IND_PARAMS));
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        i = 0;
-        while i < b.types.len() {
-            let mut j = 0;
-            while j < b.ctors[i].len() {
-                let rest = self.under_pis(s, s.decls[b.ctors[i][j]].ty, b.nparams);
-                if self.has_nested(s, env, b, rest)? {
-                    return Err(Stop::Given);
-                }
-                j += 1;
-            }
-            i += 1;
-        }
+        self.elim_nested(s, env, b)?;
+        self.file_recs(s, b)?;
         // `add_inductive_fn::operator()`.
         i = 0;
         while i < b.lparams.len() {
@@ -611,115 +943,26 @@ impl Checker {
         self.params.truncate(0);
         self.params.extend_from_slice(&b.lparams);
         self.check_inductive_types(s, env, b)?;
-        // `declare_inductive_types`: what Lean finds of each type has to be what the file says.
-        let rec = self.is_rec(s, b)?;
-        i = 0;
-        while i < b.types.len() {
-            let decl = s.decls[b.types[i]];
-            let m = decl.more as usize;
-            if s.lists[m + 1] as usize != b.nindices[i] || s.lists[m + 2] != 0 || (decl.flags & IS_REC != 0) != rec {
-                return Err(Stop::Given);
-            }
-            i += 1;
-        }
-        self.stage = 1;
-        // A constructor twice: `check_constructors` or `check_name` in `declare_constructors`.
-        let mut listed = 0usize;
-        i = 0;
-        while i < b.types.len() {
-            let mut j = 0;
-            while j < b.ctors[i].len() {
-                let mut i2 = 0;
-                while i2 <= i {
-                    let mut j2 = 0;
-                    while j2 < b.ctors[i2].len() && (i2 < i || j2 < j) {
-                        if b.ctors[i2][j2] == b.ctors[i][j] {
-                            return Err(Stop::Reject(reject::DECLARED));
-                        }
-                        j2 += 1;
-                    }
-                    i2 += 1;
-                }
-                listed += 1;
-                j += 1;
-            }
-            i += 1;
-        }
+        self.declare_inductive_types(s, b)?;
         self.check_constructors(s, env, b)?;
-        // `declare_constructors`, and the replay's `checkPostponedConstructors`.
-        if listed != b.file_ctors {
-            return Err(Stop::Reject(reject::CTOR_MISMATCH));
-        }
-        i = 0;
-        while i < b.types.len() {
-            let mut j = 0;
-            while j < b.ctors[i].len() {
-                let decl = s.decls[b.ctors[i][j]];
-                let m = decl.more as usize;
-                let mut arity = 0usize;
-                let mut it = decl.ty;
-                loop {
-                    let t = self.look(s, it);
-                    if t.kind != PI {
-                        break;
-                    }
-                    it = t.b;
-                    arity += 1;
-                }
-                if s.lists[m] != b.names[i]
-                    || s.lists[m + 1] as usize != j
-                    || s.lists[m + 2] as usize != b.nparams
-                    || s.lists[m + 3] as usize != arity - b.nparams
-                    || !same_list(s, decl.params as usize, s.decls[b.types[0]].params as usize)
-                {
-                    return Err(Stop::Reject(reject::CTOR_MISMATCH));
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        self.stage = 2;
-        // The file's recursors: `I.rec` for each type, and no other.
-        i = 0;
-        while i < b.types.len() {
-            let mut found = NO_DECL;
-            let mut k = b.types[0];
-            // The record's declarations are one after another around its first type.
-            while k > 0 && s.decls[k - 1].block == s.decls[b.types[0]].block {
-                k -= 1;
-            }
-            while k < s.decls.len() && s.decls[k].block == s.decls[b.types[0]].block {
-                if s.decls[k].kind == DeclKind::Rec && name_is(s, s.decls[k].name, b.names[i], b"rec") {
-                    found = k;
-                }
-                k += 1;
-            }
-            if found == NO_DECL {
-                return Err(Stop::Given);
-            }
-            b.recs.push(found);
-            i += 1;
-        }
-        if b.file_recs != b.types.len() {
-            return Err(Stop::Reject(reject::REC_MISMATCH));
-        }
+        self.declare_constructors(s, b)?;
         self.init_elim_level(s, env, b)?;
         self.init_k_target(s, b);
         self.mk_rec_infos(s, env, b)?;
         self.declare_recursors(s, env, b)?;
-        self.stage = 3;
-        self.check_recursors(s, env, b)
+        self.check_recursors(s, env, b)?;
+        self.compare(s, b)
     }
 
     /// `check_inductive_types`.
     fn check_inductive_types(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
         let mut idx = 0;
         while idx < b.types.len() {
-            let decl = s.decls[b.types[idx]];
-            self.tc_check(s, env, decl.ty)?;
+            let whole = b.types[idx].ty;
+            self.tc_check(s, env, whole)?;
             let mut nindices = 0usize;
             let mut i = 0usize;
-            let mut ty = self.tc_whnf(s, env, decl.ty)?;
+            let mut ty = self.tc_whnf(s, env, whole)?;
             loop {
                 let t = self.look(s, ty);
                 if t.kind != PI {
@@ -757,7 +1000,7 @@ impl Checker {
             } else if !self.levels.is_equivalent(s, level, b.result_level)? {
                 return Err(Stop::Reject(reject::IND_UNIVERSE));
             }
-            let c = self.terms.constant(s, &self.levels, decl.name, &b.levels)?;
+            let c = self.terms.constant(s, &self.levels, b.types[idx].name, &b.levels)?;
             b.ind_cnsts.push(c);
             b.nindices.push(nindices);
             idx += 1;
@@ -770,8 +1013,8 @@ impl Checker {
         let mut i = 0;
         while i < b.types.len() {
             let mut j = 0;
-            while j < b.ctors[i].len() {
-                let mut e = s.decls[b.ctors[i][j]].ty;
+            while j < b.types[i].ctor_tys.len() {
+                let mut e = b.types[i].ctor_tys[j];
                 loop {
                     let t = self.look(s, e);
                     if t.kind != PI {
@@ -787,6 +1030,40 @@ impl Checker {
             i += 1;
         }
         Ok(false)
+    }
+
+    /// `declare_inductive_types`.
+    fn declare_inductive_types(&mut self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+        b.is_rec = self.is_rec(s, b)?;
+        let mut i = 0;
+        while i < b.types.len() {
+            let more = self.words_at(s);
+            self.extra.words.push(b.nparams as u32);
+            self.extra.words.push(b.nindices[i] as u32);
+            self.extra.words.push((b.types.len() - b.norig) as u32);
+            self.extra.words.push(b.types.len() as u32);
+            let mut k = 0;
+            while k < b.types.len() {
+                self.extra.words.push(b.types[k].name);
+                k += 1;
+            }
+            self.extra.words.push(b.types[i].ctor_names.len() as u32);
+            self.extra.words.extend_from_slice(&b.types[i].ctor_names);
+            let decl = Decl {
+                kind: DeclKind::Induct,
+                flags: if b.is_rec { IS_REC } else { 0 },
+                hint: 0,
+                name: b.types[i].name,
+                params: b.params_at,
+                ty: b.types[i].ty,
+                value: 0,
+                more,
+                block: 0,
+            };
+            self.add_decl(s, decl);
+            i += 1;
+        }
+        Ok(())
     }
 
     /// `is_valid_ind_app(t, i)`.
@@ -868,8 +1145,16 @@ impl Checker {
         let mut idx = 0;
         while idx < b.types.len() {
             let mut j = 0;
-            while j < b.ctors[idx].len() {
-                let mut t = s.decls[b.ctors[idx][j]].ty;
+            while j < b.types[idx].ctor_tys.len() {
+                // "duplicate constructor name".
+                let mut j2 = 0;
+                while j2 < j {
+                    if b.types[idx].ctor_names[j2] == b.types[idx].ctor_names[j] {
+                        return Err(Stop::Reject(reject::DECLARED));
+                    }
+                    j2 += 1;
+                }
+                let mut t = b.types[idx].ctor_tys[j];
                 self.tc_check(s, env, t)?;
                 let mut i = 0usize;
                 loop {
@@ -904,6 +1189,44 @@ impl Checker {
         Ok(())
     }
 
+    /// `declare_constructors`.
+    fn declare_constructors(&mut self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+        let mut i = 0;
+        while i < b.types.len() {
+            let mut made: Vec<usize> = Vec::new();
+            let mut j = 0;
+            while j < b.types[i].ctor_tys.len() {
+                let name = b.types[i].ctor_names[j];
+                // `check_name`: the name of a type of the block or of an earlier constructor.
+                if self.extra.of.get(name as u64).is_some() {
+                    return Err(Stop::Reject(reject::DECLARED));
+                }
+                let ty = b.types[i].ctor_tys[j];
+                let mut arity = 0usize;
+                let mut it = ty;
+                loop {
+                    let t = self.look(s, it);
+                    if t.kind != PI {
+                        break;
+                    }
+                    it = t.b;
+                    arity += 1;
+                }
+                let more = self.words_at(s);
+                self.extra.words.push(b.types[i].name);
+                self.extra.words.push(j as u32);
+                self.extra.words.push(b.nparams as u32);
+                self.extra.words.push((arity - b.nparams) as u32);
+                let decl = Decl { kind: DeclKind::Ctor, flags: 0, hint: 0, name, params: b.params_at, ty, value: 0, more, block: 0 };
+                made.push(self.add_decl(s, decl));
+                j += 1;
+            }
+            b.ctor_decls.push(made);
+            i += 1;
+        }
+        Ok(())
+    }
+
     /// `elim_only_at_universe_zero`.
     fn elim_only_at_universe_zero(&mut self, s: &Store, env: &Env, b: &Block) -> Result<bool, Stop> {
         if b.is_not_zero {
@@ -912,13 +1235,13 @@ impl Checker {
         if b.types.len() > 1 {
             return Ok(true);
         }
-        if b.ctors[0].len() > 1 {
+        if b.types[0].ctor_tys.len() > 1 {
             return Ok(true);
         }
-        if b.ctors[0].len() == 0 {
+        if b.types[0].ctor_tys.len() == 0 {
             return Ok(false);
         }
-        let mut ty = s.decls[b.ctors[0][0]].ty;
+        let mut ty = b.types[0].ctor_tys[0];
         let mut i = 0usize;
         let mut to_check: Vec<u32> = Vec::new();
         loop {
@@ -958,13 +1281,13 @@ impl Checker {
     }
 
     /// `init_elim_level`, with `get_rec_lparams` and `get_rec_levels`. The parameter's name is
-    /// taken from the file's first recursor, which has to have it.
+    /// taken from the file's first recursor: without it there the file's recursor isn't Lean's.
     fn init_elim_level(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
         if self.elim_only_at_universe_zero(s, env, b)? {
             b.elim_level = 0;
         } else {
             let text = elim_text(s, &b.lparams);
-            let at = s.decls[b.recs[0]].params as usize;
+            let at = s.decls[b.frecs[0]].params as usize;
             if s.lists[at] == 0 || !name_is(s, s.lists[at + 1], 0, &text) {
                 return Err(Stop::Reject(reject::REC_MISMATCH));
             }
@@ -975,19 +1298,37 @@ impl Checker {
         }
         b.rec_lparams.extend_from_slice(&b.lparams);
         b.rec_levels.extend_from_slice(&b.levels);
+        b.rec_params_at = self.words_at(s);
+        self.extra.words.push(b.rec_lparams.len() as u32);
+        self.extra.words.extend_from_slice(&b.rec_lparams);
         Ok(())
     }
 
     /// `init_K_target`.
     fn init_k_target(&mut self, s: &Store, b: &mut Block) {
-        b.k_target = b.types.len() == 1 && self.levels.normalizes_to_zero(s, b.result_level) && b.ctors[0].len() == 1;
+        b.k_target = b.types.len() == 1 && self.levels.normalizes_to_zero(s, b.result_level) && b.types[0].ctor_tys.len() == 1;
         if !b.k_target {
             return;
         }
-        let rest = self.under_pis(s, s.decls[b.ctors[0][0]].ty, b.nparams);
+        let rest = self.under_pis(s, b.types[0].ctor_tys[0], b.nparams);
         if rest == NONE || self.look(s, rest).kind == PI {
             b.k_target = false;
         }
+    }
+
+    /// The body of `e` under this many pis, or `NONE` if it has fewer.
+    fn under_pis(&self, s: &Store, e: u32, n: usize) -> u32 {
+        let mut e = e;
+        let mut i = 0;
+        while i < n {
+            let t = self.look(s, e);
+            if t.kind != PI {
+                return NONE;
+            }
+            e = t.b;
+            i += 1;
+        }
+        e
     }
 
     /// A constructor's type under the block's parameters: its fields as new free variables in
@@ -1050,7 +1391,7 @@ impl Checker {
         let mut d_idx = 0;
         while d_idx < b.types.len() {
             let mut indices: Vec<u32> = Vec::new();
-            let mut t = self.tc_whnf(s, env, s.decls[b.types[d_idx]].ty)?;
+            let mut t = self.tc_whnf(s, env, b.types[d_idx].ty)?;
             let mut i = 0usize;
             loop {
                 let n = self.look(s, t);
@@ -1080,16 +1421,15 @@ impl Checker {
         d_idx = 0;
         while d_idx < b.types.len() {
             let mut j = 0;
-            while j < b.ctors[d_idx].len() {
-                let decl = s.decls[b.ctors[d_idx][j]];
+            while j < b.types[d_idx].ctor_tys.len() {
                 let mut b_u: Vec<u32> = Vec::new();
                 let mut u: Vec<u32> = Vec::new();
                 let mut v: Vec<u32> = Vec::new();
-                let t = self.fields(s, env, b, decl.ty, true, &mut b_u, &mut u)?;
+                let t = self.fields(s, env, b, b.types[d_idx].ctor_tys[j], true, &mut b_u, &mut u)?;
                 let mut it_indices: Vec<u32> = Vec::new();
                 let it_idx = self.i_indices(s, b, t, &mut it_indices)?;
                 let mut c_app = self.mk_app(s, b.infos[it_idx].c, &it_indices)?;
-                let intro = self.terms.constant(s, &self.levels, decl.name, &b.levels)?;
+                let intro = self.terms.constant(s, &self.levels, b.types[d_idx].ctor_names[j], &b.levels)?;
                 let intro = self.mk_app(s, intro, &b.params)?;
                 let intro = self.mk_app(s, intro, &b_u)?;
                 c_app = self.terms.app(s, &self.levels, c_app, intro)?;
@@ -1117,11 +1457,7 @@ impl Checker {
         Ok(())
     }
 
-    /// `declare_recursors` with `mk_rec_rules`, and the replay's `checkPostponedRecursors`: the
-    /// file's recursor of each type is the one that Lean makes.
-    fn declare_recursors(&mut self, s: &Store, env: &Env, b: &Block) -> Result<(), Stop> {
-        let mut cs: Vec<u32> = Vec::new();
-        let mut minors: Vec<u32> = Vec::new();
+    fn motives_and_minors(&self, b: &Block, cs: &mut Vec<u32>, minors: &mut Vec<u32>) {
         let mut i = 0;
         while i < b.infos.len() {
             cs.push(b.infos[i].c);
@@ -1132,11 +1468,16 @@ impl Checker {
             minors.extend_from_slice(&b.infos[i].minors);
             i += 1;
         }
-        let no = Err(Stop::Reject(reject::REC_MISMATCH));
+    }
+
+    /// `declare_recursors` with `mk_rec_rules`. A recursor has the name of the file's.
+    fn declare_recursors(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let mut cs: Vec<u32> = Vec::new();
+        let mut minors: Vec<u32> = Vec::new();
+        self.motives_and_minors(b, &mut cs, &mut minors);
         let mut minor_idx = 0usize;
         let mut d_idx = 0;
         while d_idx < b.types.len() {
-            let decl = s.decls[b.recs[d_idx]];
             let c_app = self.mk_app(s, b.infos[d_idx].c, &b.infos[d_idx].indices)?;
             let c_app = self.terms.app(s, &self.levels, c_app, b.infos[d_idx].major)?;
             let mut rec_ty = self.mk_binding(s, PI, &[b.infos[d_idx].major], c_app, false)?;
@@ -1144,57 +1485,20 @@ impl Checker {
             rec_ty = self.mk_binding(s, PI, &minors, rec_ty, false)?;
             rec_ty = self.mk_binding(s, PI, &cs, rec_ty, false)?;
             rec_ty = self.mk_binding(s, PI, &b.params, rec_ty, false)?;
-            // What the file says of the recursor.
-            let m = decl.more as usize;
-            let at = decl.params as usize;
-            let mut same = s.lists[at] as usize == b.rec_lparams.len();
-            let mut k = 0;
-            while same && k < b.rec_lparams.len() {
-                same = s.lists[at + 1 + k] == b.rec_lparams[k];
-                k += 1;
-            }
-            if !same
-                || s.lists[m] as usize != b.nparams
-                || s.lists[m + 1] as usize != b.nindices[d_idx]
-                || s.lists[m + 2] as usize != cs.len()
-                || s.lists[m + 3] as usize != minors.len()
-                || s.lists[m + 4] as usize != b.names.len()
-                || (decl.flags & K != 0) != b.k_target
-            {
-                return no;
-            }
-            k = 0;
-            while k < b.names.len() {
-                if s.lists[m + 5 + k] != b.names[k] {
-                    return no;
-                }
-                k += 1;
-            }
-            let rules = m + 5 + b.names.len();
-            if s.lists[rules] as usize != b.ctors[d_idx].len() {
-                return no;
-            }
-            if !self.equal(s, decl.ty, rec_ty)? {
-                if self.trace {
-                    eprintln!("recursor's type, the file's: {}", self.show(s, decl.ty, 0));
-                    eprintln!("recursor's type, made here: {}", self.show(s, rec_ty, 0));
-                }
-                return no;
-            }
             // `mk_rec_rules`.
+            let mut rules: Vec<u32> = Vec::new();
             let mut j = 0;
-            while j < b.ctors[d_idx].len() {
-                let ctor = s.decls[b.ctors[d_idx][j]];
+            while j < b.types[d_idx].ctor_tys.len() {
                 let mut b_u: Vec<u32> = Vec::new();
                 let mut u: Vec<u32> = Vec::new();
                 let mut v: Vec<u32> = Vec::new();
-                self.fields(s, env, b, ctor.ty, true, &mut b_u, &mut u)?;
-                k = 0;
+                self.fields(s, env, b, b.types[d_idx].ctor_tys[j], true, &mut b_u, &mut u)?;
+                let mut k = 0;
                 while k < u.len() {
                     let mut xs: Vec<u32> = Vec::new();
                     let mut indices: Vec<u32> = Vec::new();
                     let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
-                    let rec_name = s.decls[b.recs[target]].name;
+                    let rec_name = s.decls[b.frecs[target]].name;
                     let mut rec_app = self.terms.constant(s, &self.levels, rec_name, &b.rec_levels)?;
                     rec_app = self.mk_app(s, rec_app, &b.params)?;
                     rec_app = self.mk_app(s, rec_app, &cs)?;
@@ -1212,20 +1516,41 @@ impl Checker {
                 rhs = self.mk_binding(s, LAM, &minors, rhs, false)?;
                 rhs = self.mk_binding(s, LAM, &cs, rhs, false)?;
                 rhs = self.mk_binding(s, LAM, &b.params, rhs, false)?;
-                let rule = rules + 1 + 3 * j;
-                if s.lists[rule] != ctor.name || s.lists[rule + 1] as usize != b_u.len() {
-                    return no;
-                }
-                if !self.equal(s, s.lists[rule + 2], rhs)? {
-                    if self.trace {
-                        eprintln!("recursor's rule, the file's: {}", self.show(s, s.lists[rule + 2], 0));
-                        eprintln!("recursor's rule, made here: {}", self.show(s, rhs, 0));
-                    }
-                    return no;
-                }
+                rules.push(b.types[d_idx].ctor_names[j]);
+                rules.push(b_u.len() as u32);
+                rules.push(rhs);
                 minor_idx += 1;
                 j += 1;
             }
+            let more = self.words_at(s);
+            self.extra.words.push(b.nparams as u32);
+            self.extra.words.push(b.nindices[d_idx] as u32);
+            self.extra.words.push(cs.len() as u32);
+            self.extra.words.push(minors.len() as u32);
+            self.extra.words.push(b.types.len() as u32);
+            let mut k = 0;
+            while k < b.types.len() {
+                self.extra.words.push(b.types[k].name);
+                k += 1;
+            }
+            self.extra.words.push((rules.len() / 3) as u32);
+            self.extra.words.extend_from_slice(&rules);
+            let decl = Decl {
+                kind: DeclKind::Rec,
+                flags: if b.k_target { K } else { 0 },
+                hint: 0,
+                name: s.decls[b.frecs[d_idx]].name,
+                params: b.rec_params_at,
+                ty: rec_ty,
+                value: 0,
+                more,
+                block: 0,
+            };
+            if self.extra.of.get(decl.name as u64).is_some() {
+                return Err(Stop::Reject(reject::DECLARED));
+            }
+            let made = self.add_decl(s, decl);
+            b.rec_decls.push(made);
             d_idx += 1;
         }
         Ok(())
@@ -1235,19 +1560,10 @@ impl Checker {
     fn check_recursors(&mut self, s: &Store, env: &Env, b: &Block) -> Result<(), Stop> {
         let mut cs: Vec<u32> = Vec::new();
         let mut minors: Vec<u32> = Vec::new();
-        let mut i = 0;
-        while i < b.infos.len() {
-            cs.push(b.infos[i].c);
-            i += 1;
-        }
-        i = 0;
-        while i < b.infos.len() {
-            minors.extend_from_slice(&b.infos[i].minors);
-            i += 1;
-        }
+        self.motives_and_minors(b, &mut cs, &mut minors);
         let mut d_idx = 0;
         while d_idx < b.types.len() {
-            let decl = s.decls[b.recs[d_idx]];
+            let decl = self.decl(s, b.rec_decls[d_idx]);
             self.params.truncate(0);
             self.params.extend_from_slice(&b.rec_lparams);
             let checked = self.tc_check(s, env, decl.ty);
@@ -1259,14 +1575,13 @@ impl Checker {
             rec_pre = self.mk_app(s, rec_pre, &cs)?;
             rec_pre = self.mk_app(s, rec_pre, &minors)?;
             let mut j = 0;
-            while j < b.ctors[d_idx].len() {
-                let ctor = s.decls[b.ctors[d_idx][j]];
+            while j < b.types[d_idx].ctor_tys.len() {
                 let mut b_u: Vec<u32> = Vec::new();
                 let mut u: Vec<u32> = Vec::new();
-                let t = self.fields(s, env, b, ctor.ty, false, &mut b_u, &mut u)?;
+                let t = self.fields(s, env, b, b.types[d_idx].ctor_tys[j], false, &mut b_u, &mut u)?;
                 let mut it_indices: Vec<u32> = Vec::new();
                 self.i_indices(s, b, t, &mut it_indices)?;
-                let intro = self.terms.constant(s, &self.levels, ctor.name, &b.levels)?;
+                let intro = self.terms.constant(s, &self.levels, b.types[d_idx].ctor_names[j], &b.levels)?;
                 let intro = self.mk_app(s, intro, &b.params)?;
                 let intro = self.mk_app(s, intro, &b_u)?;
                 let lhs = self.mk_app(s, rec_pre, &it_indices)?;
@@ -1285,6 +1600,123 @@ impl Checker {
         Ok(())
     }
 
+    /// The end of `environment::add_inductive`, where a nested block's constructors and
+    /// recursors are written back over the nested types, and the replay's
+    /// `checkPostponedConstructors` and `checkPostponedRecursors`: the file's are those.
+    fn compare(&mut self, s: &Store, b: &Block) -> Result<(), Stop> {
+        let nnested = b.types.len() - b.norig;
+        let mut listed = 0usize;
+        let mut i = 0;
+        while i < b.norig {
+            let mut j = 0;
+            while j < b.fctors[i].len() {
+                let file = s.decls[b.fctors[i][j]];
+                let made = self.decl(s, b.ctor_decls[i][j]);
+                let m = file.more as usize;
+                let mm = made.more as usize;
+                if s.lists[m] != b.types[i].name
+                    || s.lists[m + 1] as usize != j
+                    || s.lists[m + 2] as usize != b.nparams
+                    || s.lists[m + 3] != self.word(s, mm + 3)
+                    || !same_list(s, file.params as usize, b.params_at as usize)
+                {
+                    return Err(Stop::Reject(reject::CTOR_MISMATCH));
+                }
+                let ty = self.restore_nested(s, b, made.ty)?;
+                if !self.equal(s, file.ty, ty)? {
+                    return Err(Stop::Reject(reject::CTOR_MISMATCH));
+                }
+                listed += 1;
+                j += 1;
+            }
+            i += 1;
+        }
+        if listed != b.file_ctors {
+            return Err(Stop::Reject(reject::CTOR_MISMATCH));
+        }
+        let no = Err(Stop::Reject(reject::REC_MISMATCH));
+        if b.file_recs != b.types.len() {
+            return no;
+        }
+        i = 0;
+        while i < b.types.len() {
+            let file = s.decls[b.frecs[i]];
+            let made = self.decl(s, b.rec_decls[i]);
+            let m = file.more as usize;
+            let mm = made.more as usize;
+            let at = file.params as usize;
+            let mut same = s.lists[at] as usize == b.rec_lparams.len();
+            let mut k = 0;
+            while same && k < b.rec_lparams.len() {
+                same = s.lists[at + 1 + k] == b.rec_lparams[k];
+                k += 1;
+            }
+            if !same
+                || s.lists[m] as usize != b.nparams
+                || s.lists[m + 1] as usize != b.nindices[i]
+                || s.lists[m + 2] != self.word(s, mm + 2)
+                || s.lists[m + 3] != self.word(s, mm + 3)
+                || s.lists[m + 4] as usize != b.norig
+                || (file.flags & K != 0) != b.k_target
+            {
+                return no;
+            }
+            k = 0;
+            while k < b.norig {
+                if s.lists[m + 5 + k] != b.types[k].name {
+                    return no;
+                }
+                k += 1;
+            }
+            let ty = self.restore_nested(s, b, made.ty)?;
+            if !self.equal(s, file.ty, ty)? {
+                if self.trace {
+                    eprintln!("recursor's type, the file's: {}", self.show(s, file.ty, 12));
+                    eprintln!("recursor's type, made here: {}", self.show(s, ty, 12));
+                }
+                return no;
+            }
+            let rules = m + 5 + b.norig;
+            let made_rules = mm + 5 + b.types.len();
+            let count = self.word(s, made_rules) as usize;
+            if s.lists[rules] as usize != count {
+                return no;
+            }
+            let mut j = 0;
+            while j < count {
+                let rule = rules + 1 + 3 * j;
+                let made_rule = made_rules + 1 + 3 * j;
+                // `restore_constructor_name`: an auxiliary type's constructor is the nested type's.
+                let ctor = if i < b.norig { b.types[i].ctor_names[j] } else { self.ctor_at(s, b.types[i].source, j) };
+                if s.lists[rule] != ctor || s.lists[rule + 1] != self.word(s, made_rule + 1) {
+                    return no;
+                }
+                let rhs = self.word(s, made_rule + 2);
+                let rhs = self.restore_nested(s, b, rhs)?;
+                if !self.equal(s, s.lists[rule + 2], rhs)? {
+                    if self.trace {
+                        eprintln!("recursor's rule, the file's: {}", self.show(s, s.lists[rule + 2], 12));
+                        eprintln!("recursor's rule, made here: {}", self.show(s, rhs, 12));
+                    }
+                    return no;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // What the replay doesn't compare, and later declarations read from the file.
+        i = 0;
+        while i < b.norig {
+            let file = s.decls[b.ftypes[i]];
+            let m = file.more as usize;
+            if s.lists[m + 1] as usize != b.nindices[i] || s.lists[m + 2] as usize != nnested || (file.flags & IS_REC != 0) != b.is_rec {
+                return Err(Stop::Given);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn pi(&mut self, s: &Store, domain: u32, body: u32) -> Result<u32, Stop> {
         self.terms.binder(s, &self.levels, PI, 0, 0, domain, body)
     }
@@ -1298,8 +1730,9 @@ impl Checker {
         self.terms.app(s, &self.levels, fx, y)
     }
 
-    /// `add_quot`, with `check_eq_type`. Lean puts its own four constants into the environment
-    /// whatever the file has, so the file's have to be those.
+    /// `add_quot`, with `check_eq_type`, for one of the quotient's four records. Lean puts its
+    /// own four constants into the environment whatever the file has, so the file's have to be
+    /// those, all four.
     fn add_quot(&mut self, s: &Store, env: &Env, from: usize, to: usize) -> Result<(), Stop> {
         self.begin(SAFE_MODE);
         let known = self.known;
@@ -1308,7 +1741,7 @@ impl Checker {
             return Err(Stop::Reject(reject::UNKNOWN_CONSTANT));
         }
         let Some(eq) = self.find(s, env, known.eq) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
-        if s.decls[eq].kind != DeclKind::Induct || self.param_count(s, eq) != 1 || induct_ctors(s, eq).len() != 1 {
+        if s.decls[eq].kind != DeclKind::Induct || self.param_count(s, eq) != 1 || self.ctor_count(s, eq) != 1 {
             return Err(Stop::Reject(reject::QUOT_EQ));
         }
         let prop = self.terms.sort(s, &self.levels, 0)?;
@@ -1329,7 +1762,8 @@ impl Checker {
             }
         }
         {
-            let Some(refl) = self.find(s, env, induct_ctors(s, eq)[0]) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+            let refl_name = self.ctor_at(s, eq, 0);
+            let Some(refl) = self.find(s, env, refl_name) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
             if self.param_count(s, refl) == 0 {
                 return Err(Stop::Given);
             }
@@ -1346,26 +1780,26 @@ impl Checker {
             }
         }
         // The file's `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`.
-        if to - from != 4 {
-            return Err(Stop::Given);
+        let mut k = from;
+        while k < to {
+            if s.decls[k].kind != DeclKind::Quot {
+                return Err(Stop::Given);
+            }
+            k += 1;
         }
         let names = [known.quot, known.quot_mk, known.quot_lift, known.quot_ind];
         let mut decls: Vec<usize> = Vec::new();
         let mut h = 0;
         while h < 4 {
-            let mut found = NO_DECL;
-            let mut k = from;
-            while k < to {
-                let decl = s.decls[k];
-                if decl.kind == DeclKind::Quot && decl.hint == h as u32 && decl.name == names[h] && decl.flags & UNSAFE == 0 {
-                    found = k;
-                }
-                k += 1;
-            }
-            if found == NO_DECL {
+            if names[h] == NONE || s.decl_of[names[h] as usize] == 0 {
                 return Err(Stop::Given);
             }
-            let at = s.decls[found].params as usize;
+            let found = (s.decl_of[names[h] as usize] - 1) as usize;
+            let decl = s.decls[found];
+            if decl.kind != DeclKind::Quot || decl.hint as usize != h || decl.flags & UNSAFE != 0 {
+                return Err(Stop::Given);
+            }
+            let at = decl.params as usize;
             let count = s.lists[at] as usize;
             if count != (if h == 2 { 2 } else { 1 }) || !name_is(s, s.lists[at + 1], 0, b"u") {
                 return Err(Stop::Given);
@@ -1380,19 +1814,17 @@ impl Checker {
         let v_name = s.lists[s.decls[decls[2]].params as usize + 2];
         let u = self.levels.param(u_name)?;
         let v = self.levels.param(v_name)?;
-        let one = self.levels.succ(0)?;
-        let max_1_u = self.levels.max(s, one, u)?;
         let sort_u = self.terms.sort(s, &self.levels, u)?;
         let sort_v = self.terms.sort(s, &self.levels, v)?;
-        let sort_max = self.terms.sort(s, &self.levels, max_1_u)?;
         let quot = self.terms.constant(s, &self.levels, known.quot, &[u])?;
         let mk = self.terms.constant(s, &self.levels, known.quot_mk, &[u])?;
         let eq_v = self.terms.constant(s, &self.levels, known.eq, &[v])?;
         // Under α: α → α → Prop.
         let rel = self.pi(s, v1, prop)?;
         let rel = self.pi(s, v0, rel)?;
-        // Quot: {α : Sort u} → (r : α → α → Prop) → Sort (max 1 u)
-        let t = self.pi(s, rel, sort_max)?;
+        // Quot: {α : Sort u} → (r : α → α → Prop) → Sort u. Lean's master has `Sort (max 1 u)`
+        // here since 4.37.0: a change to follow with the next version.
+        let t = self.pi(s, rel, sort_u)?;
         let quot_ty = self.pi(s, sort_u, t)?;
         // Quot.mk: {α : Sort u} → (r : α → α → Prop) → (a : α) → @Quot.{u} α r
         let t = self.app2(s, quot, v2, v1)?;
@@ -1437,8 +1869,8 @@ impl Checker {
         while h < 4 {
             if !self.equal(s, types[h], s.decls[decls[h]].ty)? {
                 if self.trace {
-                    eprintln!("the quotient's type, the file's: {}", self.show(s, s.decls[decls[h]].ty, 0));
-                    eprintln!("the quotient's type, Lean's: {}", self.show(s, types[h], 0));
+                    eprintln!("the quotient's type, the file's: {}", self.show(s, s.decls[decls[h]].ty, 12));
+                    eprintln!("the quotient's type, Lean's: {}", self.show(s, types[h], 12));
                 }
                 return Err(Stop::Given);
             }

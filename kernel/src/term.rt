@@ -511,7 +511,7 @@ impl Terms {
         self.make(store, levels, BIGNAT, at, limbs.len() as u32, 0, 0, 0)
     }
 
-    fn mdata(&mut self, store: &Store, levels: &Levels, of: u32) -> Result<u32, Stop> {
+    pub fn mdata(&mut self, store: &Store, levels: &Levels, of: u32) -> Result<u32, Stop> {
         let e = self.look(store, of);
         self.make(store, levels, MDATA, of, 0, 0, e.bits & CARRIED, e.loose)
     }
