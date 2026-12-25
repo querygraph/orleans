@@ -1,0 +1,414 @@
+//! Building a store, with every id checked as it comes in.
+
+use crate::decl::{self, Decl, DeclKind};
+use crate::expr::{self, Kind, Node};
+use crate::level::{self, LevelNode};
+use crate::name::{MAX_NUMBER, Names};
+
+/// Why the store refused something.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Fault {
+    /// An id that names nothing added so far.
+    NoName,
+    NoLevel,
+    NoExpr,
+    /// A number, an index or a pool that outgrew its field.
+    TooLarge,
+    /// A natural number's text that isn't decimal digits.
+    NotDigits,
+    /// A declaration whose type or value has a loose variable.
+    Open,
+    /// A second declaration of one name.
+    Redeclared,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    pub names: Names,
+    /// The bytes of names' strings, of string literals and of large numbers' digits.
+    pub text: Vec<u8>,
+    pub levels: Vec<LevelNode>,
+    pub nodes: Vec<Node>,
+    /// Lists of ids and the words that declarations add, each list after its count.
+    pub lists: Vec<u32>,
+    pub decls: Vec<Decl>,
+    /// For each name, one more than the index of its declaration, or 0.
+    pub decl_of: Vec<u32>,
+    pub blocks: u32,
+}
+
+const LIMIT: usize = 0xffff_ffff;
+
+fn lower(loose: u32) -> u32 {
+    if loose > 0 { loose - 1 } else { 0 }
+}
+
+fn larger(x: u32, y: u32) -> u32 {
+    if x < y { y } else { x }
+}
+
+impl Store {
+    pub fn new() -> Store {
+        let mut levels = Vec::new();
+        levels.push(LevelNode { kind: level::ZERO, a: 0, b: 0, has_param: false });
+        let mut lists = Vec::new();
+        // List 0 is the empty one.
+        lists.push(0);
+        Store {
+            names: Names::new(),
+            text: Vec::new(),
+            levels,
+            nodes: Vec::new(),
+            lists,
+            decls: Vec::new(),
+            decl_of: Vec::new(),
+            blocks: 0,
+        }
+    }
+
+    fn name(&self, id: u32) -> Result<(), Fault> {
+        if (id as usize) < self.names.len() { Ok(()) } else { Err(Fault::NoName) }
+    }
+
+    fn level(&self, id: u32) -> Result<LevelNode, Fault> {
+        if (id as usize) < self.levels.len() { Ok(self.levels[id as usize]) } else { Err(Fault::NoLevel) }
+    }
+
+    fn node(&self, id: u32) -> Result<Node, Fault> {
+        if (id as usize) < self.nodes.len() { Ok(self.nodes[id as usize]) } else { Err(Fault::NoExpr) }
+    }
+
+    fn text_room(&self, more: usize) -> Result<(), Fault> {
+        if more <= LIMIT && self.text.len() <= LIMIT - more { Ok(()) } else { Err(Fault::TooLarge) }
+    }
+
+    // Names.
+
+    /// `pre` extended by a string. A name that the store has already keeps its id.
+    pub fn name_text(&mut self, pre: u32, text: &[u8]) -> Result<u32, Fault> {
+        self.name(pre)?;
+        self.text_room(text.len())?;
+        if self.names.len() >= LIMIT {
+            return Err(Fault::TooLarge);
+        }
+        self.text.extend_from_slice(text);
+        let (id, fresh) = self.names.intern_text(pre, &self.text, text.len());
+        if !fresh {
+            let kept = self.text.len() - text.len();
+            self.text.truncate(kept);
+        }
+        Ok(id)
+    }
+
+    /// `pre` extended by a number.
+    pub fn name_number(&mut self, pre: u32, number: u64) -> Result<u32, Fault> {
+        self.name(pre)?;
+        if number > MAX_NUMBER || self.names.len() >= LIMIT {
+            return Err(Fault::TooLarge);
+        }
+        Ok(self.names.intern_number(pre, number).0)
+    }
+
+    // Levels.
+
+    fn push_level(&mut self, node: LevelNode) -> Result<u32, Fault> {
+        if self.levels.len() >= LIMIT {
+            return Err(Fault::TooLarge);
+        }
+        self.levels.push(node);
+        Ok((self.levels.len() - 1) as u32)
+    }
+
+    pub fn level_succ(&mut self, of: u32) -> Result<u32, Fault> {
+        let has_param = self.level(of)?.has_param;
+        self.push_level(LevelNode { kind: level::SUCC, a: of, b: 0, has_param })
+    }
+
+    /// `max` of two levels, or `imax` of them.
+    pub fn level_max(&mut self, imax: bool, left: u32, right: u32) -> Result<u32, Fault> {
+        let has_param = self.level(left)?.has_param | self.level(right)?.has_param;
+        let kind = if imax { level::IMAX } else { level::MAX };
+        self.push_level(LevelNode { kind, a: left, b: right, has_param })
+    }
+
+    pub fn level_param(&mut self, name: u32) -> Result<u32, Fault> {
+        self.name(name)?;
+        self.push_level(LevelNode { kind: level::PARAM, a: name, b: 0, has_param: true })
+    }
+
+    // Lists.
+
+    fn list_room(&self, more: usize) -> Result<(), Fault> {
+        if more < LIMIT && self.lists.len() < LIMIT - more { Ok(()) } else { Err(Fault::TooLarge) }
+    }
+
+    fn names_list(&mut self, names: &[u32]) -> Result<u32, Fault> {
+        if names.len() == 0 {
+            return Ok(0);
+        }
+        self.list_room(names.len())?;
+        for &name in names {
+            self.name(name)?;
+        }
+        let at = self.lists.len() as u32;
+        self.lists.push(names.len() as u32);
+        self.lists.extend_from_slice(names);
+        Ok(at)
+    }
+
+    // Expressions.
+
+    fn push(&mut self, node: Node) -> Result<u32, Fault> {
+        if self.nodes.len() >= LIMIT {
+            return Err(Fault::TooLarge);
+        }
+        self.nodes.push(node);
+        Ok((self.nodes.len() - 1) as u32)
+    }
+
+    pub fn bvar(&mut self, index: u64) -> Result<u32, Fault> {
+        if index >= expr::MAX_LOOSE as u64 {
+            return Err(Fault::TooLarge);
+        }
+        let index = index as u32;
+        let mask = if index < 32 { 1 << index } else { 0 };
+        self.push(Node { head: expr::head(Kind::BVar, 0, index + 1), a: index, b: 0, c: 0, mask })
+    }
+
+    pub fn sort(&mut self, level: u32) -> Result<u32, Fault> {
+        let bits = if self.level(level)?.has_param { expr::HAS_PARAM } else { 0 };
+        self.push(Node { head: expr::head(Kind::Sort, bits, 0), a: level, b: 0, c: 0, mask: 0 })
+    }
+
+    pub fn constant(&mut self, name: u32, levels: &[u32]) -> Result<u32, Fault> {
+        self.name(name)?;
+        let mut bits = 0;
+        let mut at = 0;
+        if levels.len() > 0 {
+            self.list_room(levels.len())?;
+            for &level in levels {
+                if self.level(level)?.has_param {
+                    bits = expr::HAS_PARAM;
+                }
+            }
+            at = self.lists.len() as u32;
+            self.lists.push(levels.len() as u32);
+            self.lists.extend_from_slice(levels);
+        }
+        self.push(Node { head: expr::head(Kind::Const, bits, 0), a: name, b: at, c: 0, mask: 0 })
+    }
+
+    pub fn app(&mut self, function: u32, argument: u32) -> Result<u32, Fault> {
+        let f = self.node(function)?;
+        let x = self.node(argument)?;
+        let bits = (f.head | x.head) & expr::HAS_PARAM;
+        let head = expr::head(Kind::App, bits, larger(f.loose(), x.loose()));
+        self.push(Node { head, a: function, b: argument, c: 0, mask: f.mask | x.mask })
+    }
+
+    /// A lambda, or a function type. `info` is below 4.
+    pub fn binder(&mut self, lambda: bool, info: u32, name: u32, ty: u32, body: u32) -> Result<u32, Fault> {
+        self.name(name)?;
+        let t = self.node(ty)?;
+        let b = self.node(body)?;
+        let kind = if lambda { Kind::Lam } else { Kind::Pi };
+        let bits = ((t.head | b.head) & expr::HAS_PARAM) | ((info & 3) << expr::BINDER_SHIFT);
+        let head = expr::head(kind, bits, larger(t.loose(), lower(b.loose())));
+        self.push(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1) })
+    }
+
+    pub fn let_in(&mut self, nondep: bool, ty: u32, value: u32, body: u32) -> Result<u32, Fault> {
+        let t = self.node(ty)?;
+        let v = self.node(value)?;
+        let b = self.node(body)?;
+        let bits = ((t.head | v.head | b.head) & expr::HAS_PARAM) | if nondep { expr::NONDEP } else { 0 };
+        let head = expr::head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
+        self.push(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1) })
+    }
+
+    pub fn proj(&mut self, structure: u32, index: u64, of: u32) -> Result<u32, Fault> {
+        self.name(structure)?;
+        let e = self.node(of)?;
+        if index > LIMIT as u64 {
+            return Err(Fault::TooLarge);
+        }
+        let head = expr::head(Kind::Proj, e.head & expr::HAS_PARAM, e.loose());
+        self.push(Node { head, a: structure, b: index as u32, c: of, mask: e.mask })
+    }
+
+    /// A natural number, from its decimal digits.
+    pub fn nat(&mut self, digits: &[u8]) -> Result<u32, Fault> {
+        if digits.len() == 0 {
+            return Err(Fault::NotDigits);
+        }
+        let mut value = 0u64;
+        let mut small = true;
+        for &digit in digits {
+            if digit < b'0' || digit > b'9' {
+                return Err(Fault::NotDigits);
+            }
+            let d = (digit - b'0') as u64;
+            if small && value <= (u64::MAX - d) / 10 {
+                value = value * 10 + d;
+            } else {
+                small = false;
+            }
+        }
+        if small {
+            let low = (value & 0xffff_ffff) as u32;
+            let high = (value >> 32) as u32;
+            return self.push(Node { head: expr::head(Kind::Nat, 0, 0), a: low, b: high, c: 0, mask: 0 });
+        }
+        self.text_room(digits.len())?;
+        let start = self.text.len() as u32;
+        self.text.extend_from_slice(digits);
+        self.push(Node { head: expr::head(Kind::BigNat, 0, 0), a: start, b: digits.len() as u32, c: 0, mask: 0 })
+    }
+
+    pub fn string(&mut self, text: &[u8]) -> Result<u32, Fault> {
+        self.text_room(text.len())?;
+        let start = self.text.len() as u32;
+        self.text.extend_from_slice(text);
+        self.push(Node { head: expr::head(Kind::Str, 0, 0), a: start, b: text.len() as u32, c: 0, mask: 0 })
+    }
+
+    /// The same term again under a new id, for a wrapper that adds nothing to it.
+    pub fn again(&mut self, of: u32) -> Result<u32, Fault> {
+        let node = self.node(of)?;
+        self.push(node)
+    }
+
+    // Declarations.
+
+    /// The number of a new block.
+    pub fn block(&mut self) -> u32 {
+        self.blocks += 1;
+        self.blocks - 1
+    }
+
+    fn closed(&self, id: u32) -> Result<(), Fault> {
+        if self.node(id)?.loose() == 0 { Ok(()) } else { Err(Fault::Open) }
+    }
+
+    fn declare(&mut self, mut decl: Decl, params: &[u32]) -> Result<(), Fault> {
+        self.name(decl.name)?;
+        self.closed(decl.ty)?;
+        if self.decls.len() >= LIMIT - 1 {
+            return Err(Fault::TooLarge);
+        }
+        let name = decl.name as usize;
+        if self.decl_of.len() <= name {
+            self.decl_of.resize(self.names.len(), 0);
+        }
+        if self.decl_of[name] != 0 {
+            return Err(Fault::Redeclared);
+        }
+        decl.params = self.names_list(params)?;
+        self.decls.push(decl);
+        self.decl_of[name] = self.decls.len() as u32;
+        Ok(())
+    }
+
+    /// An axiom, a definition, a theorem, an opaque constant or a part of the quotient.
+    /// `value` is read only for a kind that has one.
+    pub fn plain(
+        &mut self,
+        kind: DeclKind,
+        flags: u32,
+        hint: u32,
+        name: u32,
+        params: &[u32],
+        ty: u32,
+        value: u32,
+        all: &[u32],
+        block: u32,
+    ) -> Result<(), Fault> {
+        let valued = kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque;
+        if valued {
+            self.closed(value)?;
+        }
+        let more = self.names_list(all)?;
+        let value = if valued { value } else { 0 };
+        self.declare(Decl { kind, flags, hint, name, params: 0, ty, value, more, block }, params)
+    }
+
+    fn words(&mut self, words: &[u32]) -> Result<u32, Fault> {
+        self.list_room(words.len())?;
+        let at = self.lists.len() as u32;
+        self.lists.extend_from_slice(words);
+        Ok(at)
+    }
+
+    /// An inductive type. `numbers` are numParams, numIndices and numNested.
+    pub fn inductive(
+        &mut self,
+        flags: u32,
+        name: u32,
+        params: &[u32],
+        ty: u32,
+        numbers: [u32; 3],
+        all: &[u32],
+        constructors: &[u32],
+        block: u32,
+    ) -> Result<(), Fault> {
+        let more = self.words(&numbers)?;
+        self.words(&[all.len() as u32])?;
+        for &name in all {
+            self.name(name)?;
+        }
+        self.words(all)?;
+        self.words(&[constructors.len() as u32])?;
+        for &name in constructors {
+            self.name(name)?;
+        }
+        self.words(constructors)?;
+        self.declare(Decl { kind: DeclKind::Induct, flags, hint: 0, name, params: 0, ty, value: 0, more, block }, params)
+    }
+
+    /// A constructor. `numbers` are cidx, numParams and numFields.
+    pub fn constructor(
+        &mut self,
+        flags: u32,
+        name: u32,
+        params: &[u32],
+        ty: u32,
+        inductive: u32,
+        numbers: [u32; 3],
+        block: u32,
+    ) -> Result<(), Fault> {
+        self.name(inductive)?;
+        let more = self.words(&[inductive])?;
+        self.words(&numbers)?;
+        self.declare(Decl { kind: DeclKind::Ctor, flags, hint: 0, name, params: 0, ty, value: 0, more, block }, params)
+    }
+
+    /// A recursor. `numbers` are numParams, numIndices, numMotives and numMinors. `rules` holds a
+    /// constructor's name, nfields and right-hand side for each rule.
+    pub fn recursor(
+        &mut self,
+        flags: u32,
+        name: u32,
+        params: &[u32],
+        ty: u32,
+        numbers: [u32; 4],
+        all: &[u32],
+        rules: &[u32],
+        block: u32,
+    ) -> Result<(), Fault> {
+        let more = self.words(&numbers)?;
+        self.words(&[all.len() as u32])?;
+        for &name in all {
+            self.name(name)?;
+        }
+        self.words(all)?;
+        self.words(&[(rules.len() / 3) as u32])?;
+        let mut at = 0;
+        while at + 3 <= rules.len() {
+            self.name(rules[at])?;
+            self.closed(rules[at + 2])?;
+            at += 3;
+        }
+        self.words(&rules[..at])?;
+        self.declare(Decl { kind: DeclKind::Rec, flags, hint: 0, name, params: 0, ty, value: 0, more, block }, params)
+    }
+}

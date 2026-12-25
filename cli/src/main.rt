@@ -1,0 +1,100 @@
+#![targets("x86_64-linux")]
+
+//! `orleans stat FILE`: read an export, and say what it holds and what reading took.
+
+use orleans_export::{Failure, What, read_file};
+use orleans_term::{DeclKind, Fault};
+use std::env;
+use std::time::Instant;
+
+fn reason(what: What) -> &'static str {
+    match what {
+        What::Syntax => "it isn't a record of the format",
+        What::Number => "a number doesn't fit its field",
+        What::Missing => "a key is missing",
+        What::Order => "its id isn't the next one, and ids have to be dense and in order",
+        What::Repeated => "it gives an id to a name that has one",
+        What::Version => "the file doesn't start by naming a format version that Orleans reads (lean4export 3)",
+        What::Store(Fault::NoName) => "it names a name that isn't defined before it",
+        What::Store(Fault::NoLevel) => "it names a level that isn't defined before it",
+        What::Store(Fault::NoExpr) => "it names an expression that isn't defined before it",
+        What::Store(Fault::TooLarge) => "it is larger than Orleans can hold",
+        What::Store(Fault::NotDigits) => "a number isn't written in decimal digits",
+        What::Store(Fault::Open) => "a declaration has a loose bound variable",
+        What::Store(Fault::Redeclared) => "it declares a name again",
+    }
+}
+
+fn text(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => "?",
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut arguments = env::args().skip(1);
+    let (Some(command), Some(path)) = (arguments.next(), arguments.next()) else {
+        eprintln!("usage: orleans stat FILE.ndjson [THREADS]");
+        std::process::exit(2);
+    };
+    if command != "stat" {
+        eprintln!("usage: orleans stat FILE.ndjson [THREADS]");
+        std::process::exit(2);
+    }
+    let threads = match arguments.next() {
+        Some(count) => count.parse().unwrap_or(1),
+        None => match std::thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(_) => 1,
+        },
+    };
+    let start = Instant::now();
+    match read_file(&path, threads) {
+        Err(Failure::Io) => {
+            eprintln!("orleans: can't read {}", path);
+            std::process::exit(2);
+        }
+        Err(Failure::Refused(line, what)) => {
+            eprintln!("orleans: declined {} at line {}: {}", path, line, reason(what));
+            std::process::exit(2);
+        }
+        Ok((store, info)) => {
+            let took = start.elapsed().as_nanos() as u64;
+            let mut kinds = [0u64; 8];
+            for decl in &store.decls {
+                kinds[decl.kind as usize] += 1;
+            }
+            println!("Lean {}, lean4export format {}", text(&info.lean), text(&info.format));
+            println!(
+                "names {}, levels {}, expressions {}, declarations {} (blocks {})",
+                store.names.len() - 1,
+                store.levels.len() - 1,
+                store.nodes.len(),
+                store.decls.len(),
+                store.blocks
+            );
+            println!(
+                "axioms {}, definitions {}, theorems {}, opaques {}, quotient {}, inductives {}, constructors {}, recursors {}",
+                kinds[DeclKind::Axiom as usize],
+                kinds[DeclKind::Def as usize],
+                kinds[DeclKind::Thm as usize],
+                kinds[DeclKind::Opaque as usize],
+                kinds[DeclKind::Quot as usize],
+                kinds[DeclKind::Induct as usize],
+                kinds[DeclKind::Ctor as usize],
+                kinds[DeclKind::Rec as usize]
+            );
+            println!(
+                "read {} bytes, {} records on {} threads in {} ms (decode {} ms, resolve {} ms)",
+                info.bytes,
+                info.records,
+                threads,
+                took / 1000000,
+                info.decode_nanos / 1000000,
+                info.resolve_nanos / 1000000
+            );
+        }
+    }
+}

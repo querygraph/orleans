@@ -1,0 +1,24 @@
+#![targets("x86_64-linux")]
+
+//! The frozen store: names, levels, expressions and declarations of one Lean environment.
+//!
+//! It knows no input format. A reader builds a `Store` through the `add_*` calls, each of which
+//! checks what it is given, and then hands it to the checker, which only reads. Names, levels and
+//! expressions are `u32` indices into flat arrays, in the order in which they were added.
+//!
+//! The invariant that every reader of a store relies on, and that the proofs will state:
+//! every id held in a node, a list or a declaration is below the length of the array it indexes,
+//! and a term's children were added before it.
+//!
+//! The layout (five 32-bit words a term) follows LeanOx's `Store`; see GOALS.md, G6.
+
+pub mod decl;
+pub mod expr;
+pub mod level;
+pub mod name;
+pub mod store;
+
+pub use decl::{Decl, DeclKind};
+pub use expr::{Kind, Node};
+pub use level::LevelNode;
+pub use store::{Fault, Store};

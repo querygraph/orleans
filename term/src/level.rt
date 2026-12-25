@@ -1,0 +1,18 @@
+//! Universe levels. Id 0 is zero.
+
+pub const ZERO: u32 = 0;
+pub const SUCC: u32 = 1;
+pub const MAX: u32 = 2;
+pub const IMAX: u32 = 3;
+pub const PARAM: u32 = 4;
+
+/// `kind` is one of the constants above. `a` is the operand of a successor, the left operand of
+/// `max` and `imax`, or a parameter's name. `b` is the right operand.
+#[derive(Clone, Copy, Drop)]
+pub struct LevelNode {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    /// Whether a parameter occurs in it.
+    pub has_param: bool,
+}

@@ -1,0 +1,9 @@
+[package]
+name = "orleans"
+version = "0.1.0"
+description = ""
+license = "Apache-2.0"
+
+[dependencies]
+orleans_export = "0.1.0"
+orleans_term = "0.1.0"

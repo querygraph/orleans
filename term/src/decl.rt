@@ -1,0 +1,49 @@
+//! Declarations. Those of one export record (an inductive block with its constructors and
+//! recursors, or one definition) share a block number.
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DeclKind {
+    Axiom,
+    /// `more`: its `all` list.
+    Def,
+    Thm,
+    Opaque,
+    /// `hint`: 0 the type, 1 the constructor, 2 `lift`, 3 `ind`.
+    Quot,
+    /// `more`: numParams, numIndices, numNested, then its `all` list and its constructors' names,
+    /// each after its count.
+    Induct,
+    /// `more`: the inductive type's name, cidx, numParams, numFields.
+    Ctor,
+    /// `more`: numParams, numIndices, numMotives, numMinors, then its `all` list after its count,
+    /// then the count of rules and for each its constructor's name, nfields and right-hand side.
+    Rec,
+}
+
+pub const UNSAFE: u32 = 1;
+pub const PARTIAL: u32 = 2;
+/// A recursor with the K rule.
+pub const K: u32 = 4;
+pub const IS_REC: u32 = 8;
+pub const IS_REFLEXIVE: u32 = 16;
+
+/// A definition's hint, in `hint`: opaque, abbreviation, or a regular definition's height plus 2.
+pub const HINT_OPAQUE: u32 = 0;
+pub const HINT_ABBREV: u32 = 1;
+pub const HINT_REGULAR: u32 = 2;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Decl {
+    pub kind: DeclKind,
+    pub flags: u32,
+    pub hint: u32,
+    pub name: u32,
+    /// Where its universe parameters (names) start in the list pool, after their count.
+    pub params: u32,
+    pub ty: u32,
+    /// Its value's expression, for a definition, a theorem and an opaque constant.
+    pub value: u32,
+    /// Where the words that its kind adds start in the list pool.
+    pub more: u32,
+    pub block: u32,
+}

@@ -1,0 +1,986 @@
+//! Decoding: lines of a lean4export file into records. It reads bytes and touches no store, so
+//! any thread can decode a batch of whole lines while another resolves the batch before it.
+//!
+//! This file and `scan.rt` are all that know the format's keys (lean4export 3.x). Keys may come in
+//! any order, and one that the format doesn't have is passed over.
+
+use crate::scan::Scan;
+use orleans_term::Fault;
+
+/// Why a file was refused.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum What {
+    /// Not the JSON that the format has.
+    Syntax,
+    /// A number that doesn't fit its field.
+    Number,
+    /// A record without a key that it needs.
+    Missing,
+    /// An id that isn't the next one of its kind. Ids have to be dense and in order.
+    Order,
+    /// A name that the file gave an id before.
+    Repeated,
+    /// A format version that this reader doesn't know.
+    Version,
+    Store(Fault),
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Tag {
+    /// `a`: the prefix. `b`, `c`: the string's start and length in the batch's text.
+    NameStr,
+    /// `a`: the prefix. `b`, `c`: the number's low and high halves.
+    NameNum,
+    LevelSucc,
+    /// `a`, `b`: the operands.
+    LevelMax,
+    LevelIMax,
+    /// `a`: the name.
+    LevelParam,
+    BVar,
+    Sort,
+    /// `a`: the name. `b`, `c`: the levels' start and count in the batch's words.
+    Const,
+    /// `a`: the function. `b`: the argument.
+    App,
+    /// `a`: the name. `b`: the type. `c`: the body. `d`: the binder's info.
+    Lam,
+    Pi,
+    /// `a`: the type. `b`: the value. `c`: the body. `d`: 1 if not dependent.
+    Let,
+    /// `a`: the structure's name. `b`: the index. `c`: the structure.
+    Proj,
+    /// `b`, `c`: the digits' start and length in the batch's text.
+    Nat,
+    Str,
+    /// `a`: the expression.
+    MData,
+    /// `a`: where the declaration starts in the batch's words: name, type, value, flags, hint,
+    /// then the universe parameters and the `all` list, each after its count.
+    Axiom,
+    Def,
+    Thm,
+    Opaque,
+    Quot,
+    /// `a`: where the block starts in the batch's words. See `inductive`.
+    Inductive,
+    /// `a`, `b`: the format version's start and length in the batch's text. `c`, `d`: Lean's.
+    Meta,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Record {
+    pub tag: Tag,
+    pub id: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+}
+
+/// What one decoding made. Records keep the file's order.
+#[derive(Drop)]
+pub struct Batch {
+    pub records: Vec<Record>,
+    pub words: Vec<u32>,
+    pub text: Vec<u8>,
+    /// Lists, while their object is still being read.
+    lists: Vec<u32>,
+    /// If decoding stopped, at which of the batch's lines, from 0, and why.
+    pub line: usize,
+    pub refused: Option<What>,
+}
+
+impl Batch {
+    pub fn new() -> Batch {
+        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.words.clear();
+        self.text.clear();
+        self.lists.clear();
+        self.line = 0;
+        self.refused = None;
+    }
+}
+
+// The keys of every object but the top one, and where `Fields` keeps each one's value.
+const NAME: usize = 0;
+const TYPE: usize = 1;
+const VALUE: usize = 2;
+const BODY: usize = 3;
+const BINDER: usize = 4;
+const PRE: usize = 5;
+const I: usize = 6;
+const US: usize = 7;
+const FN: usize = 8;
+const ARG: usize = 9;
+const NONDEP: usize = 10;
+const TYPE_NAME: usize = 11;
+const IDX: usize = 12;
+const STRUCT: usize = 13;
+const EXPR: usize = 14;
+const ALL: usize = 15;
+const HINTS: usize = 16;
+const LEVEL_PARAMS: usize = 17;
+const SAFETY: usize = 18;
+const IS_UNSAFE: usize = 19;
+const KIND: usize = 20;
+const INDUCT: usize = 21;
+const CIDX: usize = 22;
+const NUM_PARAMS: usize = 23;
+const NUM_INDICES: usize = 24;
+const NUM_FIELDS: usize = 25;
+const NUM_MOTIVES: usize = 26;
+const NUM_MINORS: usize = 27;
+const NUM_NESTED: usize = 28;
+const CTORS: usize = 29;
+const RULES: usize = 30;
+const K: usize = 31;
+const IS_REC: usize = 32;
+const IS_REFLEXIVE: usize = 33;
+const CTOR: usize = 34;
+const NFIELDS: usize = 35;
+const RHS: usize = 36;
+const STR: usize = 37;
+const KEYS: usize = 38;
+const OTHER: usize = KEYS;
+
+/// One object's values. A list or a string is its start, shifted left by 32, plus its length.
+#[derive(Drop)]
+struct Fields {
+    v: [u64; KEYS],
+    seen: u64,
+}
+
+fn bit(key: usize) -> u64 {
+    1 << key
+}
+
+impl Fields {
+    fn new() -> Fields {
+        Fields { v: [0; KEYS], seen: 0 }
+    }
+
+    fn has(&self, keys: u64) -> Result<(), What> {
+        if self.seen & keys == keys { Ok(()) } else { Err(What::Missing) }
+    }
+
+    /// A value that has to fit 32 bits. A key that wasn't there reads as 0.
+    fn id(&self, key: usize) -> Result<u32, What> {
+        if self.v[key] <= 0xffff_ffff { Ok(self.v[key] as u32) } else { Err(What::Number) }
+    }
+
+    fn start(&self, key: usize) -> u32 {
+        (self.v[key] >> 32) as u32
+    }
+
+    fn count(&self, key: usize) -> u32 {
+        (self.v[key] & 0xffff_ffff) as u32
+    }
+}
+
+fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
+    let first = scan.bytes[range.0];
+    // `key` gives a range that ends at a quote, so an empty key's first byte is that quote.
+    if first == b'n' {
+        if scan.is(range, b"name") { return NAME }
+        if scan.is(range, b"numParams") { return NUM_PARAMS }
+        if scan.is(range, b"numIndices") { return NUM_INDICES }
+        if scan.is(range, b"numFields") { return NUM_FIELDS }
+        if scan.is(range, b"numMotives") { return NUM_MOTIVES }
+        if scan.is(range, b"numMinors") { return NUM_MINORS }
+        if scan.is(range, b"numNested") { return NUM_NESTED }
+        if scan.is(range, b"nfields") { return NFIELDS }
+        if scan.is(range, b"nondep") || scan.is(range, b"nonDep") { return NONDEP }
+    } else if first == b't' {
+        if scan.is(range, b"type") { return TYPE }
+        if scan.is(range, b"typeName") { return TYPE_NAME }
+    } else if first == b'b' {
+        if scan.is(range, b"body") { return BODY }
+        if scan.is(range, b"binderInfo") { return BINDER }
+    } else if first == b'i' {
+        if scan.is(range, b"i") { return I }
+        if scan.is(range, b"idx") { return IDX }
+        if scan.is(range, b"isUnsafe") { return IS_UNSAFE }
+        if scan.is(range, b"induct") { return INDUCT }
+        if scan.is(range, b"isRec") { return IS_REC }
+        if scan.is(range, b"isReflexive") { return IS_REFLEXIVE }
+    } else if first == b'a' {
+        if scan.is(range, b"arg") { return ARG }
+        if scan.is(range, b"all") { return ALL }
+    } else if first == b'c' {
+        if scan.is(range, b"cidx") { return CIDX }
+        if scan.is(range, b"ctors") { return CTORS }
+        if scan.is(range, b"ctor") { return CTOR }
+    } else if first == b's' {
+        if scan.is(range, b"str") { return STR }
+        if scan.is(range, b"struct") { return STRUCT }
+        if scan.is(range, b"safety") { return SAFETY }
+    } else {
+        if scan.is(range, b"fn") { return FN }
+        if scan.is(range, b"pre") { return PRE }
+        if scan.is(range, b"value") { return VALUE }
+        if scan.is(range, b"us") { return US }
+        if scan.is(range, b"expr") { return EXPR }
+        if scan.is(range, b"levelParams") { return LEVEL_PARAMS }
+        if scan.is(range, b"hints") { return HINTS }
+        if scan.is(range, b"kind") { return KIND }
+        if scan.is(range, b"rules") { return RULES }
+        if scan.is(range, b"k") { return K }
+        if scan.is(range, b"rhs") { return RHS }
+    }
+    OTHER
+}
+
+/// One of a few words, as its place among them.
+fn word(scan: &mut Scan, words: &[&[u8]]) -> Result<u64, What> {
+    if !scan.eat(b'"') {
+        return Err(What::Syntax);
+    }
+    let start = scan.at;
+    let mut k = 0;
+    while k < words.len() {
+        scan.at = start;
+        if scan.text(words[k]) && scan.eat(b'"') {
+            return Ok(k as u64);
+        }
+        k += 1;
+    }
+    Err(What::Syntax)
+}
+
+fn packed(start: usize, count: usize) -> Result<u64, What> {
+    if start <= 0xffff_ffff && count <= 0xffff_ffff {
+        Ok(((start as u64) << 32) | count as u64)
+    } else {
+        Err(What::Number)
+    }
+}
+
+fn offset(at: usize) -> Result<u32, What> {
+    if at <= 0xffff_ffff { Ok(at as u32) } else { Err(What::Number) }
+}
+
+/// A list of ids, onto the batch's lists.
+fn ids(scan: &mut Scan, batch: &mut Batch) -> Result<u64, What> {
+    if !scan.mark(b'[') {
+        return Err(What::Syntax);
+    }
+    let start = batch.lists.len();
+    if !scan.mark(b']') {
+        loop {
+            let Some(id) = scan.id() else { return Err(What::Number) };
+            batch.lists.push(id);
+            if scan.mark(b',') {
+                continue;
+            }
+            if scan.mark(b']') {
+                break;
+            }
+            return Err(What::Syntax);
+        }
+    }
+    packed(start, batch.lists.len() - start)
+}
+
+/// A recursor's rules, onto the batch's lists: constructor, nfields and right-hand side each.
+fn rules(scan: &mut Scan, batch: &mut Batch) -> Result<u64, What> {
+    if !scan.mark(b'[') {
+        return Err(What::Syntax);
+    }
+    // Their own lists, of which the format has none, would come between the rules.
+    let mut found: Vec<u32> = Vec::new();
+    if !scan.mark(b']') {
+        loop {
+            let mut rule = Fields::new();
+            object(scan, batch, &mut rule)?;
+            rule.has(bit(CTOR) | bit(NFIELDS) | bit(RHS))?;
+            found.push(rule.id(CTOR)?);
+            found.push(rule.id(NFIELDS)?);
+            found.push(rule.id(RHS)?);
+            if scan.mark(b',') {
+                continue;
+            }
+            if scan.mark(b']') {
+                break;
+            }
+            return Err(What::Syntax);
+        }
+    }
+    let start = batch.lists.len();
+    batch.lists.extend_from_slice(&found);
+    packed(start, found.len())
+}
+
+fn number(scan: &mut Scan) -> Result<u64, What> {
+    match scan.number() {
+        Some(value) => Ok(value),
+        None => Err(What::Number),
+    }
+}
+
+/// The value of a key, by the kind that the key has.
+fn value(scan: &mut Scan, batch: &mut Batch, key: usize) -> Result<u64, What> {
+    if key == US || key == ALL || key == LEVEL_PARAMS || key == CTORS {
+        return ids(scan, batch);
+    }
+    if key == RULES {
+        return rules(scan, batch);
+    }
+    if key == NONDEP || key == IS_UNSAFE || key == K || key == IS_REC || key == IS_REFLEXIVE {
+        return match scan.boolean() {
+            Some(flag) => Ok(flag as u64),
+            None => Err(What::Syntax),
+        };
+    }
+    if key == BINDER {
+        return word(scan, &[b"default", b"implicit", b"strictImplicit", b"instImplicit"]);
+    }
+    if key == SAFETY {
+        return word(scan, &[b"safe", b"unsafe", b"partial"]);
+    }
+    if key == KIND {
+        return word(scan, &[b"type", b"ctor", b"lift", b"ind"]);
+    }
+    if key == HINTS {
+        if scan.peek() == b'"' {
+            return word(scan, &[b"opaque", b"abbrev"]);
+        }
+        if !(scan.mark(b'{') && scan.text(b"\"regular\"") && scan.mark(b':')) {
+            return Err(What::Syntax);
+        }
+        let height = number(scan)?;
+        if !scan.mark(b'}') {
+            return Err(What::Syntax);
+        }
+        // Lean's heights are 32 bits. Two are taken by the words above.
+        return if height < 0xffff_fffe { Ok(height + 2) } else { Err(What::Number) };
+    }
+    if key == STR {
+        let start = batch.text.len();
+        if !scan.string(&mut batch.text) {
+            return Err(What::Syntax);
+        }
+        return packed(start, batch.text.len() - start);
+    }
+    number(scan)
+}
+
+/// An object whose keys are among those above. A key may come once.
+fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(), What> {
+    if !scan.mark(b'{') {
+        return Err(What::Syntax);
+    }
+    if scan.mark(b'}') {
+        return Ok(());
+    }
+    loop {
+        let Some(range) = scan.key() else { return Err(What::Syntax) };
+        let key = key_of(scan, range);
+        if key == OTHER {
+            if !scan.skip() {
+                return Err(What::Syntax);
+            }
+        } else {
+            if fields.seen & bit(key) != 0 {
+                return Err(What::Syntax);
+            }
+            fields.v[key] = value(scan, batch, key)?;
+            fields.seen |= bit(key);
+        }
+        if scan.mark(b',') {
+            continue;
+        }
+        if scan.mark(b'}') {
+            return Ok(());
+        }
+        return Err(What::Syntax);
+    }
+}
+
+/// Moves a list from the batch's lists to its words, after its count.
+fn keep(batch: &mut Batch, fields: &Fields, key: usize) {
+    let start = fields.start(key) as usize;
+    let count = fields.count(key) as usize;
+    batch.words.push(count as u32);
+    let mut k = 0;
+    while k < count {
+        let word = batch.lists[start + k];
+        batch.words.push(word);
+        k += 1;
+    }
+}
+
+fn flags(fields: &Fields) -> u32 {
+    let mut flags = 0;
+    if fields.v[IS_UNSAFE] == 1 || fields.v[SAFETY] == 1 {
+        flags |= orleans_term::decl::UNSAFE;
+    }
+    if fields.v[SAFETY] == 2 {
+        flags |= orleans_term::decl::PARTIAL;
+    }
+    if fields.v[K] == 1 {
+        flags |= orleans_term::decl::K;
+    }
+    if fields.v[IS_REC] == 1 {
+        flags |= orleans_term::decl::IS_REC;
+    }
+    if fields.v[IS_REFLEXIVE] == 1 {
+        flags |= orleans_term::decl::IS_REFLEXIVE;
+    }
+    flags
+}
+
+/// An axiom, a definition, a theorem, an opaque constant or a part of the quotient.
+fn plain(scan: &mut Scan, batch: &mut Batch, tag: Tag) -> Result<Record, What> {
+    let mut fields = Fields::new();
+    object(scan, batch, &mut fields)?;
+    let mut needs = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS);
+    let mut hint = 0;
+    if tag == Tag::Def {
+        needs |= bit(VALUE) | bit(HINTS) | bit(SAFETY);
+        hint = fields.id(HINTS)?;
+    } else if tag == Tag::Thm || tag == Tag::Opaque {
+        needs |= bit(VALUE);
+    } else if tag == Tag::Quot {
+        needs |= bit(KIND);
+        hint = fields.id(KIND)?;
+    }
+    fields.has(needs)?;
+    let at = batch.words.len();
+    batch.words.push(fields.id(NAME)?);
+    batch.words.push(fields.id(TYPE)?);
+    batch.words.push(fields.id(VALUE)?);
+    batch.words.push(flags(&fields));
+    batch.words.push(hint);
+    keep(batch, &fields, LEVEL_PARAMS);
+    keep(batch, &fields, ALL);
+    batch.lists.clear();
+    Ok(Record { tag, id: 0, a: offset(at)?, b: 0, c: 0, d: 0 })
+}
+
+/// One of an inductive block's three lists. `part` is 0 for types, 1 for constructors and 2 for
+/// recursors. Gives how many it held.
+fn members(scan: &mut Scan, batch: &mut Batch, part: u32) -> Result<u32, What> {
+    if !scan.mark(b'[') {
+        return Err(What::Syntax);
+    }
+    let mut count = 0;
+    if scan.mark(b']') {
+        return Ok(0);
+    }
+    loop {
+        let mut fields = Fields::new();
+        object(scan, batch, &mut fields)?;
+        let common = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS) | bit(NUM_PARAMS);
+        batch.words.push(fields.id(NAME)?);
+        batch.words.push(fields.id(TYPE)?);
+        batch.words.push(flags(&fields));
+        if part == 0 {
+            fields.has(common | bit(NUM_INDICES) | bit(ALL) | bit(CTORS))?;
+            batch.words.push(fields.id(NUM_PARAMS)?);
+            batch.words.push(fields.id(NUM_INDICES)?);
+            batch.words.push(fields.id(NUM_NESTED)?);
+            keep(batch, &fields, LEVEL_PARAMS);
+            keep(batch, &fields, ALL);
+            keep(batch, &fields, CTORS);
+        } else if part == 1 {
+            fields.has(common | bit(INDUCT) | bit(CIDX) | bit(NUM_FIELDS))?;
+            batch.words.push(fields.id(INDUCT)?);
+            batch.words.push(fields.id(CIDX)?);
+            batch.words.push(fields.id(NUM_PARAMS)?);
+            batch.words.push(fields.id(NUM_FIELDS)?);
+            keep(batch, &fields, LEVEL_PARAMS);
+        } else {
+            fields.has(common | bit(NUM_INDICES) | bit(NUM_MOTIVES) | bit(NUM_MINORS) | bit(ALL) | bit(RULES) | bit(K))?;
+            batch.words.push(fields.id(NUM_PARAMS)?);
+            batch.words.push(fields.id(NUM_INDICES)?);
+            batch.words.push(fields.id(NUM_MOTIVES)?);
+            batch.words.push(fields.id(NUM_MINORS)?);
+            keep(batch, &fields, LEVEL_PARAMS);
+            keep(batch, &fields, ALL);
+            keep(batch, &fields, RULES);
+        }
+        batch.lists.clear();
+        if count == 0xffff_ffff {
+            return Err(What::Number);
+        }
+        count += 1;
+        if scan.mark(b',') {
+            continue;
+        }
+        if scan.mark(b']') {
+            return Ok(count);
+        }
+        return Err(What::Syntax);
+    }
+}
+
+/// An inductive block. In the batch's words it is three counts, then in the file's order of keys
+/// the parts, each after a word that says which part it is.
+///
+/// A type is name, type, flags, numParams, numIndices, numNested, then its universe parameters,
+/// its `all` list and its constructors' names, each after its count. A constructor is name, type,
+/// flags, its type's name, cidx, numParams, numFields, then its universe parameters. A recursor is
+/// name, type, flags, numParams, numIndices, numMotives, numMinors, then its universe parameters,
+/// its `all` list and its rules, where a rule counts as three words.
+fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
+    if !scan.mark(b'{') {
+        return Err(What::Syntax);
+    }
+    let at = batch.words.len();
+    batch.words.extend_from_slice(&[0, 0, 0]);
+    let mut seen = 0u32;
+    loop {
+        let Some(range) = scan.key() else { return Err(What::Syntax) };
+        let part = if scan.is(range, b"types") {
+            0
+        } else if scan.is(range, b"ctors") {
+            1
+        } else if scan.is(range, b"recs") {
+            2
+        } else {
+            3
+        };
+        if part == 3 {
+            if !scan.skip() {
+                return Err(What::Syntax);
+            }
+        } else {
+            if seen & (1 << part) != 0 {
+                return Err(What::Syntax);
+            }
+            seen |= 1 << part;
+            batch.words.push(part);
+            let count = members(scan, batch, part)?;
+            batch.words[at + part as usize] = count;
+        }
+        if scan.mark(b',') {
+            continue;
+        }
+        if scan.mark(b'}') {
+            break;
+        }
+        return Err(What::Syntax);
+    }
+    if seen != 7 {
+        return Err(What::Missing);
+    }
+    Ok(Record { tag: Tag::Inductive, id: 0, a: offset(at)?, b: 0, c: 0, d: 0 })
+}
+
+/// The first line: the format's version and Lean's, as text.
+fn meta(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
+    if !scan.mark(b'{') {
+        return Err(What::Syntax);
+    }
+    let mut record = Record { tag: Tag::Meta, id: 0, a: 0, b: 0, c: 0, d: 0 };
+    loop {
+        let Some(range) = scan.key() else { return Err(What::Syntax) };
+        let format = scan.is(range, b"format");
+        if format || scan.is(range, b"lean") {
+            if !scan.mark(b'{') {
+                return Err(What::Syntax);
+            }
+            loop {
+                let Some(inner) = scan.key() else { return Err(What::Syntax) };
+                if scan.is(inner, b"version") {
+                    let start = batch.text.len();
+                    if !scan.string(&mut batch.text) {
+                        return Err(What::Syntax);
+                    }
+                    let found = packed(start, batch.text.len() - start)?;
+                    if format {
+                        record.a = (found >> 32) as u32;
+                        record.b = (found & 0xffff_ffff) as u32;
+                    } else {
+                        record.c = (found >> 32) as u32;
+                        record.d = (found & 0xffff_ffff) as u32;
+                    }
+                } else if !scan.skip() {
+                    return Err(What::Syntax);
+                }
+                if scan.mark(b',') {
+                    continue;
+                }
+                if scan.mark(b'}') {
+                    break;
+                }
+                return Err(What::Syntax);
+            }
+        } else if !scan.skip() {
+            return Err(What::Syntax);
+        }
+        if scan.mark(b',') {
+            continue;
+        }
+        if scan.mark(b'}') {
+            return Ok(record);
+        }
+        return Err(What::Syntax);
+    }
+}
+
+fn pair(scan: &mut Scan) -> Result<(u32, u32), What> {
+    if !scan.mark(b'[') {
+        return Err(What::Syntax);
+    }
+    let Some(left) = scan.id() else { return Err(What::Number) };
+    if !scan.mark(b',') {
+        return Err(What::Syntax);
+    }
+    let Some(right) = scan.id() else { return Err(What::Number) };
+    if !scan.mark(b']') {
+        return Err(What::Syntax);
+    }
+    Ok((left, right))
+}
+
+fn one(scan: &mut Scan, tag: Tag) -> Result<Record, What> {
+    match scan.id() {
+        Some(a) => Ok(Record { tag, id: 0, a, b: 0, c: 0, d: 0 }),
+        None => Err(What::Number),
+    }
+}
+
+fn literal(scan: &mut Scan, batch: &mut Batch, tag: Tag) -> Result<Record, What> {
+    let start = batch.text.len();
+    if !scan.string(&mut batch.text) {
+        return Err(What::Syntax);
+    }
+    let found = packed(start, batch.text.len() - start)?;
+    Ok(Record { tag, id: 0, a: 0, b: (found >> 32) as u32, c: (found & 0xffff_ffff) as u32, d: 0 })
+}
+
+/// What a record is, from the key that says so and the value after it.
+fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Record, What> {
+    if scan.is(range, b"succ") {
+        return one(scan, Tag::LevelSucc);
+    }
+    if scan.is(range, b"param") {
+        return one(scan, Tag::LevelParam);
+    }
+    if scan.is(range, b"bvar") {
+        return one(scan, Tag::BVar);
+    }
+    if scan.is(range, b"sort") {
+        return one(scan, Tag::Sort);
+    }
+    if scan.is(range, b"max") || scan.is(range, b"imax") {
+        let tag = if scan.is(range, b"max") { Tag::LevelMax } else { Tag::LevelIMax };
+        let (a, b) = pair(scan)?;
+        return Ok(Record { tag, id: 0, a, b, c: 0, d: 0 });
+    }
+    if scan.is(range, b"natVal") {
+        return literal(scan, batch, Tag::Nat);
+    }
+    if scan.is(range, b"strVal") {
+        return literal(scan, batch, Tag::Str);
+    }
+    if scan.is(range, b"axiom") {
+        return plain(scan, batch, Tag::Axiom);
+    }
+    if scan.is(range, b"def") {
+        return plain(scan, batch, Tag::Def);
+    }
+    if scan.is(range, b"thm") {
+        return plain(scan, batch, Tag::Thm);
+    }
+    if scan.is(range, b"opaque") {
+        return plain(scan, batch, Tag::Opaque);
+    }
+    if scan.is(range, b"quot") {
+        return plain(scan, batch, Tag::Quot);
+    }
+    if scan.is(range, b"inductive") {
+        return inductive(scan, batch);
+    }
+    if scan.is(range, b"meta") {
+        return meta(scan, batch);
+    }
+    let mut fields = Fields::new();
+    object(scan, batch, &mut fields)?;
+    let record = if scan.is(range, b"app") {
+        fields.has(bit(FN) | bit(ARG))?;
+        Record { tag: Tag::App, id: 0, a: fields.id(FN)?, b: fields.id(ARG)?, c: 0, d: 0 }
+    } else if scan.is(range, b"forallE") || scan.is(range, b"lam") {
+        fields.has(bit(NAME) | bit(TYPE) | bit(BODY) | bit(BINDER))?;
+        let tag = if scan.is(range, b"lam") { Tag::Lam } else { Tag::Pi };
+        Record { tag, id: 0, a: fields.id(NAME)?, b: fields.id(TYPE)?, c: fields.id(BODY)?, d: fields.id(BINDER)? }
+    } else if scan.is(range, b"const") {
+        fields.has(bit(NAME) | bit(US))?;
+        let at = batch.words.len();
+        let count = fields.count(US);
+        let mut k = 0;
+        while k < count as usize {
+            let level = batch.lists[fields.start(US) as usize + k];
+            batch.words.push(level);
+            k += 1;
+        }
+        Record { tag: Tag::Const, id: 0, a: fields.id(NAME)?, b: offset(at)?, c: count, d: 0 }
+    } else if scan.is(range, b"str") {
+        fields.has(bit(PRE) | bit(STR))?;
+        Record { tag: Tag::NameStr, id: 0, a: fields.id(PRE)?, b: fields.start(STR), c: fields.count(STR), d: 0 }
+    } else if scan.is(range, b"num") {
+        fields.has(bit(PRE) | bit(I))?;
+        let number = fields.v[I];
+        Record {
+            tag: Tag::NameNum,
+            id: 0,
+            a: fields.id(PRE)?,
+            b: (number & 0xffff_ffff) as u32,
+            c: (number >> 32) as u32,
+            d: 0,
+        }
+    } else if scan.is(range, b"letE") {
+        fields.has(bit(TYPE) | bit(VALUE) | bit(BODY))?;
+        Record { tag: Tag::Let, id: 0, a: fields.id(TYPE)?, b: fields.id(VALUE)?, c: fields.id(BODY)?, d: fields.id(NONDEP)? }
+    } else if scan.is(range, b"proj") {
+        fields.has(bit(TYPE_NAME) | bit(IDX) | bit(STRUCT))?;
+        Record { tag: Tag::Proj, id: 0, a: fields.id(TYPE_NAME)?, b: fields.id(IDX)?, c: fields.id(STRUCT)?, d: 0 }
+    } else if scan.is(range, b"mdata") {
+        fields.has(bit(EXPR))?;
+        Record { tag: Tag::MData, id: 0, a: fields.id(EXPR)?, b: 0, c: 0, d: 0 }
+    } else {
+        return Err(What::Syntax);
+    };
+    batch.lists.clear();
+    Ok(record)
+}
+
+/// Which of the three id keys a record of this tag needs: 1 `in`, 2 `il`, 3 `ie`, or 0 for none.
+fn id_key(tag: Tag) -> u32 {
+    match tag {
+        Tag::NameStr | Tag::NameNum => 1,
+        Tag::LevelSucc | Tag::LevelMax | Tag::LevelIMax | Tag::LevelParam => 2,
+        Tag::Axiom | Tag::Def | Tag::Thm | Tag::Opaque | Tag::Quot | Tag::Inductive | Tag::Meta => 0,
+        _ => 3,
+    }
+}
+
+/// One line, with its keys in any order.
+fn general(scan: &mut Scan, batch: &mut Batch) -> Result<(), What> {
+    scan.space();
+    if scan.done() {
+        return Ok(());
+    }
+    if !scan.mark(b'{') {
+        return Err(What::Syntax);
+    }
+    let mut id = 0;
+    let mut id_seen = 0;
+    let mut found: Option<Record> = None;
+    loop {
+        let Some(range) = scan.key() else { return Err(What::Syntax) };
+        let which = if scan.is(range, b"ie") {
+            3
+        } else if scan.is(range, b"in") {
+            1
+        } else if scan.is(range, b"il") {
+            2
+        } else {
+            0
+        };
+        if which != 0 {
+            if id_seen != 0 {
+                return Err(What::Syntax);
+            }
+            id_seen = which;
+            let Some(value) = scan.id() else { return Err(What::Number) };
+            id = value;
+        } else {
+            if found.is_some() {
+                return Err(What::Syntax);
+            }
+            found = Some(body(scan, batch, range)?);
+        }
+        if scan.mark(b',') {
+            continue;
+        }
+        if scan.mark(b'}') {
+            break;
+        }
+        return Err(What::Syntax);
+    }
+    if !scan.done() {
+        return Err(What::Syntax);
+    }
+    let Some(mut record) = found else { return Err(What::Missing) };
+    if id_key(record.tag) != id_seen {
+        return Err(What::Missing);
+    }
+    record.id = id;
+    batch.records.push(record);
+    Ok(())
+}
+
+// The shapes that lean4export writes for nearly every line, read without the tables above. Each
+// gives `false` for anything else, having added nothing to the batch, and the line is read again
+// by `general`. The opening `{"` and the key's first letter are behind the scanner already.
+
+/// `{"app":{"arg":N,"fn":N},"ie":N}`
+#[inline(always)]
+fn application(scan: &mut Scan, batch: &mut Batch) -> bool {
+    if !scan.text(b"app\":{\"arg\":") {
+        return false;
+    }
+    let Some(argument) = scan.id() else { return false };
+    if !scan.text(b",\"fn\":") {
+        return false;
+    }
+    let Some(function) = scan.id() else { return false };
+    if !scan.text(b"},\"ie\":") {
+        return false;
+    }
+    let Some(id) = scan.id() else { return false };
+    if !(scan.eat(b'}') && scan.done()) {
+        return false;
+    }
+    batch.records.push(Record { tag: Tag::App, id, a: function, b: argument, c: 0, d: 0 });
+    true
+}
+
+/// `{"binderInfo":"WORD","body":N,"name":N,"type":N}`, into a record without its id.
+#[inline(always)]
+fn binder(scan: &mut Scan, tag: Tag) -> Option<Record> {
+    if !scan.text(b"{\"binderInfo\":\"") {
+        return None;
+    }
+    let info = match scan.peek() {
+        b'd' => if scan.text(b"default\"") { 0 } else { return None },
+        b's' => if scan.text(b"strictImplicit\"") { 2 } else { return None },
+        b'i' => {
+            if !scan.eat(b'i') {
+                return None;
+            }
+            if scan.peek() == b'm' {
+                if scan.text(b"mplicit\"") { 1 } else { return None }
+            } else if scan.text(b"nstImplicit\"") {
+                3
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    if !scan.text(b",\"body\":") {
+        return None;
+    }
+    let Some(body) = scan.id() else { return None };
+    if !scan.text(b",\"name\":") {
+        return None;
+    }
+    let Some(name) = scan.id() else { return None };
+    if !scan.text(b",\"type\":") {
+        return None;
+    }
+    let Some(ty) = scan.id() else { return None };
+    if !scan.eat(b'}') {
+        return None;
+    }
+    Some(Record { tag, id: 0, a: name, b: ty, c: body, d: info })
+}
+
+/// `{"forallE":{..},"ie":N}`
+#[inline(always)]
+fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
+    if !scan.text(b"forallE\":") {
+        return false;
+    }
+    let Some(mut record) = binder(scan, Tag::Pi) else { return false };
+    if !scan.text(b",\"ie\":") {
+        return false;
+    }
+    let Some(id) = scan.id() else { return false };
+    if !(scan.eat(b'}') && scan.done()) {
+        return false;
+    }
+    record.id = id;
+    batch.records.push(record);
+    true
+}
+
+/// `{"ie":N,"lam":{..}}` and `{"in":N,"str":{"pre":N,"str":"TEXT"}}`
+#[inline(always)]
+fn lambda_or_name(scan: &mut Scan, batch: &mut Batch) -> bool {
+    if !scan.eat(b'i') {
+        return false;
+    }
+    if scan.peek() == b'e' {
+        if !scan.text(b"e\":") {
+            return false;
+        }
+        let Some(id) = scan.id() else { return false };
+        if !scan.text(b",\"lam\":") {
+            return false;
+        }
+        let Some(mut record) = binder(scan, Tag::Lam) else { return false };
+        if !(scan.eat(b'}') && scan.done()) {
+            return false;
+        }
+        record.id = id;
+        batch.records.push(record);
+        return true;
+    }
+    if !scan.text(b"n\":") {
+        return false;
+    }
+    let Some(id) = scan.id() else { return false };
+    if !scan.text(b",\"str\":{\"pre\":") {
+        return false;
+    }
+    let Some(pre) = scan.id() else { return false };
+    if !scan.text(b",\"str\":") {
+        return false;
+    }
+    let start = batch.text.len();
+    if !(start <= 0xffff_ffff && scan.string(&mut batch.text) && scan.text(b"}}") && scan.done()) {
+        batch.text.truncate(start);
+        return false;
+    }
+    let length = batch.text.len() - start;
+    if length > 0xffff_ffff {
+        batch.text.truncate(start);
+        return false;
+    }
+    batch.records.push(Record { tag: Tag::NameStr, id, a: pre, b: start as u32, c: length as u32, d: 0 });
+    true
+}
+
+#[inline(always)]
+fn usual(scan: &mut Scan, batch: &mut Batch) -> bool {
+    if !scan.text(b"{\"") {
+        return false;
+    }
+    match scan.peek() {
+        b'a' => application(scan, batch),
+        b'f' => function_type(scan, batch),
+        b'i' => lambda_or_name(scan, batch),
+        _ => false,
+    }
+}
+
+/// Decodes whole lines into `batch`, after what it holds. `bytes` must end in a newline.
+/// On an error, `batch.line` and `batch.refused` say where and why, and the result is `false`.
+pub fn decode(bytes: &[u8], batch: &mut Batch) -> bool {
+    let mut scan = Scan::new(bytes, 0);
+    let mut line = 0;
+    loop {
+        let start = scan.at;
+        if !usual(&mut scan, batch) {
+            scan.at = start;
+            if let Err(what) = general(&mut scan, batch) {
+                batch.line = line;
+                batch.refused = Some(what);
+                return false;
+            }
+        }
+        if !scan.next_line() {
+            return true;
+        }
+        line += 1;
+    }
+}

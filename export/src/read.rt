@@ -1,0 +1,369 @@
+//! Resolving records into a store, and the loop that reads a file.
+
+use crate::record::{Batch, Record, Tag, What, decode};
+use orleans_term::{DeclKind, Fault, Store};
+use std::fs::File;
+use std::io::Read;
+use std::thread;
+use std::time::Instant;
+
+/// The major version of lean4export's format that `record` decodes.
+const FORMAT_MAJOR: &[u8] = b"3.";
+
+/// What a file said about itself, and what reading it took.
+#[derive(Drop)]
+pub struct Info {
+    /// The format's version and Lean's, as the first line gives them.
+    pub format: Vec<u8>,
+    pub lean: Vec<u8>,
+    pub records: u64,
+    pub bytes: u64,
+    pub decode_nanos: u64,
+    pub resolve_nanos: u64,
+}
+
+#[derive(Drop)]
+pub enum Failure {
+    /// The file can't be opened or read.
+    Io,
+    /// The file was refused at about this line, counted from 1.
+    Refused(u64, What),
+}
+
+fn stored<T>(result: Result<T, Fault>) -> Result<T, What> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(fault) => Err(What::Store(fault)),
+    }
+}
+
+/// The record's id has to be the one that the store gives next, and to be the one that it gave.
+fn placed(record: &Record, next: usize, given: u32) -> Result<(), What> {
+    if record.id as usize != next {
+        Err(What::Order)
+    } else if given != record.id {
+        Err(What::Repeated)
+    } else {
+        Ok(())
+    }
+}
+
+fn span(words: &[u32], at: usize) -> (&[u32], usize) {
+    let count = words[at] as usize;
+    (&words[at + 1..at + 1 + count], at + 1 + count)
+}
+
+fn plain(words: &[u32], at: usize, kind: DeclKind, store: &mut Store) -> Result<(), What> {
+    let (params, next) = span(words, at + 5);
+    let (all, _) = span(words, next);
+    let block = store.block();
+    stored(store.plain(kind, words[at + 3], words[at + 4], words[at], params, words[at + 1], words[at + 2], all, block))
+}
+
+fn inductive(words: &[u32], start: usize, store: &mut Store) -> Result<(), What> {
+    let block = store.block();
+    let mut at = start + 3;
+    let mut parts = 0;
+    while parts < 3 {
+        let part = words[at];
+        let count = words[start + part as usize];
+        at += 1;
+        let mut k = 0;
+        while k < count {
+            let name = words[at];
+            let ty = words[at + 1];
+            let flags = words[at + 2];
+            if part == 0 {
+                let numbers = [words[at + 3], words[at + 4], words[at + 5]];
+                let (params, next) = span(words, at + 6);
+                let (all, next) = span(words, next);
+                let (constructors, next) = span(words, next);
+                stored(store.inductive(flags, name, params, ty, numbers, all, constructors, block))?;
+                at = next;
+            } else if part == 1 {
+                let numbers = [words[at + 4], words[at + 5], words[at + 6]];
+                let (params, next) = span(words, at + 7);
+                stored(store.constructor(flags, name, params, ty, words[at + 3], numbers, block))?;
+                at = next;
+            } else {
+                let numbers = [words[at + 3], words[at + 4], words[at + 5], words[at + 6]];
+                let (params, next) = span(words, at + 7);
+                let (all, next) = span(words, next);
+                let (rules, next) = span(words, next);
+                stored(store.recursor(flags, name, params, ty, numbers, all, rules, block))?;
+                at = next;
+            }
+            k += 1;
+        }
+        parts += 1;
+    }
+    Ok(())
+}
+
+fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Info) -> Result<(), What> {
+    let text = &batch.text;
+    let words = &batch.words;
+    let from = record.b as usize;
+    let to = from + record.c as usize;
+    match record.tag {
+        Tag::App => {
+            let next = store.nodes.len();
+            let id = stored(store.app(record.a, record.b))?;
+            placed(record, next, id)
+        }
+        Tag::Lam | Tag::Pi => {
+            let next = store.nodes.len();
+            let id = stored(store.binder(record.tag == Tag::Lam, record.d, record.a, record.b, record.c))?;
+            placed(record, next, id)
+        }
+        Tag::Const => {
+            let next = store.nodes.len();
+            let id = stored(store.constant(record.a, &words[from..to]))?;
+            placed(record, next, id)
+        }
+        Tag::BVar => {
+            let next = store.nodes.len();
+            let id = stored(store.bvar(record.a as u64))?;
+            placed(record, next, id)
+        }
+        Tag::Sort => {
+            let next = store.nodes.len();
+            let id = stored(store.sort(record.a))?;
+            placed(record, next, id)
+        }
+        Tag::Let => {
+            let next = store.nodes.len();
+            let id = stored(store.let_in(record.d == 1, record.a, record.b, record.c))?;
+            placed(record, next, id)
+        }
+        Tag::Proj => {
+            let next = store.nodes.len();
+            let id = stored(store.proj(record.a, record.b as u64, record.c))?;
+            placed(record, next, id)
+        }
+        Tag::Nat => {
+            let next = store.nodes.len();
+            let id = stored(store.nat(&text[from..to]))?;
+            placed(record, next, id)
+        }
+        Tag::Str => {
+            let next = store.nodes.len();
+            let id = stored(store.string(&text[from..to]))?;
+            placed(record, next, id)
+        }
+        Tag::MData => {
+            let next = store.nodes.len();
+            let id = stored(store.again(record.a))?;
+            placed(record, next, id)
+        }
+        Tag::NameStr => {
+            let next = store.names.len();
+            let id = stored(store.name_text(record.a, &text[from..to]))?;
+            placed(record, next, id)
+        }
+        Tag::NameNum => {
+            let next = store.names.len();
+            let number = ((record.c as u64) << 32) | record.b as u64;
+            let id = stored(store.name_number(record.a, number))?;
+            placed(record, next, id)
+        }
+        Tag::LevelSucc => {
+            let next = store.levels.len();
+            let id = stored(store.level_succ(record.a))?;
+            placed(record, next, id)
+        }
+        Tag::LevelMax | Tag::LevelIMax => {
+            let next = store.levels.len();
+            let id = stored(store.level_max(record.tag == Tag::LevelIMax, record.a, record.b))?;
+            placed(record, next, id)
+        }
+        Tag::LevelParam => {
+            let next = store.levels.len();
+            let id = stored(store.level_param(record.a))?;
+            placed(record, next, id)
+        }
+        Tag::Axiom => plain(words, record.a as usize, DeclKind::Axiom, store),
+        Tag::Def => plain(words, record.a as usize, DeclKind::Def, store),
+        Tag::Thm => plain(words, record.a as usize, DeclKind::Thm, store),
+        Tag::Opaque => plain(words, record.a as usize, DeclKind::Opaque, store),
+        Tag::Quot => plain(words, record.a as usize, DeclKind::Quot, store),
+        Tag::Inductive => inductive(words, record.a as usize, store),
+        Tag::Meta => {
+            if info.format.len() > 0 {
+                return Err(What::Syntax);
+            }
+            let format = &text[record.a as usize..(record.a + record.b) as usize];
+            if format.len() < FORMAT_MAJOR.len() || format[..FORMAT_MAJOR.len()] != *FORMAT_MAJOR {
+                return Err(What::Version);
+            }
+            info.format.extend_from_slice(format);
+            info.lean.extend_from_slice(&text[record.c as usize..(record.c + record.d) as usize]);
+            Ok(())
+        }
+    }
+}
+
+/// Puts a batch's records into the store, in order. On an error, gives the record's place.
+/// A file has to say its format's version before anything else.
+pub fn resolve(batch: &Batch, store: &mut Store, info: &mut Info) -> Result<(), (usize, What)> {
+    let mut k = 0;
+    while k < batch.records.len() {
+        let record = &batch.records[k];
+        if info.format.len() == 0 && record.tag != Tag::Meta {
+            return Err((k, What::Version));
+        }
+        if let Err(what) = resolve_one(record, batch, store, info) {
+            return Err((k, what));
+        }
+        k += 1;
+    }
+    info.records += batch.records.len() as u64;
+    Ok(())
+}
+
+/// How many bytes of the file each thread decodes at a time.
+const SHARE: usize = 1 << 22;
+
+fn nanos(since: Instant) -> u64 {
+    since.elapsed().as_nanos() as u64
+}
+
+/// A read in progress. `line` counts the lines taken so far, from 1.
+#[derive(Drop)]
+struct Reading {
+    store: Store,
+    info: Info,
+    batches: Vec<Batch>,
+    line: u64,
+}
+
+/// Decodes `bytes`, whole lines that end in a newline: each batch takes a run of lines of about
+/// the same length, in order, and a thread of its own.
+fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
+    let share = bytes.len() / batches.len() + 1;
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut from = 0;
+        for batch in batches.iter_mut() {
+            batch.clear();
+            let mut to = if bytes.len() - from > share { from + share } else { bytes.len() };
+            while to < bytes.len() && bytes[to - 1] != b'\n' {
+                to += 1;
+            }
+            if from < to {
+                let part = &bytes[from..to];
+                handles.push(scope.spawn(move || decode(part, batch)));
+            }
+            from = to;
+        }
+        for handle in handles {
+            handle.join();
+        }
+    });
+}
+
+impl Reading {
+    fn new(threads: usize) -> Reading {
+        let info = Info { format: Vec::new(), lean: Vec::new(), records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0 };
+        let mut batches: Vec<Batch> = Vec::new();
+        batches.push(Batch::new());
+        while batches.len() < threads {
+            batches.push(Batch::new());
+        }
+        Reading { store: Store::new(), info, batches, line: 1 }
+    }
+
+    /// Decodes whole lines on every batch's thread, then resolves them in order on this one.
+    ///
+    /// Resolving one window while the next is decoded was tried on 2026-12-25 and not kept: it
+    /// measured slower, but on a loaded machine, so the question is open (GOALS.md, status).
+    fn take(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        let start = Instant::now();
+        decode_all(bytes, &mut self.batches);
+        self.info.decode_nanos += nanos(start);
+        let start = Instant::now();
+        for batch in self.batches.iter() {
+            // The records before a refused line are sound, and one of them may be refused first.
+            if let Err((at, what)) = resolve(batch, &mut self.store, &mut self.info) {
+                return Err(Failure::Refused(self.line + at as u64, what));
+            }
+            if let Some(what) = batch.refused {
+                return Err(Failure::Refused(self.line + batch.line as u64, what));
+            }
+            self.line += batch.records.len() as u64;
+        }
+        self.info.resolve_nanos += nanos(start);
+        Ok(())
+    }
+
+    /// Gives the store, if the file said which format it is.
+    fn end(self) -> Result<(Store, Info), Failure> {
+        let Reading { store, info, batches: _, line: _ } = self;
+        if info.format.len() == 0 {
+            return Err(Failure::Refused(1, What::Version));
+        }
+        Ok((store, info))
+    }
+}
+
+/// Reads an export that is in memory into a new store, decoding on this many threads.
+pub fn read_bytes(bytes: &[u8], threads: usize) -> Result<(Store, Info), Failure> {
+    let mut reading = Reading::new(threads);
+    reading.info.bytes = bytes.len() as u64;
+    if bytes.len() > 0 && bytes[bytes.len() - 1] == b'\n' {
+        reading.take(bytes)?;
+    } else if bytes.len() > 0 {
+        let mut whole: Vec<u8> = Vec::new();
+        whole.extend_from_slice(bytes);
+        whole.push(b'\n');
+        reading.take(&whole)?;
+    }
+    reading.end()
+}
+
+/// Reads an export from a file into a new store, decoding on this many threads.
+pub fn read_file(path: &str, threads: usize) -> Result<(Store, Info), Failure> {
+    let Ok(mut file) = File::open(path) else { return Err(Failure::Io) };
+    let mut reading = Reading::new(threads);
+    let mut buffer: Vec<u8> = Vec::zeroed(reading.batches.len() * SHARE);
+    // How much of the buffer is in use.
+    let mut filled = 0;
+    let mut ended = false;
+    while !ended {
+        if filled + 1 >= buffer.len() {
+            let longer = buffer.len() * 2;
+            buffer.resize(longer, 0);
+        }
+        // One byte is kept free, for the newline that a file's last line may lack.
+        let room = buffer.len() - 1;
+        while filled < room && !ended {
+            let Ok(got) = file.read(&mut buffer[filled..room]) else { return Err(Failure::Io) };
+            reading.info.bytes += got as u64;
+            filled += got;
+            ended = got == 0;
+        }
+        let mut end = filled;
+        if ended {
+            if filled > 0 && buffer[filled - 1] != b'\n' {
+                buffer[filled] = b'\n';
+                filled += 1;
+                end = filled;
+            }
+        } else {
+            while end > 0 && buffer[end - 1] != b'\n' {
+                end -= 1;
+            }
+        }
+        if end == 0 {
+            continue;
+        }
+        reading.take(&buffer[..end])?;
+        let mut k = end;
+        while k < filled {
+            buffer[k - end] = buffer[k];
+            k += 1;
+        }
+        filled -= end;
+    }
+    reading.end()
+}

@@ -1,0 +1,85 @@
+#![targets("x86_64-linux")]
+
+//! Reading a lean4export NDJSON file into a store.
+//!
+//! `scan` reads JSON in place, `record` decodes lines into records without touching a store, and
+//! `read` resolves records in the file's order, where the store checks every id. Only `record`
+//! knows the format's keys, and only `read` knows which versions of it are accepted.
+
+pub mod read;
+pub mod record;
+pub mod scan;
+
+pub use read::{Failure, Info, read_bytes, read_file};
+pub use record::What;
+
+#[cfg(test)]
+mod tests {
+    use super::{Failure, What, read_bytes};
+    use orleans_term::{DeclKind, Fault, Kind};
+
+    const META: &[u8] = b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"x\",\"version\":\"4.37.0\"}}}\n";
+
+    fn with_meta(lines: &[u8]) -> Vec<u8> {
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META);
+        all.extend_from_slice(lines);
+        all
+    }
+
+    fn refusal(lines: &[u8], threads: usize) -> Option<(u64, What)> {
+        match read_bytes(&with_meta(lines), threads) {
+            Err(Failure::Refused(line, what)) => Some((line, what)),
+            _ => None,
+        }
+    }
+
+    /// `def id.{u} : Sort u -> Sort u := fun x => x`, more or less, in both orders of keys.
+    const SMALL: &[u8] = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"id\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u\"}}\n{\"il\":1,\"param\":2}\n{\"ie\":0,\"sort\":1}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":2,\"type\":0},\"ie\":1}\n{\"bvar\":0,\"ie\":2}\n{\"ie\":3,\"lam\":{\"type\":0,\"name\":2,\"body\":2,\"binderInfo\":\"implicit\"}}\n{\"app\":{\"arg\":0,\"fn\":3},\"ie\":4}\n{\"ie\":5,\"natVal\":\"18446744073709551616\"}\n{\"ie\":6,\"strVal\":\"a\\u00e9\\n\"}\n{\"def\":{\"all\":[1],\"hints\":{\"regular\":7},\"levelParams\":[2],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":3}}";
+
+    #[test]
+    fn reads_a_small_export() {
+        for threads in [1usize, 3] {
+            let Ok((store, info)) = read_bytes(&with_meta(SMALL), threads) else { panic!() };
+            assert!(info.lean == b"4.37.0" && info.format == b"3.1.0");
+            assert!(store.names.len() == 3 && store.levels.len() == 2 && store.nodes.len() == 7);
+            // The lambda is closed, its body is not, and both mention a universe parameter.
+            assert!(store.nodes[3].kind() == Kind::Lam && store.nodes[3].loose() == 0 && store.nodes[3].has_param());
+            assert!(store.nodes[2].loose() == 1 && store.nodes[2].mask == 1);
+            assert!(store.nodes[5].kind() == Kind::BigNat && store.nodes[6].b == 4);
+            assert!(store.decls.len() == 1 && store.decls[0].kind == DeclKind::Def && store.decls[0].hint == 9);
+            assert!(store.decl_of[1] == 1);
+        }
+    }
+
+    #[test]
+    fn refuses_what_is_not_sound_to_store() {
+        // A child that comes later, an id out of order, a name twice, an open declaration.
+        assert!(refusal(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":0}\n", 1) == Some((2, What::Store(Fault::NoExpr))));
+        assert!(refusal(b"{\"il\":2,\"succ\":0}\n", 2) == Some((2, What::Order)));
+        assert!(refusal(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"a\"}}\n", 1) == Some((3, What::Repeated)));
+        assert!(
+            refusal(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\"}}\n{\"bvar\":0,\"ie\":0}\n{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n", 1)
+                == Some((4, What::Store(Fault::Open)))
+        );
+        assert!(refusal(b"{\"ie\":0,\"sort\":0", 1) == Some((2, What::Syntax)));
+        assert!(refusal(b"{\"ie\":0,\"sort\":99999999999}\n", 1) == Some((2, What::Number)));
+    }
+
+    #[test]
+    fn refuses_a_file_that_names_no_version() {
+        let none = match read_bytes(b"", 1) {
+            Err(Failure::Refused(1, What::Version)) => true,
+            _ => false,
+        };
+        let other = match read_bytes(b"{\"meta\":{\"format\":{\"version\":\"4.0.0\"},\"lean\":{\"version\":\"5\"}}}\n", 1) {
+            Err(Failure::Refused(1, What::Version)) => true,
+            _ => false,
+        };
+        let late = match read_bytes(b"{\"il\":1,\"succ\":0}\n", 1) {
+            Err(Failure::Refused(1, What::Version)) => true,
+            _ => false,
+        };
+        assert!(none && other && late);
+    }
+}
