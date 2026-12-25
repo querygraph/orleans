@@ -9,11 +9,13 @@ Orleans differs on purpose, the difference is in the last column.
 
 | Orleans | slean (`~/src/lean/slean`) | Gruszka (`~/src/lean/gruszka`) | Brought up to | Differences |
 | --- | --- | --- | --- | --- |
-| `export/src/scan.rt` | `engines/slean-olean/src/ndjson/json.rs`, `fast.rs` | Susz (`susz pack`, a separate crate) | slean 9290cba8bfd2 | Reads in place and never leaves a line; no general JSON value |
-| `export/src/record.rt` | `engines/slean-olean/src/ndjson/parse.rs` | Susz | slean 9290cba8bfd2 | Decoding touches no store, so batches decode on any thread |
-| `export/src/read.rt` | `engines/slean-olean/src/ndjson/read.rs`, `ports/slean-leanexport/src/parse.rs` | Susz | slean 9290cba8bfd2 | Requires dense ids in order and declines a file without them; a repeated name is declined |
-| `term/src/*.rt` | `engines/slean-term/src/{node,store,decl,ids}.rs` | `src/` term tables, `docs/architecture.md` | slean 9290cba8bfd2, gruszka 8600997709f9 | Five words a term as in LeanOx's `Store`; `mdata` is an alias; small `Nat` literals inline |
+| `export/src/scan.rt` | `engines/slean-olean/src/ndjson/json.rs`, `fast.rs` | Susz (`susz pack`, a separate crate) | slean 9e2e6eb1e955 | Reads in place and never leaves a line; no general JSON value |
+| `export/src/record.rt` | `engines/slean-olean/src/ndjson/parse.rs` | Susz | slean 9e2e6eb1e955 | Decoding touches no store, so batches decode on any thread |
+| `export/src/read.rt` | `engines/slean-olean/src/ndjson/read.rs`, `ports/slean-leanexport/src/parse.rs` | Susz | slean 9e2e6eb1e955 | Resolves in file order on one thread (slean places terms from its parsers); declines ids that are not places (slean maps them on a slow path); a repeated name is declined |
+| `term/src/*.rt` | `engines/slean-term/src/{node,store,decl,ids}.rs` | `src/` term tables, `docs/architecture.md` | slean 9e2e6eb1e955, gruszka 8600997709f9 | Five words a term as in LeanOx's `Store` (slean has 16 bytes and cold fields beside); small `Nat` literals inline; no hash index |
 | `orleans_kernel` (not started) | `engines/slean-kernel/src/{level,nbe/*,tc}.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | | |
 
 Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), reviewed at
 v4.37.0; the export format is `~/src/lean/lean4export`, format 3.1.0.
+
+Reviews of the references are in `reviews/`, one file a review, named by its date.

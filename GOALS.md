@@ -37,6 +37,12 @@ local facts and paths. Keep the status at the end current at every checkpoint.
 
 ### G3 · Sound, and in the end proved
 
+- **The contract is Lean's verdict.** Orleans accepts what Lean's kernel
+  accepts and rejects what it rejects, following `type_checker.cpp` rule for
+  rule. A shortcut that could change a verdict lands only with a proof that
+  it doesn't. slean learnt this the hard way in December 2026: a reused
+  variable number proved `False`, and it deleted its unproved shortcuts
+  (`reviews/2026-12-25-slean.md`).
 - Sound first. An optimization that adds a failure mode, an overflow, a fixed
   limit or an unstated invariant is not an optimization.
 - Rattle's edge over Rust is that an index or an addition is a proof goal and
@@ -93,16 +99,16 @@ conclusions, and its negative results too (`~/src/leanox/ARCHITECTURE.md`,
 | --- | --- |
 | A frozen term store, five 32-bit words a term (head, three operands, support mask), read by every thread with no lock | `orleans_term` (done) |
 | Records parsed in place; workers decode batches while one coordinator resolves the previous batch in file order | `orleans_export` (decoding is parallel; resolving is in order on one thread, and not yet beside the next decode) |
-| `latest`: the last declaration a term names, so visibility is one comparison | planned with the kernel |
-| Evaluation instead of substitution; values, environments and levels hash-consed per worker; reducts and type stored beside the value | planned |
-| An argument that the codomain doesn't mention is never evaluated (support mask) | planned |
-| Closures keep only the slots their term reads, so equal closures are one value | planned |
-| Environments as runs in a slot pool; a push at the top copies nothing | planned |
-| A spine evaluated, checked and typed in one pass over its head's Pi chain | planned |
-| Small direct-mapped caches for `eval` and `infer`; exact tables for conversion | planned |
-| Sessions of 2^16 to 2^17 values, then reset | planned |
-| Congruence probe before unfolding; reductions that meet stop early | planned |
-| The 512 largest bodies first, then chunks of 64 neighbours, with stealing | planned |
+| Evaluation instead of substitution; values, environments and levels hash-consed per worker; what is known of a value stored beside it | to take, in slean's present form: lazy values, a memo beside each, one key per term |
+| Closures keep only the slots their term reads, so equal closures are one value | to take, with the exact set of variables (slean FR10: a "maybe" decides nothing) |
+| Environments as runs in a slot pool; a push at the top copies nothing | to take; compare with slean's runs of six over frames |
+| Small direct-mapped caches for `eval` and `infer`; exact tables for conversion | to take only where Lean's own tables allow: within one declaration, keyed as Lean keys |
+| The 512 largest bodies first, then chunks of 64 neighbours, with stealing | open: slean went to file order from one counter and gained on 64 threads; the verdict must be the first wrong declaration in the file either way |
+| `latest`: the last declaration a term names, so visibility is one comparison | open: slean deleted its table (428 MB on Mathlib) and checks in file order |
+| Workers reuse facts across declarations; sessions of 2^16 to 2^17 values | **not to take**: each declaration starts from an empty checker (slean FR85) |
+| Free variables reused under a binder of the same type | **not to take**: this is the family that proved `False` in slean |
+| An argument that the codomain doesn't mention is never evaluated; a spine checked in one pass over the Pi chain | **not to take without a proof**: slean deleted its argument masks as verdict-changing |
+| Congruence probe within a step budget before unfolding; reductions that meet stop early | **not to take**: Lean compares arguments first only for two regular definitions of one height |
 | Interleaved runs, minimum and median; bound an idea before building it | `tools/bench.sh` (no instruction counts: the VM has no counters) |
 | Tried and dropped: derived rules (2–4% for 675 lines), frames of 32, larger lossy caches | not to be repeated without a new reason |
 
@@ -159,8 +165,8 @@ A rat workspace. Dependencies point downwards only.
   operands, and a mask of the loose variables below 32 that it reads. The
   reader computes the bound and the mask from the children as it stores a
   term, which is also how it validates them.
-- **Metadata wrappers vanish.** An `mdata` record becomes an alias of its
-  expression.
+- **Metadata stays a term.** Lean's kernel looks through it in some places
+  only, so an `mdata` record is a term of its own around what it wraps.
 - **Frozen means frozen.** After reading, the store never changes, and every
   worker reads it without synchronization.
 
@@ -194,7 +200,7 @@ Checkpoint of 2026-12-25. Measured facts first, then what is next.
 
 - **Workspace**: `term/` (`orleans_term`), `export/` (`orleans_export`), `cli/`
   (`orleans`); 2,600 lines of Rattle with its tests. `rat build --release` and `rat test`
-  pass (three tests of the reader). `rat prove` is not passing: it reports
+  pass (four tests of the reader). `rat prove` is not passing: it reports
   open goals in every package, as expected before the proof slice (G9.5).
 - **Slice 1, the reader and the store, works.** `orleans stat Lean.ndjson`
   reads all 14,234,452 records: 1,039,708 names, 4,810 levels, 13,014,199
@@ -206,7 +212,7 @@ Checkpoint of 2026-12-25. Measured facts first, then what is next.
 - **Tracking** (G4, G5): `tools/references.sh`, `references.lock`, `PORTS.md`.
   Gruszka, lean4export and a sparse lean4 are cloned beside slean in
   `~/src/lean`. On its first run `pull` moved slean forward by 498 commits on
-  the followed paths; they are listed by `status` and **not reviewed yet**.
+  the followed paths, since reviewed (below).
   Lean's kernel has 34 commits after v4.37.0, among them a soundness fix
   (#17366, large elimination nested under small).
 - **Measuring** (G1): `tools/bench.sh` and the container `orleans-bench`, with
@@ -245,22 +251,36 @@ Take the ratios as rough.
   slower (resolve 1.0 s against 0.66 s), but under load, so it is unproved
   either way. Measure again on a quiet machine before deciding.
 
+### Reviewed on 2026-12-25
+
+- **slean to 9e2e6eb1e955**, in `reviews/2026-12-25-slean.md`, and pinned. It
+  gave up its unproved shortcuts for Lean's verdict and now checks
+  Lean.ndjson in about 10 s on eight threads where the revision of a week
+  before took 5.4 s (single runs under load). Gruszka takes 1.9 to 2.9 s.
+- The review changed G3 and G6 above, and the reader: metadata stays a term,
+  and blank lines, unknown keys and format 3.2 are refused.
+- Lean itself: the exporter is in Lean's own tree now (`src/LeanExport`), and
+  v4.38 brings format 3.2 (flags on inductive types, byte array literals) and
+  new kernel rules (complete level equality, wider unit-like eta, theorems
+  opaque, no large elimination of recursive `Prop` types). Not reviewed in
+  detail yet.
+
 ### Next
 
-1. **Resolve in parallel.** Ids are dense and written in the file, so after a
-   window is decoded, a prefix sum over the batches' counts gives every record
-   its place. Each thread can then check its own records' ids and write its
-   terms straight into a lazily zeroed array (`Vec::zeroed` costs nothing
-   until touched), taking the page faults in parallel too. What stays in
-   order is small: interning names, declaring, and the loose-variable bound
-   and mask, which need the children. Expected to bring the read under
-   slean's; to be measured.
-2. **Review slean's 498 commits** on the followed paths, and Gruszka's
-   `docs/architecture.md`, before designing the kernel. Pin when done.
+1. **Review Gruszka** (`docs/architecture.md` and `src`): it is five times
+   faster than slean now. For each of its shortcuts, is it one that slean
+   deleted, and if so why is it sound there?
+2. **Place terms in parallel**, as slean's reader does: ids are places, so
+   each decoding thread writes its terms at their ids into a zeroed array,
+   reports the first id, the count and the largest need of each kind, and
+   builds the loose bound and mask for terms whose children are built. The
+   thread that works in order then only joins the reports, interns names and
+   declares.
 3. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body, and
    revise the roxie, so the kernel can depend on `rox:num-bigint`.
-4. **Kernel** (G9.2), in `kernel/`: levels first, then evaluation and
-   conversion after LeanOx's `Nbe` and Gruszka, with slean's counters.
-5. **Mathlib.ndjson** in the container (6.5 GB to copy), once the reader's
-   memory is bounded by a window.
-6. `rat run --with FILE` in rat, so a program can be given its input.
+4. **Kernel** (G9.2), in `kernel/`: levels first, with Lean's order by name;
+   then lazy values, `whnf`, inference and conversion in Lean's order of
+   steps, with tests that hold each rule against Lean's verdict.
+5. **Lean 4.38**: read format 3.2 and review the new kernel rules.
+6. **Mathlib.ndjson** in the container (6.5 GB to copy).
+7. `rat run --with FILE` in rat, so a program can be given its input.

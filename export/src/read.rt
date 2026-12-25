@@ -7,8 +7,9 @@ use std::io::Read;
 use std::thread;
 use std::time::Instant;
 
-/// The major version of lean4export's format that `record` decodes.
-const FORMAT_MAJOR: &[u8] = b"3.";
+/// The versions of the export format that `record` decodes: 3.1, which Lean 4.35 to 4.37 write.
+/// Lean 4.38 writes 3.2, with flags on inductive types and byte array literals.
+const FORMAT_MAJOR: &[u8] = b"3.1.";
 
 /// What a file said about itself, and what reading it took.
 #[derive(Drop)]
@@ -153,7 +154,7 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
         }
         Tag::MData => {
             let next = store.nodes.len();
-            let id = stored(store.again(record.a))?;
+            let id = stored(store.mdata(record.a))?;
             placed(record, next, id)
         }
         Tag::NameStr => {

@@ -2,7 +2,8 @@
 //! any thread can decode a batch of whole lines while another resolves the batch before it.
 //!
 //! This file and `scan.rt` are all that know the format's keys (lean4export 3.x). Keys may come in
-//! any order, and one that the format doesn't have is passed over.
+//! any order. A key that the format doesn't have is refused, since a newer format may mean
+//! something by it; only the first line's and a metadata's own may be passed over.
 
 use crate::scan::Scan;
 use orleans_term::Fault;
@@ -147,6 +148,8 @@ const RHS: usize = 36;
 const STR: usize = 37;
 const KEYS: usize = 38;
 const OTHER: usize = KEYS;
+/// A metadata's map, which is passed over.
+const DATA: usize = KEYS + 1;
 
 /// One object's values. A list or a string is its start, shifted left by 32, plus its length.
 #[derive(Drop)]
@@ -231,6 +234,7 @@ fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
         if scan.is(range, b"rules") { return RULES }
         if scan.is(range, b"k") { return K }
         if scan.is(range, b"rhs") { return RHS }
+        if scan.is(range, b"data") { return DATA }
     }
     OTHER
 }
@@ -381,6 +385,8 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
         let Some(range) = scan.key() else { return Err(What::Syntax) };
         let key = key_of(scan, range);
         if key == OTHER {
+            return Err(What::Syntax);
+        } else if key == DATA {
             if !scan.skip() {
                 return Err(What::Syntax);
             }
@@ -546,9 +552,7 @@ fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
             3
         };
         if part == 3 {
-            if !scan.skip() {
-                return Err(What::Syntax);
-            }
+            return Err(What::Syntax);
         } else {
             if seen & (1 << part) != 0 {
                 return Err(What::Syntax);
@@ -763,10 +767,7 @@ fn id_key(tag: Tag) -> u32 {
 
 /// One line, with its keys in any order.
 fn general(scan: &mut Scan, batch: &mut Batch) -> Result<(), What> {
-    scan.space();
-    if scan.done() {
-        return Ok(());
-    }
+    // A blank line is refused too, as Lean's own reader and slean's refuse it.
     if !scan.mark(b'{') {
         return Err(What::Syntax);
     }

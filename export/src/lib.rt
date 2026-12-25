@@ -53,6 +53,17 @@ mod tests {
     }
 
     #[test]
+    fn keeps_metadata_and_drops_zeros() {
+        let lines = b"{\"ie\":0,\"natVal\":\"007\"}\n{\"ie\":1,\"mdata\":{\"data\":{\"a\":[1,\"}\"]},\"expr\":0}}\n{\"ie\":2,\"natVal\":\"00018446744073709551616\"}\n";
+        let Ok((store, _)) = read_bytes(&with_meta(lines), 1) else { panic!() };
+        assert!(store.nodes[0].kind() == Kind::Nat && store.nodes[0].a == 7);
+        assert!(store.nodes[1].kind() == Kind::MData && store.nodes[1].a == 0);
+        assert!(store.nodes[2].kind() == Kind::BigNat && store.nodes[2].b == 20);
+        {
+        }
+    }
+
+    #[test]
     fn refuses_what_is_not_sound_to_store() {
         // A child that comes later, an id out of order, a name twice, an open declaration.
         assert!(refusal(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":0}\n", 1) == Some((2, What::Store(Fault::NoExpr))));
@@ -64,6 +75,10 @@ mod tests {
         );
         assert!(refusal(b"{\"ie\":0,\"sort\":0", 1) == Some((2, What::Syntax)));
         assert!(refusal(b"{\"ie\":0,\"sort\":99999999999}\n", 1) == Some((2, What::Number)));
+        // A blank line, a key of a newer format, and the first line again.
+        assert!(refusal(b"\n", 1) == Some((2, What::Syntax)));
+        assert!(refusal(b"{\"ie\":0,\"sort\":0}\n{\"app\":{\"arg\":0,\"fn\":0,\"isK\":true},\"ie\":1}\n", 1) == Some((3, What::Syntax)));
+        assert!(refusal(META, 1) == Some((2, What::Syntax)));
     }
 
     #[test]
@@ -80,6 +95,10 @@ mod tests {
             Err(Failure::Refused(1, What::Version)) => true,
             _ => false,
         };
-        assert!(none && other && late);
+        let newer = match read_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"},\"lean\":{\"version\":\"4.38.0\"}}}\n", 1) {
+            Err(Failure::Refused(1, What::Version)) => true,
+            _ => false,
+        };
+        assert!(none && other && late && newer);
     }
 }

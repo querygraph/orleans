@@ -236,16 +236,23 @@ impl Store {
         self.push(Node { head, a: structure, b: index as u32, c: of, mask: e.mask })
     }
 
-    /// A natural number, from its decimal digits.
+    /// A natural number, from its decimal digits. Zeros in front are not kept.
     pub fn nat(&mut self, digits: &[u8]) -> Result<u32, Fault> {
         if digits.len() == 0 {
             return Err(Fault::NotDigits);
         }
         let mut value = 0u64;
         let mut small = true;
-        for &digit in digits {
+        // Where the number starts, once a digit other than 0 has come.
+        let mut first = digits.len();
+        let mut at = 0;
+        while at < digits.len() {
+            let digit = digits[at];
             if digit < b'0' || digit > b'9' {
                 return Err(Fault::NotDigits);
+            }
+            if first == digits.len() && digit != b'0' {
+                first = at;
             }
             let d = (digit - b'0') as u64;
             if small && value <= (u64::MAX - d) / 10 {
@@ -253,16 +260,18 @@ impl Store {
             } else {
                 small = false;
             }
+            at += 1;
         }
         if small {
             let low = (value & 0xffff_ffff) as u32;
             let high = (value >> 32) as u32;
             return self.push(Node { head: expr::head(Kind::Nat, 0, 0), a: low, b: high, c: 0, mask: 0 });
         }
-        self.text_room(digits.len())?;
+        let kept = &digits[first..];
+        self.text_room(kept.len())?;
         let start = self.text.len() as u32;
-        self.text.extend_from_slice(digits);
-        self.push(Node { head: expr::head(Kind::BigNat, 0, 0), a: start, b: digits.len() as u32, c: 0, mask: 0 })
+        self.text.extend_from_slice(kept);
+        self.push(Node { head: expr::head(Kind::BigNat, 0, 0), a: start, b: kept.len() as u32, c: 0, mask: 0 })
     }
 
     pub fn string(&mut self, text: &[u8]) -> Result<u32, Fault> {
@@ -272,10 +281,11 @@ impl Store {
         self.push(Node { head: expr::head(Kind::Str, 0, 0), a: start, b: text.len() as u32, c: 0, mask: 0 })
     }
 
-    /// The same term again under a new id, for a wrapper that adds nothing to it.
-    pub fn again(&mut self, of: u32) -> Result<u32, Fault> {
-        let node = self.node(of)?;
-        self.push(node)
+    /// Metadata around a term.
+    pub fn mdata(&mut self, of: u32) -> Result<u32, Fault> {
+        let e = self.node(of)?;
+        let head = expr::head(Kind::MData, e.head & expr::HAS_PARAM, e.loose());
+        self.push(Node { head, a: of, b: 0, c: 0, mask: e.mask })
     }
 
     // Declarations.
