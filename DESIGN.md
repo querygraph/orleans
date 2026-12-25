@@ -368,3 +368,62 @@ design made the other way after the first review, and the cases now show what th
 Also found while doing this: Lean 4.37's reader takes a line with keys it doesn't know, and
 Orleans declines it (as Lean 4.38's reader refuses it). That is a decline on a file the oracle
 accepts; Lean never writes one.
+
+## 14. From the review of the Arena's Rust leaders (2026-12-25)
+
+`LEAN-KERNEL-ARENA-RUST-LEADERS.md` was written for BLean, the sibling in Blood; it reads the
+twelve Rust entries at Arena revision `dd49b66` and takes a census of Init and Mathlib. What it
+changes here, each with what was measured on our side:
+
+1. **The Arena's contract is 502 scored cases on Lean 4.38, and two entries get all of them.**
+   AITP and Kefir are right on 502 of 502; bee-lean leads on instructions (74 G on Mathlib, one
+   thread, 10.9 GiB) and AITP on wall time and memory (8.5 s, 0.8 GiB). Being right on Lean
+   4.37 alone can't be entered. *Change:* the pair (format 3.2, Lean 4.38) moves from "second
+   pair, later" to the pair K0 is finished on, with 4.37 kept as the pair whose incomplete
+   level comparison needs identity. The oracle runner gets a second Lean.
+2. **Mathlib has 113,031,998 expression rows, and each word on a row is 431 MiB.** Our node of
+   20 bytes is 2.1 GiB there, and the table of hashes K0 just got is 431 MiB more. *Change:*
+   K0 gets its hashes only for the terms that a declaration reaches, and the node of 16 bytes
+   is tried before anything else is added to a row.
+3. **A mask of 32 variables is too narrow.** On `Lean.ndjson`, by `orleans stat` (new lines):
+   of 13,014,199 rows, 756,444 (5.8%) have a loose bound over 32 and 242,807 (1.9%) over 64,
+   the largest being 449, and **910,531 (7.0%) have a mask that isn't exact**. The review's
+   census of Mathlib has 1.49% of rows over 64, holding 19% of the variable slots. *Change:*
+   K1's "agreement on the variables read" can't lean on the 32-bit mask for one row in
+   fourteen; the choice is a 64-bit mask beside the node, or a side table for wide rows as
+   sokonanoda has, to be decided by counting slots copied and hashed when K1 runs.
+4. **The export has no two rows of one content** (the review interned both files: no
+   duplicate). So a global index over the store finds nothing in the file itself, and would
+   cost 1 GiB on Mathlib; its only use is terms made while checking. *No change:* the store
+   has no such index, and K0's terms aren't interned.
+5. **Applications are short.** On `Lean.ndjson` 3,892,679 whole spines: 64.3% have at most
+   four arguments and 97.3% at most eight (longest 321); Mathlib 57% and 94%. *Change:* every
+   place that unpacks an application takes eight arguments in place and spills the rest to a
+   reused vector, once for each side, never argument by argument.
+6. **The order of conversion decides whole cases, in both directions.** `unfold-before-literal`
+   costs bee-lean 16.7 G instructions and AITP 4.9 M; `args-before-unfold-tree` the other way
+   round. The review's answer is a probe with a work limit that gives up and resumes the
+   general comparison. This design forbade budgets after the first review, because a budget
+   that decides a verdict depends on sharing. *Change, for K1 only:* a probe is allowed when
+   its success alone proves the equality, when giving up leaves no entry in any table, and
+   when the general comparison then runs as if the probe had not been tried; a limit never
+   answers "not equal" and never declines. K0 keeps Lean's own order, `lazy_delta_reduction`.
+7. **Scheduling.** nano-lean claims `max(1, remaining / (4 × workers))` declarations, so
+   chunks shrink towards the end; LeanOx takes the 512 heaviest first. Both go into the
+   scheduling experiment, with whole mutual blocks kept together and the first failure by
+   replay position.
+8. **What a job may see is an argument, not a habit.** Kefir's lookup of a constant takes the
+   declaration limit, the safety mode and the universe scope; LeanOx's `latest` is the same
+   idea as one integer. *Change:* K0's `Environment::get` takes the job's replay position, and
+   there is no lookup without one.
+9. **The prelude** (open question 3). Gruszka validates a native operation by checking its
+   equations on fresh variables with the operation switched off; AITP samples three pairs,
+   which proves nothing; LeanOx compares 941 pinned declarations. Lean itself checks nothing
+   and computes. *Proposal:* K0 does what Lean does, since that is the contract, and reports
+   apart, as a warning and not a verdict, when the file's primitives fail Gruszka's test.
+10. **Three binder-reuse cases are mandatory** for every change to a table:
+    `binder-local-reuse`, `-deferred`, `-value`. slean accepts a proof of `False` on the third.
+
+Not taken: a pair compiler in assembly (bee-lean), a second evaluator for closed arithmetic
+before the first is measured, rollback of regions before whole-declaration resets are shown to
+cost memory.

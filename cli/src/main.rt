@@ -86,6 +86,54 @@ fn main() {
                 kinds[DeclKind::Ctor as usize],
                 kinds[DeclKind::Rec as usize]
             );
+            // A census for the layout: how far a 32-bit mask reaches, and how long applications are.
+            let n = store.nodes.len();
+            let mut closed = 0u64;
+            let mut wide = 0u64;
+            let mut wider = 0u64;
+            let mut inexact = 0u64;
+            let mut deepest = 0u32;
+            let mut apps = 0u64;
+            let mut is_prefix: Vec<u8> = Vec::zeroed(n);
+            let mut arity: Vec<u32> = Vec::zeroed(n);
+            let mut k = 0;
+            while k < n {
+                let node = store.nodes[k];
+                let loose = node.loose();
+                if loose == 0 { closed += 1; }
+                if loose > 32 { wide += 1; }
+                if loose > 64 { wider += 1; }
+                if !node.mask_is_exact() { inexact += 1; }
+                if loose > deepest { deepest = loose; }
+                if node.head & 15 == 3 {
+                    apps += 1;
+                    arity[k] = arity[node.a as usize] + 1;
+                    is_prefix[node.a as usize] = 1;
+                }
+                k += 1;
+            }
+            let mut spines = 0u64;
+            let mut upto4 = 0u64;
+            let mut upto8 = 0u64;
+            let mut longest = 0u32;
+            k = 0;
+            while k < n {
+                if arity[k] > 0 && is_prefix[k] == 0 {
+                    spines += 1;
+                    if arity[k] <= 4 { upto4 += 1; }
+                    if arity[k] <= 8 { upto8 += 1; }
+                    if arity[k] > longest { longest = arity[k]; }
+                }
+                k += 1;
+            }
+            println!(
+                "closed {}, loose bound over 32: {}, over 64: {}, largest {}, masks not exact {}",
+                closed, wide, wider, deepest, inexact
+            );
+            println!(
+                "applications {}, whole spines {}, of at most 4 arguments {}, at most 8: {}, longest {}",
+                apps, spines, upto4, upto8, longest
+            );
             println!(
                 "read {} bytes, {} records on {} threads in {} ms (decode {} ms, resolve {} ms)",
                 info.bytes,
