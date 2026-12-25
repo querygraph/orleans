@@ -6,12 +6,18 @@
 #   tools/references.sh pin [NAME]      record the current revision as reviewed
 #
 # references.lock has one line a reference: name, reviewed revision, date of the review, and the
-# paths that matter, separated by tabs. The clones are in $ORLEANS_REFERENCES, by default ~/src/lean.
+# paths that matter, separated by tabs. The clones are in $ORLEANS_REFERENCES, by default ~/src/lean;
+# the toolchain's (rattle, rat, rox, den) are beside Orleans, in ~/src.
 set -u
 export GIT_TERMINAL_PROMPT=0
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 lock=$root/references.lock
 home=${ORLEANS_REFERENCES:-$HOME/src/lean}
+
+# Where a reference's clone is.
+place() {
+    if [ -d "$home/$1/.git" ]; then echo "$home/$1"; else echo "$(dirname "$root")/$1"; fi
+}
 
 # The branch that a clone follows: the one its remote calls HEAD.
 trunk() {
@@ -20,7 +26,7 @@ trunk() {
 
 pull_one() (
     name=$1
-    cd "$home/$name" 2>/dev/null || { echo "$name: no clone in $home"; exit 0; }
+    cd "$(place "$name")" 2>/dev/null || { echo "$name: no clone"; exit 0; }
     main=$(trunk .)
     branch=$(git symbolic-ref --quiet --short HEAD) || branch=detached
     if [ "$branch" != "$main" ] || [ -n "$(git status --porcelain)" ]; then
@@ -41,7 +47,7 @@ pull_one() (
 
 status_one() {
     name=$1 reviewed=$2 date=$3 paths=$4
-    dir=$home/$name
+    dir=$(place "$name")
     if [ ! -d "$dir/.git" ]; then
         echo "$name: no clone in $home (reviewed $reviewed on $date)"
         return
@@ -80,8 +86,8 @@ pin)
         case $name in
         ''|'#'*) printf '%s\n' "$name${reviewed:+	$reviewed}${date:+	$date}${paths:+	$paths}" ;;
         *)
-            if { [ -z "$only" ] || [ "$only" = "$name" ]; } && [ -d "$home/$name/.git" ]; then
-                reviewed=$(git -C "$home/$name" rev-parse --short=12 HEAD)
+            if { [ -z "$only" ] || [ "$only" = "$name" ]; } && [ -d "$(place "$name")/.git" ]; then
+                reviewed=$(git -C "$(place "$name")" rev-parse --short=12 HEAD)
                 date=$(date +%Y-%m-%d)
             fi
             printf '%s\t%s\t%s\t%s\n' "$name" "$reviewed" "$date" "$paths"

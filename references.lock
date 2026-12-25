@@ -3,3 +3,7 @@ slean	9e2e6eb1e955	2026-12-25	engines/slean-kernel engines/slean-term engines/sl
 gruszka	8600997709f9	2026-12-25	src docs CHANGELOG.md
 lean4	8ace68f13a4e	2026-12-25	src/kernel src/LeanExport src/LeanExport.lean
 lean4export	cd26dd8cde59	2026-12-25	.
+rattle	3237c1496bb7	2026-12-25	rattle/library rattle/docs skills
+rat	dbd05077840f	2026-12-25	.
+rox	7c2dc18fa0a9	2026-12-25	.
+den	cc4d394d1f7c	2026-12-25	.

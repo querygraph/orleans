@@ -1,2 +1,2 @@
 [workspace]
-members = ["term", "export", "cli"]
+members = ["term", "export", "kernel", "cli"]

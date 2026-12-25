@@ -1,0 +1,14 @@
+#![targets("x86_64-linux")]
+
+//! The kernel: what Lean's `src/kernel` decides, over a frozen store.
+//!
+//! The contract is Lean's verdict (GOALS.md, G3): each module names the file and the version of
+//! Lean that it follows, function by function. What a worker makes while it checks a declaration
+//! is gone before the next one, so a verdict depends on the declaration and on the environment
+//! before it, and on nothing that the worker checked earlier.
+//!
+//! So far: universe levels.
+
+pub mod level;
+
+pub use level::{Levels, Stop};

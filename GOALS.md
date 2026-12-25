@@ -275,20 +275,36 @@ the reader refuses blank lines, unknown keys and format 3.2. Run over both
 projects' 710 crafted files, the reader wrongly declines a repeated name
 record and a name number above 32 bits.
 
+### Kernel, begun 2026-12-25
+
+- `kernel/` (`orleans_kernel`): **universe levels** after `level.cpp` of Lean
+  4.37.0, function by function: `mk_max`, `mk_imax`, `normalize`,
+  `is_equivalent`, `is_geq`, `instantiate`. Hash-consed, so Lean's `==` is
+  `==` of ids; a worker's additions go with `reset`. `max` arguments are
+  ordered by Lean's order of names (`Store::name_order`), never by id; a test
+  holds the two apart. Limit: nesting of `max` and `imax` past 4,096 declines.
+- Measured for the reader: placing terms on 16 threads in 4 MiB chunks, 45%
+  of Lean.ndjson's terms have a child, or a child's child, in another
+  thread's chunk of the same window (6.7% directly). Derived data can't be
+  built chunk by chunk without a second pass over those.
+- Stated limits of the reader, where Lean's own reader takes a file that Lean
+  never writes: a name written twice under two ids, and a number in a name of
+  2^63 or more, are declined.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
    decoding thread writes its terms at their ids into a zeroed array, reports
    the first id, the count and the largest need of each kind, and builds the
-   loose bound and mask for terms whose children are built. Take a repeated
-   name record and name numbers of any size.
+   loose bound and mask for terms whose children are built; the rest (45%
+   in 4 MiB chunks) in file order after.
 2. **Format 3.2 and Lean 4.38** (`reviews/2026-12-25-lean-4.38-format.md`):
    the flags, byte arrays, UTF-8 checked; an export of `Lean` by 4.38 to test
    with. The Arena needs this.
 3. **Store**: 16 or 8 bytes a term with cold fields beside; proofs' terms
    apart from the rest, so they can be dropped when their theorem is checked.
-4. **Kernel** (G9.2), in `kernel/`: levels first, by Lean 4.38's complete
-   comparison; then the checker that follows `type_checker.cpp`, each
+4. **Kernel** (G9.2), in `kernel/`: levels are in, by 4.37's rules (4.38's
+   complete comparison comes with format 3.2); next the checker that follows `type_checker.cpp`, each
    declaration from nothing, fresh variables always. Fast paths come after,
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: a build that computes every memo hit again; the

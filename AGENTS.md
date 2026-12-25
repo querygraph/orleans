@@ -18,7 +18,9 @@ Rattle.
   kernel in `engines/slean-kernel`), `gruszka` (`jasisz/gruszka`), `lean4`
   (a sparse, blobless clone with `src/kernel` only) and `lean4export`.
   `tools/references.sh pull|status|pin` follows them against
-  `references.lock`. LeanOx's `tools/pull-references.sh` updates the same
+  `references.lock`, and Rattle, rat, Rox and the den with them. Run `pull`
+  at the start of work and at every checkpoint: Rattle moves, and a clone
+  with someone's uncommitted work is skipped and has to be looked at by hand. LeanOx's `tools/pull-references.sh` updates the same
   `slean` and `gruszka` clones.
 - Kernel inputs: `~/src/lean/exports/Lean.ndjson` (0.8 GB) and
   `Mathlib.ndjson` (6.5 GB), lean4export 3.1.0 from Lean 4.37.0.

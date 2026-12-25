@@ -109,6 +109,76 @@ impl Store {
         Ok(self.names.intern_number(pre, number).0)
     }
 
+    /// The components of a name, the outermost first.
+    fn components(&self, name: u32) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        let mut id = name;
+        while id != 0 {
+            ids.push(id);
+            id = self.names.nodes[id as usize].pre;
+        }
+        let mut i = 0;
+        let mut j = ids.len();
+        while i + 1 < j {
+            j -= 1;
+            let held = ids[i];
+            ids[i] = ids[j];
+            ids[j] = held;
+            i += 1;
+        }
+        ids
+    }
+
+    /// Lean's order of names (`name::cmp_core`): below zero if `a` is before `b`, zero if they are
+    /// one name, above zero otherwise. Component by component from the outermost: a number is
+    /// before a string, numbers go by size and strings by their bytes; a prefix is before what
+    /// extends it. Both must be names of the store.
+    pub fn name_order(&self, a: u32, b: u32) -> i32 {
+        if a == b {
+            return 0;
+        }
+        let left = self.components(a);
+        let right = self.components(b);
+        let mut k = 0;
+        while k < left.len() && k < right.len() {
+            if left[k] != right[k] {
+                let x = self.names.nodes[left[k] as usize];
+                let y = self.names.nodes[right[k] as usize];
+                if x.is_number() != y.is_number() {
+                    return if x.is_number() { -1 } else { 1 };
+                }
+                if x.is_number() {
+                    if x.number() != y.number() {
+                        return if x.number() < y.number() { -1 } else { 1 };
+                    }
+                } else {
+                    let (from, to) = x.text();
+                    let (other_from, other_to) = y.text();
+                    let mut i = from;
+                    let mut j = other_from;
+                    while i < to && j < other_to {
+                        if self.text[i] != self.text[j] {
+                            return if self.text[i] < self.text[j] { -1 } else { 1 };
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    if to - from != other_to - other_from {
+                        return if to - from < other_to - other_from { -1 } else { 1 };
+                    }
+                }
+            }
+            k += 1;
+        }
+        if left.len() == right.len() {
+            0
+        } else if left.len() < right.len() {
+            -1
+        } else {
+            1
+        }
+    }
+
     // Levels.
 
     fn push_level(&mut self, node: LevelNode) -> Result<u32, Fault> {

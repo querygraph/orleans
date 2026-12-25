@@ -14,6 +14,7 @@ Orleans differs on purpose, the difference is in the last column.
 | `export/src/read.rt` | `engines/slean-olean/src/ndjson/read.rs`, `ports/slean-leanexport/src/parse.rs` | Susz | slean 9e2e6eb1e955 | Resolves in file order on one thread (slean places terms from its parsers); declines ids that are not places (slean maps them on a slow path); a repeated name is declined |
 | `term/src/*.rt` | `engines/slean-term/src/{node,store,decl,ids}.rs` | `src/` term tables, `docs/architecture.md` | slean 9e2e6eb1e955, gruszka 8600997709f9 | Five words a term as in LeanOx's `Store` (slean has 16 bytes and cold fields beside); small `Nat` literals inline; no hash index |
 | `orleans_kernel` (not started) | `engines/slean-kernel/src/{level,nbe/*,tc}.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | | |
+| `kernel/src/level.rt` | `engines/slean-kernel/src/level.rs` | `src/kernel/level.rs` | Lean v4.37.0 `src/kernel/level.cpp` | Follows Lean's file itself, function by function; order of `max` arguments by name as slean (FR106), where Gruszka goes by id and compares completely |
 
 Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), reviewed at
 v4.37.0; the export format is `~/src/lean/lean4export`, format 3.1.0.
