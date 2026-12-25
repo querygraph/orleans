@@ -74,7 +74,7 @@ impl Tm {
 
 /// From keys to values, emptied in time proportional to what it holds.
 #[derive(Drop)]
-struct Memo {
+pub struct Memo {
     /// Keys plus one, 0 for an empty slot. A power of two long, at most half in use.
     keys: Vec<u64>,
     values: Vec<u32>,
@@ -87,11 +87,11 @@ fn spread(key: u64) -> usize {
 }
 
 impl Memo {
-    fn new() -> Memo {
+    pub fn new() -> Memo {
         Memo { keys: Vec::zeroed(1 << 10), values: Vec::zeroed(1 << 10), used: Vec::new() }
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         let mut k = 0;
         while k < self.used.len() {
             self.keys[self.used[k] as usize] = 0;
@@ -100,7 +100,7 @@ impl Memo {
         self.used.truncate(0);
     }
 
-    fn get(&self, key: u64) -> Option<u32> {
+    pub fn get(&self, key: u64) -> Option<u32> {
         let mask = self.keys.len() - 1;
         let mut slot = spread(key) & mask;
         loop {
@@ -115,7 +115,7 @@ impl Memo {
         }
     }
 
-    fn put(&mut self, key: u64, value: u32) {
+    pub fn put(&mut self, key: u64, value: u32) {
         if (self.used.len() + 1) * 2 > self.keys.len() {
             let size = self.keys.len() * 2;
             let mut keys: Vec<u64> = Vec::zeroed(size);

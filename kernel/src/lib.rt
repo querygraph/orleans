@@ -7,10 +7,11 @@
 //! is gone before the next one, so a verdict depends on the declaration and on the environment
 //! before it, and on nothing that the worker checked earlier.
 //!
-//! So far: universe levels, terms, and the type checker for declarations that need no
-//! inductive type, literal or projection (`check`), driven by `replay`.
+//! So far: universe levels, terms, the type checker (`check`), inductive types that aren't
+//! nested and the quotient (`inductive`), driven by `replay`.
 
 pub mod check;
+pub mod inductive;
 pub mod level;
 pub mod nat;
 pub mod replay;

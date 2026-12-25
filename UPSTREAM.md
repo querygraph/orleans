@@ -39,17 +39,27 @@ repositories; Rattle's entries are reports.
 - **`Vec::zeroed` needs `Zeroable`**, which a struct of five `u32` can't derive, so a lazily
   zeroed array of terms has to be a `Vec<u32>`.
 
-## Rattle: a shifted 64-bit value cast in an argument loses its high half (2026-12-25)
+## Rattle: a narrowing `as` is a goal, and an optimized build believes it (2026-12-25)
 
-Found in `kernel/src/term.rt`, `Terms::nat`. In a `rat build --release` program,
+Not a fault of the compiler, and first recorded here as one. Orleans wrote
 
 ```rust
 self.make(store, levels, NAT, value as u32, (value >> 32) as u32, 0, 0, 0)
 ```
 
-passed 0 for `(value >> 32) as u32` when `value` was `1 << 32` at run time (`make` takes nine
-arguments with `self`, so this one goes on the stack). The same expression in a `println!` beside
-the call printed 1, and `rat test` (not optimized) passed with a value the compiler couldn't
-fold. Computing `let high = (value >> 32) as u32;` first and passing `high` is right. Not yet
-reduced to a file of its own, and not yet looked for in the compiler.
+and the optimized build passed 0 for the high half when `value` was `1 << 32`. `value as u32`
+is a proof goal that `value` fits 32 bits (the skill says so: "`+`, `[i]`, `as` and float
+operators are goals, and nothing checks them at run time"), and `rat build --release` compiles
+as if every goal held, so `value >> 32` is 0 from there on. The same again in `inductive.rt`,
+where a 64-bit key was cast to take its low half. A program of five lines shows it:
+
+```rust
+let key = (n << 32) | 13;   // n is 1 at run time
+let x = key as u32;
+let high = key >> 32;       // 0 with --release, 1 without
+```
+
+The cast that cuts is `(value & 0xffff_ffff) as u32`. What would have saved two hunts: a
+warning from `rat build` when it compiles an unproved narrowing cast whose operand it can't
+bound, or a build that traps on a goal that fails. Both are for rat and Rattle to consider.
 

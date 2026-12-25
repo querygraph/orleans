@@ -1,0 +1,1449 @@
+//! Inductive types and the quotient, after `inductive.cpp` and `quot.cpp` of Lean 4.37.0:
+//! `environment::add_inductive` with `add_inductive_fn`, and `environment::add_quot`.
+//!
+//! Lean's replay gives the kernel a block's types and constructors, and the kernel makes the
+//! rest: each type's `numIndices` and `isRec`, the constructors' numbers, and the recursors with
+//! their rules. At the end the replay compares the file's constructors and recursors with the
+//! kernel's, by `==`. Here the file's are compared as soon as Lean has made its own, and from
+//! then on the file's stand for them: a difference is a rejection either way.
+//!
+//! What the replay never compares (a type's `numIndices`, `isRec` and `numNested`, and the four
+//! constants of the quotient) Lean takes from its kernel whatever the file says. A file that
+//! says otherwise is declined, since the checker reads those from the file.
+//!
+//! Not built yet: nested inductive types (`elim_nested_inductive_fn`). A block that has a nested
+//! occurrence is declined, as is one that lacks a recursor that Lean would make.
+
+use crate::check::{induct_ctors, reject, Checker, Env, NONE, SAFE_MODE};
+use crate::level::Stop;
+use crate::term::{APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
+use orleans_term::decl::{IS_REC, K, UNSAFE};
+use orleans_term::{DeclKind, Store};
+
+const NO_DECL: usize = 0xffff_ffff_ffff;
+/// How deep a term may be for a walk here.
+const DEPTH: u32 = 20_000;
+
+/// `rec_info`.
+#[derive(Drop)]
+struct Info {
+    /// The motive.
+    c: u32,
+    major: u32,
+    indices: Vec<u32>,
+    minors: Vec<u32>,
+}
+
+/// The fields of `add_inductive_fn`, and where the file has the block's declarations.
+#[derive(Drop)]
+struct Block {
+    /// `m_lparams`, names, and `m_levels`, the levels that are those parameters.
+    lparams: Vec<u32>,
+    levels: Vec<u32>,
+    nparams: usize,
+    /// The types' names, their declarations, their constructors' declarations and their
+    /// recursors' declarations, in the order of `all`.
+    names: Vec<u32>,
+    types: Vec<usize>,
+    ctors: Vec<Vec<usize>>,
+    recs: Vec<usize>,
+    /// How many constructors and recursors the file's record has.
+    file_ctors: usize,
+    file_recs: usize,
+    nindices: Vec<usize>,
+    result_level: u32,
+    is_not_zero: bool,
+    params: Vec<u32>,
+    ind_cnsts: Vec<u32>,
+    elim_level: u32,
+    k_target: bool,
+    infos: Vec<Info>,
+    /// `get_rec_lparams` and `get_rec_levels`.
+    rec_lparams: Vec<u32>,
+    rec_levels: Vec<u32>,
+}
+
+/// Whether a name is this string under this prefix.
+fn name_is(s: &Store, id: u32, pre: u32, text: &[u8]) -> bool {
+    if id == 0 || id == NONE {
+        return false;
+    }
+    let node = s.names.nodes[id as usize];
+    if node.pre != pre || node.is_number() {
+        return false;
+    }
+    let (start, end) = node.text();
+    s.text[start..end] == *text
+}
+
+/// The name that `init_elim_level` gives the recursor's universe: `u`, or the first of `u_1`,
+/// `u_2` and so on that isn't a parameter of the block.
+fn elim_text(s: &Store, lparams: &[u32]) -> Vec<u8> {
+    let mut text: Vec<u8> = Vec::new();
+    // 'u'
+    text.push(117);
+    let mut i = 1u64;
+    loop {
+        let mut taken = false;
+        let mut k = 0;
+        while k < lparams.len() {
+            if name_is(s, lparams[k], 0, &text) {
+                taken = true;
+            }
+            k += 1;
+        }
+        if !taken {
+            return text;
+        }
+        text.truncate(1);
+        // '_'
+        text.push(95);
+        let mut digits: Vec<u8> = Vec::new();
+        let mut n = i;
+        while n > 0 {
+            digits.push(48 + (n % 10) as u8);
+            n /= 10;
+        }
+        let mut d = digits.len();
+        while d > 0 {
+            d -= 1;
+            text.push(digits[d]);
+        }
+        i += 1;
+    }
+}
+
+fn same_list(s: &Store, at1: usize, at2: usize) -> bool {
+    let n = s.lists[at1] as usize;
+    if s.lists[at2] as usize != n {
+        return false;
+    }
+    let mut k = 1;
+    while k <= n {
+        if s.lists[at1 + k] != s.lists[at2 + k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+impl Checker {
+    /// `tc().whnf`, `tc().infer`, `tc().is_def_eq`, `tc().ensure_type` and `tc().check`: each
+    /// with a type checker of its own, as Lean has it.
+    fn tc_whnf(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        self.renew();
+        self.whnf(s, env, e)
+    }
+
+    fn tc_infer(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        self.renew();
+        self.infer_type_core(s, env, e, true)
+    }
+
+    fn tc_is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        self.renew();
+        self.is_def_eq(s, env, t, u)
+    }
+
+    /// The level of the sort that `e` is in.
+    fn tc_ensure_type(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        self.renew();
+        let ty = self.infer_type_core(s, env, e, true)?;
+        let sort = self.ensure_sort(s, env, ty)?;
+        Ok(self.look(s, sort).a)
+    }
+
+    fn tc_check(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        self.renew();
+        self.infer_type_core(s, env, e, false)
+    }
+
+    fn inst1(&mut self, s: &Store, body: u32, with: u32) -> Result<u32, Stop> {
+        self.terms.instantiate1(s, &mut self.levels, body, with)
+    }
+
+    /// `consume_type_annotations`.
+    fn consume_type_annotations(&self, s: &Store, e: u32) -> u32 {
+        let k = self.known;
+        let mut e = e;
+        loop {
+            let t = self.look(s, e);
+            if t.kind != APP {
+                return e;
+            }
+            let f = self.look(s, t.a);
+            if f.kind == CONST && (f.a == k.out_param || f.a == k.semi_out_param) {
+                e = t.b;
+                continue;
+            }
+            if f.kind == APP {
+                let g = self.look(s, f.a);
+                if g.kind == CONST && (g.a == k.opt_param || g.a == k.auto_param) {
+                    e = f.b;
+                    continue;
+                }
+            }
+            return e;
+        }
+    }
+
+    /// `mk_local_decl_for`: a free variable for the binder of the pi `e`.
+    fn local_for(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        let ty = self.consume_type_annotations(s, t.a);
+        self.local(s, t.c, ty, NONE, t.info())
+    }
+
+    /// `mk_local_decl`: the names of these don't matter to `==`.
+    fn local_of_type(&mut self, s: &Store, ty: u32) -> Result<u32, Stop> {
+        let ty = self.consume_type_annotations(s, ty);
+        self.local(s, 0, ty, NONE, 0)
+    }
+
+    fn param_type(&self, s: &Store, b: &Block, i: usize) -> u32 {
+        match self.local_of(s, b.params[i]) {
+            Some(local) => local.ty,
+            None => NONE,
+        }
+    }
+
+    fn is_block_type(&self, b: &Block, name: u32) -> bool {
+        let mut k = 0;
+        while k < b.names.len() {
+            if b.names[k] == name {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// `has_ind_occ`.
+    fn has_ind_occ(&mut self, s: &Store, b: &Block, e: u32, depth: u32) -> Result<bool, Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        if let Some(r) = self.occ.get(e as u64) {
+            return Ok(r == 1);
+        }
+        let t = self.look(s, e);
+        let r = if t.kind == CONST {
+            self.is_block_type(b, t.a)
+        } else if t.kind == APP || t.kind == LAM || t.kind == PI {
+            self.has_ind_occ(s, b, t.a, depth + 1)? || self.has_ind_occ(s, b, t.b, depth + 1)?
+        } else if t.kind == LET {
+            self.has_ind_occ(s, b, t.a, depth + 1)?
+                || self.has_ind_occ(s, b, t.b, depth + 1)?
+                || self.has_ind_occ(s, b, t.c, depth + 1)?
+        } else if t.kind == PROJ {
+            self.has_ind_occ(s, b, t.c, depth + 1)?
+        } else if t.kind == MDATA {
+            self.has_ind_occ(s, b, t.a, depth + 1)?
+        } else {
+            false
+        };
+        self.occ.put(e as u64, if r { 1 } else { 0 });
+        Ok(r)
+    }
+
+    /// The operands of a term that are terms, for a walk; `under` is how many binders each is
+    /// under.
+    fn operands(&self, s: &Store, e: u32, offset: u32, work: &mut Vec<u64>) {
+        let t = self.look(s, e);
+        let at = (offset as u64) << 32;
+        let below = ((offset + 1) as u64) << 32;
+        if t.kind == APP {
+            work.push(at | t.a as u64);
+            work.push(at | t.b as u64);
+        } else if t.kind == LAM || t.kind == PI {
+            work.push(at | t.a as u64);
+            work.push(below | t.b as u64);
+        } else if t.kind == LET {
+            work.push(at | t.a as u64);
+            work.push(at | t.b as u64);
+            work.push(below | t.c as u64);
+        } else if t.kind == PROJ {
+            work.push(at | t.c as u64);
+        } else if t.kind == MDATA {
+            work.push(at | t.a as u64);
+        }
+    }
+
+    /// `check_no_nested_aux`: no constant and no projection under `_nested`.
+    fn check_no_nested_aux(&mut self, s: &Store, e: u32) -> Result<(), Stop> {
+        let root = self.known.nested;
+        if root == NONE {
+            return Ok(());
+        }
+        self.seen.clear();
+        let mut work: Vec<u64> = Vec::new();
+        work.push(e as u64);
+        while work.len() > 0 {
+            let x = (work[work.len() - 1] & 0xffff_ffff) as u32;
+            work.truncate(work.len() - 1);
+            if self.seen.get(x as u64).is_some() {
+                continue;
+            }
+            self.seen.put(x as u64, 1);
+            let t = self.look(s, x);
+            if t.kind == CONST || t.kind == PROJ {
+                let mut name = t.a;
+                while name != 0 && s.names.nodes[name as usize].pre != 0 {
+                    name = s.names.nodes[name as usize].pre;
+                }
+                if name == root {
+                    return Err(Stop::Reject(reject::NESTED_PREFIX));
+                }
+            }
+            self.operands(s, x, 0, &mut work);
+            let mut k = 0;
+            while k < work.len() {
+                work[k] &= 0xffff_ffff;
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// `check_uniform_ind_occs`, for one constructor's type: a type of the block is applied to
+    /// the block's levels and to its parameters.
+    fn check_uniform_ind_occs(&mut self, s: &Store, b: &Block, e: u32) -> Result<(), Stop> {
+        self.seen.clear();
+        let mut work: Vec<u64> = Vec::new();
+        let mut args: Vec<u32> = Vec::new();
+        work.push(e as u64);
+        while work.len() > 0 {
+            let key = work[work.len() - 1];
+            work.truncate(work.len() - 1);
+            if self.seen.get(key).is_some() {
+                continue;
+            }
+            self.seen.put(key, 1);
+            // A cast is a goal in Rattle, never a truncation: the high half goes first.
+            let x = (key & 0xffff_ffff) as u32;
+            let offset = (key >> 32) as usize;
+            args.truncate(0);
+            let f = self.args_of(s, x, &mut args);
+            let head = self.look(s, f);
+            if head.kind == CONST && self.is_block_type(b, head.a) && args.len() <= b.nparams {
+                let mut ok = args.len() == b.nparams && offset >= b.nparams;
+                if ok {
+                    let list = self.terms.levels_of(s, head.b);
+                    ok = list.len() == b.levels.len();
+                    let mut i = 0;
+                    while ok && i < list.len() {
+                        ok = self.levels.class(list[i]) == self.levels.class(b.levels[i]);
+                        i += 1;
+                    }
+                }
+                let mut i = 0;
+                while ok && i < b.nparams {
+                    let a = self.look(s, args[i]);
+                    ok = a.kind == BVAR && a.a as usize == offset - 1 - i;
+                    i += 1;
+                }
+                if !ok {
+                    return Err(Stop::Reject(reject::IND_OCCURRENCE));
+                }
+                continue;
+            }
+            self.operands(s, x, offset as u32, &mut work);
+        }
+        Ok(())
+    }
+
+    /// The body of `e` under this many pis, or `NONE` if it has fewer: `get_params` of
+    /// `elim_nested_inductive_fn`, which doesn't reduce.
+    fn under_pis(&self, s: &Store, e: u32, n: usize) -> u32 {
+        let mut e = e;
+        let mut i = 0;
+        while i < n {
+            let t = self.look(s, e);
+            if t.kind != PI {
+                return NONE;
+            }
+            e = t.b;
+            i += 1;
+        }
+        e
+    }
+
+    /// Whether `is_nested_inductive_app` holds of a part of `e`: an inductive type of the
+    /// environment applied to parameters that have a type of the block in them.
+    fn has_nested(&mut self, s: &Store, env: &Env, b: &Block, e: u32) -> Result<bool, Stop> {
+        self.seen.clear();
+        let mut work: Vec<u64> = Vec::new();
+        let mut args: Vec<u32> = Vec::new();
+        work.push(e as u64);
+        while work.len() > 0 {
+            let x = (work[work.len() - 1] & 0xffff_ffff) as u32;
+            work.truncate(work.len() - 1);
+            if self.seen.get(x as u64).is_some() {
+                continue;
+            }
+            self.seen.put(x as u64, 1);
+            let t = self.look(s, x);
+            if t.kind == APP {
+                args.truncate(0);
+                let f = self.args_of(s, x, &mut args);
+                let head = self.look(s, f);
+                if head.kind == CONST {
+                    if let Some(d) = self.find(s, env, head.a) {
+                        if s.decls[d].kind == DeclKind::Induct {
+                            let nparams = s.lists[s.decls[d].more as usize] as usize;
+                            if nparams <= args.len() {
+                                let mut i = 0;
+                                while i < nparams {
+                                    if self.has_ind_occ(s, b, args[i], 0)? {
+                                        return Ok(true);
+                                    }
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let from = work.len();
+            self.operands(s, x, 0, &mut work);
+            let mut k = from;
+            while k < work.len() {
+                work[k] &= 0xffff_ffff;
+                k += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the file's record has, in the shape that Lean's replay gives the kernel. Declines a
+    /// record that the replay wouldn't make one declaration of.
+    fn shape(&self, s: &Store, from: usize, to: usize) -> Result<Block, Stop> {
+        let mut first = NO_DECL;
+        let mut inducts = 0usize;
+        let mut file_ctors = 0usize;
+        let mut file_recs = 0usize;
+        let mut k = from;
+        while k < to {
+            let decl = s.decls[k];
+            if decl.flags & UNSAFE != 0 {
+                return Err(Stop::Given);
+            }
+            if decl.kind == DeclKind::Induct {
+                if first == NO_DECL {
+                    first = k;
+                }
+                inducts += 1;
+            } else if decl.kind == DeclKind::Ctor {
+                file_ctors += 1;
+            } else if decl.kind == DeclKind::Rec {
+                file_recs += 1;
+            } else {
+                return Err(Stop::Given);
+            }
+            k += 1;
+        }
+        if first == NO_DECL {
+            return Err(Stop::Given);
+        }
+        let head = s.decls[first];
+        let m = head.more as usize;
+        let nparams = s.lists[m] as usize;
+        let count = s.lists[m + 3] as usize;
+        if count != inducts {
+            return Err(Stop::Given);
+        }
+        let mut b = Block {
+            lparams: Vec::new(),
+            levels: Vec::new(),
+            nparams,
+            names: Vec::new(),
+            types: Vec::new(),
+            ctors: Vec::new(),
+            recs: Vec::new(),
+            file_ctors,
+            file_recs,
+            nindices: Vec::new(),
+            result_level: 0,
+            is_not_zero: false,
+            params: Vec::new(),
+            ind_cnsts: Vec::new(),
+            elim_level: 0,
+            k_target: false,
+            infos: Vec::new(),
+            rec_lparams: Vec::new(),
+            rec_levels: Vec::new(),
+        };
+        let at = head.params as usize;
+        let n = s.lists[at] as usize;
+        b.lparams.extend_from_slice(&s.lists[at + 1..at + 1 + n]);
+        let mut i = 0;
+        while i < count {
+            let name = s.lists[m + 4 + i];
+            let d = s.decl_of[name as usize];
+            if d == 0 {
+                return Err(Stop::Given);
+            }
+            let d = (d - 1) as usize;
+            if d < from || d >= to || s.decls[d].kind != DeclKind::Induct || self.is_block_type(&b, name) {
+                return Err(Stop::Given);
+            }
+            let decl = s.decls[d];
+            let dm = decl.more as usize;
+            if s.lists[dm] as usize != nparams || !same_list(s, dm + 3, m + 3) || !same_list(s, decl.params as usize, at) {
+                return Err(Stop::Given);
+            }
+            b.names.push(name);
+            b.types.push(d);
+            let mut list: Vec<usize> = Vec::new();
+            let ctors = induct_ctors(s, d);
+            let mut j = 0;
+            while j < ctors.len() {
+                let c = s.decl_of[ctors[j] as usize];
+                if c == 0 {
+                    return Err(Stop::Given);
+                }
+                let c = (c - 1) as usize;
+                if c < from || c >= to || s.decls[c].kind != DeclKind::Ctor {
+                    return Err(Stop::Given);
+                }
+                list.push(c);
+                j += 1;
+            }
+            b.ctors.push(list);
+            i += 1;
+        }
+        Ok(b)
+    }
+
+    /// `environment::add_inductive` for the record `from..to` of the store, or `add_quot` if it
+    /// is the quotient's: whether Lean takes it into `env`.
+    pub fn check_block(&mut self, s: &Store, env: &Env, from: usize, to: usize) -> Result<(), Stop> {
+        let mut k = from;
+        while k < to {
+            if s.decls[k].kind == DeclKind::Quot {
+                return self.add_quot(s, env, from, to);
+            }
+            k += 1;
+        }
+        let mut b = self.shape(s, from, to)?;
+        self.begin(SAFE_MODE);
+        let r = self.add_inductive(s, env, &mut b);
+        self.stage = 0;
+        r
+    }
+
+    fn add_inductive(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        self.occ.clear();
+        // `environment::add_inductive`: no loose variable and no name under `_nested`.
+        let mut i = 0;
+        while i < b.types.len() {
+            let ty = s.decls[b.types[i]].ty;
+            if self.look(s, ty).loose != 0 {
+                return Err(Stop::Reject(reject::LOOSE));
+            }
+            self.check_no_nested_aux(s, ty)?;
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                let ty = s.decls[b.ctors[i][j]].ty;
+                if self.look(s, ty).loose != 0 {
+                    return Err(Stop::Reject(reject::LOOSE));
+                }
+                self.check_no_nested_aux(s, ty)?;
+                j += 1;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < b.lparams.len() {
+            let level = self.levels.param(b.lparams[i])?;
+            b.levels.push(level);
+            i += 1;
+        }
+        i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                self.check_uniform_ind_occs(s, b, s.decls[b.ctors[i][j]].ty)?;
+                j += 1;
+            }
+            i += 1;
+        }
+        // `elim_nested_inductive_fn`: the parameters are there as written, and nothing is nested.
+        if self.under_pis(s, s.decls[b.types[0]].ty, b.nparams) == NONE {
+            return Err(Stop::Reject(reject::IND_PARAMS));
+        }
+        i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                if self.under_pis(s, s.decls[b.ctors[i][j]].ty, b.nparams) == NONE {
+                    return Err(Stop::Reject(reject::IND_PARAMS));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                let rest = self.under_pis(s, s.decls[b.ctors[i][j]].ty, b.nparams);
+                if self.has_nested(s, env, b, rest)? {
+                    return Err(Stop::Given);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // `add_inductive_fn::operator()`.
+        i = 0;
+        while i < b.lparams.len() {
+            let mut j = i + 1;
+            while j < b.lparams.len() {
+                if b.lparams[i] == b.lparams[j] {
+                    return Err(Stop::Reject(reject::DUPLICATE_PARAM));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        self.params.truncate(0);
+        self.params.extend_from_slice(&b.lparams);
+        self.check_inductive_types(s, env, b)?;
+        // `declare_inductive_types`: what Lean finds of each type has to be what the file says.
+        let rec = self.is_rec(s, b)?;
+        i = 0;
+        while i < b.types.len() {
+            let decl = s.decls[b.types[i]];
+            let m = decl.more as usize;
+            if s.lists[m + 1] as usize != b.nindices[i] || s.lists[m + 2] != 0 || (decl.flags & IS_REC != 0) != rec {
+                return Err(Stop::Given);
+            }
+            i += 1;
+        }
+        self.stage = 1;
+        // A constructor twice: `check_constructors` or `check_name` in `declare_constructors`.
+        let mut listed = 0usize;
+        i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                let mut i2 = 0;
+                while i2 <= i {
+                    let mut j2 = 0;
+                    while j2 < b.ctors[i2].len() && (i2 < i || j2 < j) {
+                        if b.ctors[i2][j2] == b.ctors[i][j] {
+                            return Err(Stop::Reject(reject::DECLARED));
+                        }
+                        j2 += 1;
+                    }
+                    i2 += 1;
+                }
+                listed += 1;
+                j += 1;
+            }
+            i += 1;
+        }
+        self.check_constructors(s, env, b)?;
+        // `declare_constructors`, and the replay's `checkPostponedConstructors`.
+        if listed != b.file_ctors {
+            return Err(Stop::Reject(reject::CTOR_MISMATCH));
+        }
+        i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                let decl = s.decls[b.ctors[i][j]];
+                let m = decl.more as usize;
+                let mut arity = 0usize;
+                let mut it = decl.ty;
+                loop {
+                    let t = self.look(s, it);
+                    if t.kind != PI {
+                        break;
+                    }
+                    it = t.b;
+                    arity += 1;
+                }
+                if s.lists[m] != b.names[i]
+                    || s.lists[m + 1] as usize != j
+                    || s.lists[m + 2] as usize != b.nparams
+                    || s.lists[m + 3] as usize != arity - b.nparams
+                    || !same_list(s, decl.params as usize, s.decls[b.types[0]].params as usize)
+                {
+                    return Err(Stop::Reject(reject::CTOR_MISMATCH));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        self.stage = 2;
+        // The file's recursors: `I.rec` for each type, and no other.
+        i = 0;
+        while i < b.types.len() {
+            let mut found = NO_DECL;
+            let mut k = b.types[0];
+            // The record's declarations are one after another around its first type.
+            while k > 0 && s.decls[k - 1].block == s.decls[b.types[0]].block {
+                k -= 1;
+            }
+            while k < s.decls.len() && s.decls[k].block == s.decls[b.types[0]].block {
+                if s.decls[k].kind == DeclKind::Rec && name_is(s, s.decls[k].name, b.names[i], b"rec") {
+                    found = k;
+                }
+                k += 1;
+            }
+            if found == NO_DECL {
+                return Err(Stop::Given);
+            }
+            b.recs.push(found);
+            i += 1;
+        }
+        if b.file_recs != b.types.len() {
+            return Err(Stop::Reject(reject::REC_MISMATCH));
+        }
+        self.init_elim_level(s, env, b)?;
+        self.init_k_target(s, b);
+        self.mk_rec_infos(s, env, b)?;
+        self.declare_recursors(s, env, b)?;
+        self.stage = 3;
+        self.check_recursors(s, env, b)
+    }
+
+    /// `check_inductive_types`.
+    fn check_inductive_types(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let mut idx = 0;
+        while idx < b.types.len() {
+            let decl = s.decls[b.types[idx]];
+            self.tc_check(s, env, decl.ty)?;
+            let mut nindices = 0usize;
+            let mut i = 0usize;
+            let mut ty = self.tc_whnf(s, env, decl.ty)?;
+            loop {
+                let t = self.look(s, ty);
+                if t.kind != PI {
+                    break;
+                }
+                if i < b.nparams {
+                    if idx == 0 {
+                        let param = self.local_for(s, ty)?;
+                        b.params.push(param);
+                        ty = self.inst1(s, t.b, param)?;
+                    } else {
+                        let want = self.param_type(s, b, i);
+                        if !self.tc_is_def_eq(s, env, t.a, want)? {
+                            return Err(Stop::Reject(reject::IND_PARAMS));
+                        }
+                        ty = self.inst1(s, t.b, b.params[i])?;
+                    }
+                    i += 1;
+                } else {
+                    let local = self.local_for(s, ty)?;
+                    ty = self.inst1(s, t.b, local)?;
+                    nindices += 1;
+                }
+                ty = self.tc_whnf(s, env, ty)?;
+            }
+            if i != b.nparams {
+                return Err(Stop::Reject(reject::IND_PARAMS));
+            }
+            self.renew();
+            let sort = self.ensure_sort(s, env, ty)?;
+            let level = self.look(s, sort).a;
+            if idx == 0 {
+                b.result_level = level;
+                b.is_not_zero = self.levels.is_not_zero(level)?;
+            } else if !self.levels.is_equivalent(s, level, b.result_level)? {
+                return Err(Stop::Reject(reject::IND_UNIVERSE));
+            }
+            let c = self.terms.constant(s, &self.levels, decl.name, &b.levels)?;
+            b.ind_cnsts.push(c);
+            b.nindices.push(nindices);
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    /// `is_rec`: a constructor has a field whose type, as written, has a type of the block.
+    fn is_rec(&mut self, s: &Store, b: &Block) -> Result<bool, Stop> {
+        let mut i = 0;
+        while i < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[i].len() {
+                let mut e = s.decls[b.ctors[i][j]].ty;
+                loop {
+                    let t = self.look(s, e);
+                    if t.kind != PI {
+                        break;
+                    }
+                    if self.has_ind_occ(s, b, t.a, 0)? {
+                        return Ok(true);
+                    }
+                    e = t.b;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    /// `is_valid_ind_app(t, i)`.
+    fn is_valid_ind_app_of(&mut self, s: &Store, b: &Block, t: u32, i: usize) -> Result<bool, Stop> {
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.args_of(s, t, &mut args);
+        if !self.equal(s, f, b.ind_cnsts[i])? || args.len() != b.nparams + b.nindices[i] {
+            return Ok(false);
+        }
+        let mut k = 0;
+        while k < b.nparams {
+            if !self.equal(s, b.params[k], args[k])? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        while k < args.len() {
+            if self.has_ind_occ(s, b, args[k], 0)? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        Ok(true)
+    }
+
+    /// `is_valid_ind_app(t)`.
+    fn is_valid_ind_app(&mut self, s: &Store, b: &Block, t: u32) -> Result<Option<usize>, Stop> {
+        let mut i = 0;
+        while i < b.types.len() {
+            if self.is_valid_ind_app_of(s, b, t, i)? {
+                return Ok(Some(i));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// `is_rec_argument`.
+    fn is_rec_argument(&mut self, s: &Store, env: &Env, b: &Block, t: u32) -> Result<Option<usize>, Stop> {
+        let mut t = self.tc_whnf(s, env, t)?;
+        loop {
+            let n = self.look(s, t);
+            if n.kind != PI {
+                break;
+            }
+            let local = self.local_for(s, t)?;
+            let body = self.inst1(s, n.b, local)?;
+            t = self.tc_whnf(s, env, body)?;
+        }
+        self.is_valid_ind_app(s, b, t)
+    }
+
+    /// `check_positivity`.
+    fn check_positivity(&mut self, s: &Store, env: &Env, b: &Block, t: u32, depth: u32) -> Result<(), Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let t = self.tc_whnf(s, env, t)?;
+        if !self.has_ind_occ(s, b, t, 0)? {
+            return Ok(());
+        }
+        let n = self.look(s, t);
+        if n.kind == PI {
+            if self.has_ind_occ(s, b, n.a, 0)? {
+                return Err(Stop::Reject(reject::NON_POSITIVE));
+            }
+            let local = self.local_for(s, t)?;
+            let body = self.inst1(s, n.b, local)?;
+            return self.check_positivity(s, env, b, body, depth + 1);
+        }
+        if self.is_valid_ind_app(s, b, t)?.is_some() {
+            return Ok(());
+        }
+        Err(Stop::Reject(reject::NON_VALID_OCC))
+    }
+
+    /// `check_constructors`.
+    fn check_constructors(&mut self, s: &Store, env: &Env, b: &Block) -> Result<(), Stop> {
+        let mut idx = 0;
+        while idx < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[idx].len() {
+                let mut t = s.decls[b.ctors[idx][j]].ty;
+                self.tc_check(s, env, t)?;
+                let mut i = 0usize;
+                loop {
+                    let n = self.look(s, t);
+                    if n.kind != PI {
+                        break;
+                    }
+                    if i < b.nparams {
+                        let want = self.param_type(s, b, i);
+                        if !self.tc_is_def_eq(s, env, n.a, want)? {
+                            return Err(Stop::Reject(reject::CTOR_PARAM));
+                        }
+                        t = self.inst1(s, n.b, b.params[i])?;
+                    } else {
+                        let level = self.tc_ensure_type(s, env, n.a)?;
+                        if !(self.levels.is_geq(s, b.result_level, level)? || self.levels.normalizes_to_zero(s, b.result_level)) {
+                            return Err(Stop::Reject(reject::CTOR_UNIVERSE));
+                        }
+                        self.check_positivity(s, env, b, n.a, 0)?;
+                        let local = self.local_for(s, t)?;
+                        t = self.inst1(s, n.b, local)?;
+                    }
+                    i += 1;
+                }
+                if !self.is_valid_ind_app_of(s, b, t, idx)? {
+                    return Err(Stop::Reject(reject::CTOR_RESULT));
+                }
+                j += 1;
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    /// `elim_only_at_universe_zero`.
+    fn elim_only_at_universe_zero(&mut self, s: &Store, env: &Env, b: &Block) -> Result<bool, Stop> {
+        if b.is_not_zero {
+            return Ok(false);
+        }
+        if b.types.len() > 1 {
+            return Ok(true);
+        }
+        if b.ctors[0].len() > 1 {
+            return Ok(true);
+        }
+        if b.ctors[0].len() == 0 {
+            return Ok(false);
+        }
+        let mut ty = s.decls[b.ctors[0][0]].ty;
+        let mut i = 0usize;
+        let mut to_check: Vec<u32> = Vec::new();
+        loop {
+            let n = self.look(s, ty);
+            if n.kind != PI {
+                break;
+            }
+            let fvar = self.local_for(s, ty)?;
+            if i >= b.nparams {
+                let level = self.tc_ensure_type(s, env, n.a)?;
+                if !self.levels.normalizes_to_zero(s, level) {
+                    to_check.push(fvar);
+                }
+            }
+            ty = self.inst1(s, n.b, fvar)?;
+            i += 1;
+        }
+        let mut result_args: Vec<u32> = Vec::new();
+        self.args_of(s, ty, &mut result_args);
+        let mut k = 0;
+        while k < to_check.len() {
+            let mut found = false;
+            let mut a = 0;
+            while a < result_args.len() {
+                if self.equal(s, result_args[a], to_check[k])? {
+                    found = true;
+                    break;
+                }
+                a += 1;
+            }
+            if !found {
+                return Ok(true);
+            }
+            k += 1;
+        }
+        Ok(false)
+    }
+
+    /// `init_elim_level`, with `get_rec_lparams` and `get_rec_levels`. The parameter's name is
+    /// taken from the file's first recursor, which has to have it.
+    fn init_elim_level(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        if self.elim_only_at_universe_zero(s, env, b)? {
+            b.elim_level = 0;
+        } else {
+            let text = elim_text(s, &b.lparams);
+            let at = s.decls[b.recs[0]].params as usize;
+            if s.lists[at] == 0 || !name_is(s, s.lists[at + 1], 0, &text) {
+                return Err(Stop::Reject(reject::REC_MISMATCH));
+            }
+            let name = s.lists[at + 1];
+            b.elim_level = self.levels.param(name)?;
+            b.rec_lparams.push(name);
+            b.rec_levels.push(b.elim_level);
+        }
+        b.rec_lparams.extend_from_slice(&b.lparams);
+        b.rec_levels.extend_from_slice(&b.levels);
+        Ok(())
+    }
+
+    /// `init_K_target`.
+    fn init_k_target(&mut self, s: &Store, b: &mut Block) {
+        b.k_target = b.types.len() == 1 && self.levels.normalizes_to_zero(s, b.result_level) && b.ctors[0].len() == 1;
+        if !b.k_target {
+            return;
+        }
+        let rest = self.under_pis(s, s.decls[b.ctors[0][0]].ty, b.nparams);
+        if rest == NONE || self.look(s, rest).kind == PI {
+            b.k_target = false;
+        }
+    }
+
+    /// A constructor's type under the block's parameters: its fields as new free variables in
+    /// `b_u`, those that are recursive in `u` if they are asked for, and its result.
+    fn fields(&mut self, s: &Store, env: &Env, b: &Block, ty: u32, recursive: bool, b_u: &mut Vec<u32>, u: &mut Vec<u32>) -> Result<u32, Stop> {
+        let mut t = ty;
+        let mut i = 0usize;
+        loop {
+            let n = self.look(s, t);
+            if n.kind != PI {
+                return Ok(t);
+            }
+            if i < b.nparams {
+                t = self.inst1(s, n.b, b.params[i])?;
+            } else {
+                let l = self.local_for(s, t)?;
+                b_u.push(l);
+                if recursive && self.is_rec_argument(s, env, b, n.a)?.is_some() {
+                    u.push(l);
+                }
+                t = self.inst1(s, n.b, l)?;
+            }
+            i += 1;
+        }
+    }
+
+    /// `get_I_indices`: which type of the block `t` is an application of, and its indices.
+    fn i_indices(&mut self, s: &Store, b: &Block, t: u32, indices: &mut Vec<u32>) -> Result<usize, Stop> {
+        let Some(i) = self.is_valid_ind_app(s, b, t)? else { return Err(Stop::Given) };
+        let mut args: Vec<u32> = Vec::new();
+        self.args_of(s, t, &mut args);
+        let mut k = b.nparams;
+        while k < args.len() {
+            indices.push(args[k]);
+            k += 1;
+        }
+        Ok(i)
+    }
+
+    /// For a recursive field `u_i`: its arguments as new free variables in `xs`, the indices of
+    /// its result in `indices`, and which type of the block the result is.
+    fn field_target(&mut self, s: &Store, env: &Env, b: &Block, u_i: u32, xs: &mut Vec<u32>, indices: &mut Vec<u32>) -> Result<usize, Stop> {
+        let ty = self.tc_infer(s, env, u_i)?;
+        let mut t = self.tc_whnf(s, env, ty)?;
+        loop {
+            let n = self.look(s, t);
+            if n.kind != PI {
+                break;
+            }
+            let x = self.local_for(s, t)?;
+            xs.push(x);
+            let body = self.inst1(s, n.b, x)?;
+            t = self.tc_whnf(s, env, body)?;
+        }
+        self.i_indices(s, b, t, indices)
+    }
+
+    /// `mk_rec_infos`.
+    fn mk_rec_infos(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let mut d_idx = 0;
+        while d_idx < b.types.len() {
+            let mut indices: Vec<u32> = Vec::new();
+            let mut t = self.tc_whnf(s, env, s.decls[b.types[d_idx]].ty)?;
+            let mut i = 0usize;
+            loop {
+                let n = self.look(s, t);
+                if n.kind != PI {
+                    break;
+                }
+                if i < b.nparams {
+                    t = self.inst1(s, n.b, b.params[i])?;
+                } else {
+                    let idx = self.local_for(s, t)?;
+                    indices.push(idx);
+                    t = self.inst1(s, n.b, idx)?;
+                }
+                i += 1;
+                t = self.tc_whnf(s, env, t)?;
+            }
+            let applied = self.mk_app(s, b.ind_cnsts[d_idx], &b.params)?;
+            let applied = self.mk_app(s, applied, &indices)?;
+            let major = self.local_of_type(s, applied)?;
+            let mut c_ty = self.terms.sort(s, &self.levels, b.elim_level)?;
+            c_ty = self.mk_binding(s, PI, &[major], c_ty, false)?;
+            c_ty = self.mk_binding(s, PI, &indices, c_ty, false)?;
+            let c = self.local_of_type(s, c_ty)?;
+            b.infos.push(Info { c, major, indices, minors: Vec::new() });
+            d_idx += 1;
+        }
+        d_idx = 0;
+        while d_idx < b.types.len() {
+            let mut j = 0;
+            while j < b.ctors[d_idx].len() {
+                let decl = s.decls[b.ctors[d_idx][j]];
+                let mut b_u: Vec<u32> = Vec::new();
+                let mut u: Vec<u32> = Vec::new();
+                let mut v: Vec<u32> = Vec::new();
+                let t = self.fields(s, env, b, decl.ty, true, &mut b_u, &mut u)?;
+                let mut it_indices: Vec<u32> = Vec::new();
+                let it_idx = self.i_indices(s, b, t, &mut it_indices)?;
+                let mut c_app = self.mk_app(s, b.infos[it_idx].c, &it_indices)?;
+                let intro = self.terms.constant(s, &self.levels, decl.name, &b.levels)?;
+                let intro = self.mk_app(s, intro, &b.params)?;
+                let intro = self.mk_app(s, intro, &b_u)?;
+                c_app = self.terms.app(s, &self.levels, c_app, intro)?;
+                let mut k = 0;
+                while k < u.len() {
+                    let mut xs: Vec<u32> = Vec::new();
+                    let mut indices: Vec<u32> = Vec::new();
+                    let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
+                    let c_u = self.mk_app(s, b.infos[target].c, &indices)?;
+                    let u_app = self.mk_app(s, u[k], &xs)?;
+                    let c_u = self.terms.app(s, &self.levels, c_u, u_app)?;
+                    let v_ty = self.mk_binding(s, PI, &xs, c_u, false)?;
+                    let v_i = self.local_of_type(s, v_ty)?;
+                    v.push(v_i);
+                    k += 1;
+                }
+                let minor_ty = self.mk_binding(s, PI, &v, c_app, false)?;
+                let minor_ty = self.mk_binding(s, PI, &b_u, minor_ty, false)?;
+                let minor = self.local_of_type(s, minor_ty)?;
+                b.infos[d_idx].minors.push(minor);
+                j += 1;
+            }
+            d_idx += 1;
+        }
+        Ok(())
+    }
+
+    /// `declare_recursors` with `mk_rec_rules`, and the replay's `checkPostponedRecursors`: the
+    /// file's recursor of each type is the one that Lean makes.
+    fn declare_recursors(&mut self, s: &Store, env: &Env, b: &Block) -> Result<(), Stop> {
+        let mut cs: Vec<u32> = Vec::new();
+        let mut minors: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < b.infos.len() {
+            cs.push(b.infos[i].c);
+            i += 1;
+        }
+        i = 0;
+        while i < b.infos.len() {
+            minors.extend_from_slice(&b.infos[i].minors);
+            i += 1;
+        }
+        let no = Err(Stop::Reject(reject::REC_MISMATCH));
+        let mut minor_idx = 0usize;
+        let mut d_idx = 0;
+        while d_idx < b.types.len() {
+            let decl = s.decls[b.recs[d_idx]];
+            let c_app = self.mk_app(s, b.infos[d_idx].c, &b.infos[d_idx].indices)?;
+            let c_app = self.terms.app(s, &self.levels, c_app, b.infos[d_idx].major)?;
+            let mut rec_ty = self.mk_binding(s, PI, &[b.infos[d_idx].major], c_app, false)?;
+            rec_ty = self.mk_binding(s, PI, &b.infos[d_idx].indices, rec_ty, false)?;
+            rec_ty = self.mk_binding(s, PI, &minors, rec_ty, false)?;
+            rec_ty = self.mk_binding(s, PI, &cs, rec_ty, false)?;
+            rec_ty = self.mk_binding(s, PI, &b.params, rec_ty, false)?;
+            // What the file says of the recursor.
+            let m = decl.more as usize;
+            let at = decl.params as usize;
+            let mut same = s.lists[at] as usize == b.rec_lparams.len();
+            let mut k = 0;
+            while same && k < b.rec_lparams.len() {
+                same = s.lists[at + 1 + k] == b.rec_lparams[k];
+                k += 1;
+            }
+            if !same
+                || s.lists[m] as usize != b.nparams
+                || s.lists[m + 1] as usize != b.nindices[d_idx]
+                || s.lists[m + 2] as usize != cs.len()
+                || s.lists[m + 3] as usize != minors.len()
+                || s.lists[m + 4] as usize != b.names.len()
+                || (decl.flags & K != 0) != b.k_target
+            {
+                return no;
+            }
+            k = 0;
+            while k < b.names.len() {
+                if s.lists[m + 5 + k] != b.names[k] {
+                    return no;
+                }
+                k += 1;
+            }
+            let rules = m + 5 + b.names.len();
+            if s.lists[rules] as usize != b.ctors[d_idx].len() {
+                return no;
+            }
+            if !self.equal(s, decl.ty, rec_ty)? {
+                if self.trace {
+                    eprintln!("recursor's type, the file's: {}", self.show(s, decl.ty, 0));
+                    eprintln!("recursor's type, made here: {}", self.show(s, rec_ty, 0));
+                }
+                return no;
+            }
+            // `mk_rec_rules`.
+            let mut j = 0;
+            while j < b.ctors[d_idx].len() {
+                let ctor = s.decls[b.ctors[d_idx][j]];
+                let mut b_u: Vec<u32> = Vec::new();
+                let mut u: Vec<u32> = Vec::new();
+                let mut v: Vec<u32> = Vec::new();
+                self.fields(s, env, b, ctor.ty, true, &mut b_u, &mut u)?;
+                k = 0;
+                while k < u.len() {
+                    let mut xs: Vec<u32> = Vec::new();
+                    let mut indices: Vec<u32> = Vec::new();
+                    let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
+                    let rec_name = s.decls[b.recs[target]].name;
+                    let mut rec_app = self.terms.constant(s, &self.levels, rec_name, &b.rec_levels)?;
+                    rec_app = self.mk_app(s, rec_app, &b.params)?;
+                    rec_app = self.mk_app(s, rec_app, &cs)?;
+                    rec_app = self.mk_app(s, rec_app, &minors)?;
+                    rec_app = self.mk_app(s, rec_app, &indices)?;
+                    let u_app = self.mk_app(s, u[k], &xs)?;
+                    rec_app = self.terms.app(s, &self.levels, rec_app, u_app)?;
+                    let ih = self.mk_binding(s, LAM, &xs, rec_app, false)?;
+                    v.push(ih);
+                    k += 1;
+                }
+                let e_app = self.mk_app(s, minors[minor_idx], &b_u)?;
+                let e_app = self.mk_app(s, e_app, &v)?;
+                let mut rhs = self.mk_binding(s, LAM, &b_u, e_app, false)?;
+                rhs = self.mk_binding(s, LAM, &minors, rhs, false)?;
+                rhs = self.mk_binding(s, LAM, &cs, rhs, false)?;
+                rhs = self.mk_binding(s, LAM, &b.params, rhs, false)?;
+                let rule = rules + 1 + 3 * j;
+                if s.lists[rule] != ctor.name || s.lists[rule + 1] as usize != b_u.len() {
+                    return no;
+                }
+                if !self.equal(s, s.lists[rule + 2], rhs)? {
+                    if self.trace {
+                        eprintln!("recursor's rule, the file's: {}", self.show(s, s.lists[rule + 2], 0));
+                        eprintln!("recursor's rule, made here: {}", self.show(s, rhs, 0));
+                    }
+                    return no;
+                }
+                minor_idx += 1;
+                j += 1;
+            }
+            d_idx += 1;
+        }
+        Ok(())
+    }
+
+    /// `check_recursors`.
+    fn check_recursors(&mut self, s: &Store, env: &Env, b: &Block) -> Result<(), Stop> {
+        let mut cs: Vec<u32> = Vec::new();
+        let mut minors: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < b.infos.len() {
+            cs.push(b.infos[i].c);
+            i += 1;
+        }
+        i = 0;
+        while i < b.infos.len() {
+            minors.extend_from_slice(&b.infos[i].minors);
+            i += 1;
+        }
+        let mut d_idx = 0;
+        while d_idx < b.types.len() {
+            let decl = s.decls[b.recs[d_idx]];
+            self.params.truncate(0);
+            self.params.extend_from_slice(&b.rec_lparams);
+            let checked = self.tc_check(s, env, decl.ty);
+            self.params.truncate(0);
+            self.params.extend_from_slice(&b.lparams);
+            checked?;
+            let mut rec_pre = self.terms.constant(s, &self.levels, decl.name, &b.rec_levels)?;
+            rec_pre = self.mk_app(s, rec_pre, &b.params)?;
+            rec_pre = self.mk_app(s, rec_pre, &cs)?;
+            rec_pre = self.mk_app(s, rec_pre, &minors)?;
+            let mut j = 0;
+            while j < b.ctors[d_idx].len() {
+                let ctor = s.decls[b.ctors[d_idx][j]];
+                let mut b_u: Vec<u32> = Vec::new();
+                let mut u: Vec<u32> = Vec::new();
+                let t = self.fields(s, env, b, ctor.ty, false, &mut b_u, &mut u)?;
+                let mut it_indices: Vec<u32> = Vec::new();
+                self.i_indices(s, b, t, &mut it_indices)?;
+                let intro = self.terms.constant(s, &self.levels, ctor.name, &b.levels)?;
+                let intro = self.mk_app(s, intro, &b.params)?;
+                let intro = self.mk_app(s, intro, &b_u)?;
+                let lhs = self.mk_app(s, rec_pre, &it_indices)?;
+                let lhs = self.terms.app(s, &self.levels, lhs, intro)?;
+                self.renew();
+                let expected = self.infer_type_core(s, env, lhs, true)?;
+                let reduct = self.whnf(s, env, lhs)?;
+                let actual = self.infer_type_core(s, env, reduct, true)?;
+                if !self.is_def_eq(s, env, actual, expected)? {
+                    return Err(Stop::Reject(reject::REC_RULE));
+                }
+                j += 1;
+            }
+            d_idx += 1;
+        }
+        Ok(())
+    }
+
+    fn pi(&mut self, s: &Store, domain: u32, body: u32) -> Result<u32, Stop> {
+        self.terms.binder(s, &self.levels, PI, 0, 0, domain, body)
+    }
+
+    fn var(&mut self, s: &Store, index: u32) -> Result<u32, Stop> {
+        self.terms.bvar(s, &self.levels, index)
+    }
+
+    fn app2(&mut self, s: &Store, f: u32, x: u32, y: u32) -> Result<u32, Stop> {
+        let fx = self.terms.app(s, &self.levels, f, x)?;
+        self.terms.app(s, &self.levels, fx, y)
+    }
+
+    /// `add_quot`, with `check_eq_type`. Lean puts its own four constants into the environment
+    /// whatever the file has, so the file's have to be those.
+    fn add_quot(&mut self, s: &Store, env: &Env, from: usize, to: usize) -> Result<(), Stop> {
+        self.begin(SAFE_MODE);
+        let known = self.known;
+        // `check_eq_type`.
+        if known.eq == NONE {
+            return Err(Stop::Reject(reject::UNKNOWN_CONSTANT));
+        }
+        let Some(eq) = self.find(s, env, known.eq) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.decls[eq].kind != DeclKind::Induct || self.param_count(s, eq) != 1 || induct_ctors(s, eq).len() != 1 {
+            return Err(Stop::Reject(reject::QUOT_EQ));
+        }
+        let prop = self.terms.sort(s, &self.levels, 0)?;
+        let v0 = self.var(s, 0)?;
+        let v1 = self.var(s, 1)?;
+        let v2 = self.var(s, 2)?;
+        let v3 = self.var(s, 3)?;
+        let v4 = self.var(s, 4)?;
+        {
+            let u = self.levels.param(s.lists[s.decls[eq].params as usize + 1])?;
+            let sort_u = self.terms.sort(s, &self.levels, u)?;
+            // (α : Sort u) → α → α → Prop
+            let t = self.pi(s, v1, prop)?;
+            let t = self.pi(s, v0, t)?;
+            let t = self.pi(s, sort_u, t)?;
+            if !self.equal(s, t, s.decls[eq].ty)? {
+                return Err(Stop::Reject(reject::QUOT_EQ));
+            }
+        }
+        {
+            let Some(refl) = self.find(s, env, induct_ctors(s, eq)[0]) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+            if self.param_count(s, refl) == 0 {
+                return Err(Stop::Given);
+            }
+            let u = self.levels.param(s.lists[s.decls[refl].params as usize + 1])?;
+            let sort_u = self.terms.sort(s, &self.levels, u)?;
+            // (α : Sort u) → (a : α) → @Eq.{u} α a a
+            let eq_u = self.terms.constant(s, &self.levels, known.eq, &[u])?;
+            let t = self.terms.app(s, &self.levels, eq_u, v1)?;
+            let t = self.app2(s, t, v0, v0)?;
+            let t = self.pi(s, v0, t)?;
+            let t = self.pi(s, sort_u, t)?;
+            if !self.equal(s, t, s.decls[refl].ty)? {
+                return Err(Stop::Reject(reject::QUOT_EQ));
+            }
+        }
+        // The file's `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`.
+        if to - from != 4 {
+            return Err(Stop::Given);
+        }
+        let names = [known.quot, known.quot_mk, known.quot_lift, known.quot_ind];
+        let mut decls: Vec<usize> = Vec::new();
+        let mut h = 0;
+        while h < 4 {
+            let mut found = NO_DECL;
+            let mut k = from;
+            while k < to {
+                let decl = s.decls[k];
+                if decl.kind == DeclKind::Quot && decl.hint == h as u32 && decl.name == names[h] && decl.flags & UNSAFE == 0 {
+                    found = k;
+                }
+                k += 1;
+            }
+            if found == NO_DECL {
+                return Err(Stop::Given);
+            }
+            let at = s.decls[found].params as usize;
+            let count = s.lists[at] as usize;
+            if count != (if h == 2 { 2 } else { 1 }) || !name_is(s, s.lists[at + 1], 0, b"u") {
+                return Err(Stop::Given);
+            }
+            if h == 2 && !name_is(s, s.lists[at + 2], 0, b"v") {
+                return Err(Stop::Given);
+            }
+            decls.push(found);
+            h += 1;
+        }
+        let u_name = s.lists[s.decls[decls[0]].params as usize + 1];
+        let v_name = s.lists[s.decls[decls[2]].params as usize + 2];
+        let u = self.levels.param(u_name)?;
+        let v = self.levels.param(v_name)?;
+        let one = self.levels.succ(0)?;
+        let max_1_u = self.levels.max(s, one, u)?;
+        let sort_u = self.terms.sort(s, &self.levels, u)?;
+        let sort_v = self.terms.sort(s, &self.levels, v)?;
+        let sort_max = self.terms.sort(s, &self.levels, max_1_u)?;
+        let quot = self.terms.constant(s, &self.levels, known.quot, &[u])?;
+        let mk = self.terms.constant(s, &self.levels, known.quot_mk, &[u])?;
+        let eq_v = self.terms.constant(s, &self.levels, known.eq, &[v])?;
+        // Under α: α → α → Prop.
+        let rel = self.pi(s, v1, prop)?;
+        let rel = self.pi(s, v0, rel)?;
+        // Quot: {α : Sort u} → (r : α → α → Prop) → Sort (max 1 u)
+        let t = self.pi(s, rel, sort_max)?;
+        let quot_ty = self.pi(s, sort_u, t)?;
+        // Quot.mk: {α : Sort u} → (r : α → α → Prop) → (a : α) → @Quot.{u} α r
+        let t = self.app2(s, quot, v2, v1)?;
+        let t = self.pi(s, v1, t)?;
+        let t = self.pi(s, rel, t)?;
+        let mk_ty = self.pi(s, sort_u, t)?;
+        // Quot.lift: {α : Sort u} → {r : α → α → Prop} → {β : Sort v} → (f : α → β) →
+        //   (∀ a b : α, r a b → f a = f b) → @Quot.{u} α r → β
+        let f_ty = self.pi(s, v2, v1)?;
+        let f_a = self.terms.app(s, &self.levels, v3, v2)?;
+        let f_b = self.terms.app(s, &self.levels, v3, v1)?;
+        let same = self.terms.app(s, &self.levels, eq_v, v4)?;
+        let same = self.app2(s, same, f_a, f_b)?;
+        let r_a_b = self.app2(s, v4, v1, v0)?;
+        let sanity = self.pi(s, r_a_b, same)?;
+        let sanity = self.pi(s, v4, sanity)?;
+        let sanity = self.pi(s, v3, sanity)?;
+        let quot_r = self.app2(s, quot, v4, v3)?;
+        let t = self.pi(s, quot_r, v3)?;
+        let t = self.pi(s, sanity, t)?;
+        let t = self.pi(s, f_ty, t)?;
+        let t = self.pi(s, sort_v, t)?;
+        let t = self.pi(s, rel, t)?;
+        let lift_ty = self.pi(s, sort_u, t)?;
+        // Quot.ind: {α : Sort u} → {r : α → α → Prop} → {β : @Quot.{u} α r → Prop} →
+        //   (mk : ∀ a : α, β (@Quot.mk.{u} α r a)) → ∀ q : @Quot.{u} α r, β q
+        let quot_r = self.app2(s, quot, v1, v0)?;
+        let beta_ty = self.pi(s, quot_r, prop)?;
+        let mk_a = self.app2(s, mk, v3, v2)?;
+        let mk_a = self.terms.app(s, &self.levels, mk_a, v0)?;
+        let all = self.terms.app(s, &self.levels, v1, mk_a)?;
+        let all = self.pi(s, v2, all)?;
+        let quot_r = self.app2(s, quot, v3, v2)?;
+        let beta_q = self.terms.app(s, &self.levels, v2, v0)?;
+        let t = self.pi(s, quot_r, beta_q)?;
+        let t = self.pi(s, all, t)?;
+        let t = self.pi(s, beta_ty, t)?;
+        let t = self.pi(s, rel, t)?;
+        let ind_ty = self.pi(s, sort_u, t)?;
+        let types = [quot_ty, mk_ty, lift_ty, ind_ty];
+        h = 0;
+        while h < 4 {
+            if !self.equal(s, types[h], s.decls[decls[h]].ty)? {
+                if self.trace {
+                    eprintln!("the quotient's type, the file's: {}", self.show(s, s.decls[decls[h]].ty, 0));
+                    eprintln!("the quotient's type, Lean's: {}", self.show(s, types[h], 0));
+                }
+                return Err(Stop::Given);
+            }
+            h += 1;
+        }
+        Ok(())
+    }
+}

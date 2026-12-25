@@ -5,8 +5,8 @@
 //! Lean walks the constants in the order of their names' hashes. The order decides which error
 //! comes first and never whether there is one, so this goes by the file's order.
 //!
-//! Not built yet: inductive types, constructors, recursors and the quotient. A file that has one
-//! of them among what is replayed is declined.
+//! An inductive block that `inductive` can't check yet (a nested one) is taken as the file has
+//! it, and a file that has one among what is replayed is declined.
 
 use crate::check::{Checker, Env, NEVER, name_text, prepare};
 use std::time::Instant;
@@ -301,20 +301,29 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
                 continue;
             }
             let d = plan.units[place] as usize;
-            if !is_plain(store.decls[d].kind) {
-                // Not built: `add_inductive` and `add_quot`. The block is as the file has it.
-                if place < found.given {
-                    found.given = place;
-                }
-                continue;
-            }
             if only.len() > 0 && name_text(store, store.decls[d].name) != only {
                 continue;
             }
             checker.limit = place as u32;
             let started = Instant::now();
-            let outcome = match checker.check_plain(store, &plan.env, d) {
+            let checked = if is_plain(store.decls[d].kind) {
+                checker.check_plain(store, &plan.env, d)
+            } else {
+                let (from, to) = unit(store, d);
+                checker.check_block(store, &plan.env, from, to)
+            };
+            let outcome = match checked {
                 Ok(()) => Outcome::Accepted,
+                Err(Stop::Given) => {
+                    // A block that `inductive` doesn't check yet is as the file has it.
+                    if place < found.given {
+                        found.given = place;
+                    }
+                    if slow {
+                        eprintln!("given: {}", name_text(store, store.decls[d].name));
+                    }
+                    Outcome::Accepted
+                }
                 Err(Stop::Reject(why)) => Outcome::Rejected(d, why),
                 Err(stop) => Outcome::Declined(d, stop),
             };

@@ -808,6 +808,11 @@ impl Levels {
         self.classes.is_geq(store, c1, c2)
     }
 
+    /// `is_not_zero`.
+    pub fn is_not_zero(&self, level: u32) -> Result<bool, Stop> {
+        self.classes.is_not_zero(self.class(level), 0)
+    }
+
     pub fn is_zero(&self, level: u32) -> bool {
         self.class(level) == 0
     }

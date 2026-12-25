@@ -12,7 +12,7 @@
 
 use crate::level::{Levels, Stop};
 use crate::nat;
-use crate::term::{Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+use crate::term::{Memo, Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{DeclKind, Store};
 
@@ -36,18 +36,31 @@ pub mod reject {
     pub const HAS_FVAR: u32 = 16;
     pub const INVALID_PROJ: u32 = 17;
     pub const NAT_TOO_BIG: u32 = 18;
+    pub const IND_PARAMS: u32 = 19;
+    pub const IND_UNIVERSE: u32 = 20;
+    pub const IND_OCCURRENCE: u32 = 21;
+    pub const CTOR_PARAM: u32 = 22;
+    pub const CTOR_UNIVERSE: u32 = 23;
+    pub const NON_POSITIVE: u32 = 24;
+    pub const NON_VALID_OCC: u32 = 25;
+    pub const CTOR_RESULT: u32 = 26;
+    pub const CTOR_MISMATCH: u32 = 27;
+    pub const REC_MISMATCH: u32 = 28;
+    pub const REC_RULE: u32 = 29;
+    pub const QUOT_EQ: u32 = 30;
+    pub const NESTED_PREFIX: u32 = 31;
 }
 
 /// How deep the checker's functions call each other before the file is declined. Lean goes by
 /// what is left of its stack.
 const DEPTH: u32 = 2500;
-const NONE: u32 = 0xffff_ffff;
+pub const NONE: u32 = 0xffff_ffff;
 /// `LEAN_NAT_MAX_SIZE`'s default, 128 MiB, in limbs.
 const NAT_MAX_LIMBS: usize = 32 * 1024 * 1024;
 
 const UNSAFE_MODE: u32 = 0;
 const PARTIAL_MODE: u32 = 1;
-const SAFE_MODE: u32 = 2;
+pub const SAFE_MODE: u32 = 2;
 
 const FALSE: u32 = 0;
 const TRUE: u32 = 1;
@@ -70,8 +83,8 @@ pub struct Env {
 pub const NEVER: u32 = 0xffff_ffff;
 
 #[derive(Clone, Copy, Drop)]
-struct Local {
-    ty: u32,
+pub struct Local {
+    pub ty: u32,
     /// `NONE` unless it came from a `let`.
     value: u32,
     name: u32,
@@ -149,26 +162,33 @@ impl Table {
 /// The names that Lean's kernel knows, as ids of the store, or `NONE` if the file has no such
 /// name: then no term names it.
 #[derive(Clone, Copy, Drop)]
-struct Known {
-    bool_true: u32,
-    eager_reduce: u32,
-    nat_zero: u32,
-    nat_succ: u32,
-    string_of_list: u32,
-    nat: u32,
-    string: u32,
-    bool_false: u32,
-    list_nil: u32,
-    list_cons: u32,
-    char: u32,
-    char_of_nat: u32,
-    quot_mk: u32,
-    quot_lift: u32,
-    quot_ind: u32,
+pub struct Known {
+    pub bool_true: u32,
+    pub eager_reduce: u32,
+    pub nat_zero: u32,
+    pub nat_succ: u32,
+    pub string_of_list: u32,
+    pub nat: u32,
+    pub string: u32,
+    pub bool_false: u32,
+    pub list_nil: u32,
+    pub list_cons: u32,
+    pub char: u32,
+    pub char_of_nat: u32,
+    pub quot_mk: u32,
+    pub quot_lift: u32,
+    pub quot_ind: u32,
+    pub eq: u32,
+    pub quot: u32,
+    pub nested: u32,
+    pub out_param: u32,
+    pub semi_out_param: u32,
+    pub opt_param: u32,
+    pub auto_param: u32,
 }
 
 /// What the store has for an inductive type: numParams, numIndices and its constructors.
-fn induct_ctors<'a>(s: &'a Store, d: usize) -> &'a [u32] {
+pub fn induct_ctors<'a>(s: &'a Store, d: usize) -> &'a [u32] {
     let m = s.decls[d].more as usize;
     let at = m + 4 + s.lists[m + 3] as usize;
     let n = s.lists[at] as usize;
@@ -314,15 +334,21 @@ pub struct Checker {
     /// `m_success`, `m_failure`.
     pairs: Vec<Table>,
     pair_hashes: Vec<Vec<u32>>,
-    locals: Vec<Local>,
+    pub locals: Vec<Local>,
+    /// Inside `add_inductive`: how much of the block being added is in the environment. From 1
+    /// its types, from 2 its constructors, from 3 its recursors.
+    pub stage: u32,
+    /// For a block: whether a term has one of its types in it, and the terms that a walk has seen.
+    pub occ: Memo,
+    pub seen: Memo,
     /// `m_definition_safety`.
     safety: u32,
     /// `m_lparams`.
-    params: Vec<u32>,
+    pub params: Vec<u32>,
     /// `m_eager_reduce`.
     eager: bool,
     depth: u32,
-    known: Known,
+    pub known: Known,
     nat_ops: Vec<u32>,
     dont_care: u32,
     /// Say on standard error why a declaration is rejected.
@@ -373,6 +399,9 @@ impl Checker {
             pairs,
             pair_hashes,
             locals: Vec::new(),
+            stage: 0,
+            occ: Memo::new(),
+            seen: Memo::new(),
             safety: SAFE_MODE,
             params: Vec::new(),
             eager: false,
@@ -393,6 +422,13 @@ impl Checker {
                 quot_mk: find_name(store, &[b"Quot", b"mk"]),
                 quot_lift: find_name(store, &[b"Quot", b"lift"]),
                 quot_ind: find_name(store, &[b"Quot", b"ind"]),
+                eq: find_name(store, &[b"Eq"]),
+                quot: find_name(store, &[b"Quot"]),
+                nested: find_name(store, &[b"_nested"]),
+                out_param: find_name(store, &[b"outParam"]),
+                semi_out_param: find_name(store, &[b"semiOutParam"]),
+                opt_param: find_name(store, &[b"optParam"]),
+                auto_param: find_name(store, &[b"autoParam"]),
             },
             nat_ops,
             dont_care: NONE,
@@ -402,15 +438,50 @@ impl Checker {
     }
 
     /// `environment::find`, in the environment that the declaration at `self.limit` is checked in.
-    fn find(&self, s: &Store, env: &Env, name: u32) -> Option<usize> {
+    pub fn find(&self, s: &Store, env: &Env, name: u32) -> Option<usize> {
         let d = s.decl_of[name as usize];
-        if d != 0 && env.pos[(d - 1) as usize] < self.limit { Some((d - 1) as usize) } else { None }
+        if d == 0 {
+            return None;
+        }
+        let d = (d - 1) as usize;
+        let pos = env.pos[d];
+        if pos < self.limit {
+            return Some(d);
+        }
+        if pos == self.limit && self.stage != 0 {
+            let kind = s.decls[d].kind;
+            let from = if kind == DeclKind::Induct {
+                1
+            } else if kind == DeclKind::Ctor {
+                2
+            } else if kind == DeclKind::Rec {
+                3
+            } else {
+                NONE
+            };
+            if self.stage >= from {
+                return Some(d);
+            }
+        }
+        None
     }
 
     /// A new `type_checker`: nothing of the last one is left.
-    fn begin(&mut self, safety: u32) {
+    pub fn begin(&mut self, safety: u32) {
         self.levels.reset();
         self.terms.reset();
+        self.renew();
+        self.locals.truncate(0);
+        self.safety = safety;
+        self.params.truncate(0);
+        self.depth = 0;
+        self.stage = 0;
+        self.dont_care = NONE;
+    }
+
+    /// A new `type_checker` over the same terms and local context: what the last one found is
+    /// forgotten.
+    pub fn renew(&mut self) {
         let mut k = 0;
         while k < 5 {
             self.maps[k].clear();
@@ -423,12 +494,7 @@ impl Checker {
             self.pair_hashes[k].truncate(0);
             k += 1;
         }
-        self.locals.truncate(0);
-        self.safety = safety;
-        self.params.truncate(0);
         self.eager = false;
-        self.depth = 0;
-        self.dont_care = NONE;
     }
 
     fn map_find(&mut self, s: &Store, which: usize, key: u32) -> Result<Option<u32>, Stop> {
@@ -488,7 +554,7 @@ impl Checker {
         self.pair_hashes[which].push(hash);
     }
 
-    fn look(&self, s: &Store, e: u32) -> Tm {
+    pub fn look(&self, s: &Store, e: u32) -> Tm {
         self.terms.look(s, e)
     }
 
@@ -497,11 +563,11 @@ impl Checker {
         if self.depth > DEPTH { Err(Stop::TooDeep) } else { Ok(()) }
     }
 
-    fn equal(&mut self, s: &Store, t: u32, u: u32) -> Result<bool, Stop> {
+    pub fn equal(&mut self, s: &Store, t: u32, u: u32) -> Result<bool, Stop> {
         self.terms.equal(s, &self.levels, t, u)
     }
 
-    fn app_fn(&self, s: &Store, e: u32) -> u32 {
+    pub fn app_fn(&self, s: &Store, e: u32) -> u32 {
         let mut f = e;
         loop {
             let t = self.look(s, f);
@@ -541,14 +607,14 @@ impl Checker {
     }
 
     /// `m_lctx.mk_local_decl`.
-    fn local(&mut self, s: &Store, name: u32, ty: u32, value: u32, info: u32) -> Result<u32, Stop> {
+    pub fn local(&mut self, s: &Store, name: u32, ty: u32, value: u32, info: u32) -> Result<u32, Stop> {
         let fvar = self.terms.fresh(s, &self.levels)?;
         // A free variable's number is one more than its place here.
         self.locals.push(Local { ty, value, name, info });
         Ok(fvar)
     }
 
-    fn local_of(&self, s: &Store, fvar: u32) -> Option<Local> {
+    pub fn local_of(&self, s: &Store, fvar: u32) -> Option<Local> {
         let number = self.look(s, fvar).a as usize;
         if number >= 1 && number <= self.locals.len() { Some(self.locals[number - 1]) } else { None }
     }
@@ -556,6 +622,11 @@ impl Checker {
     /// `local_ctx::mk_binding`, for `mk_pi(fvars, b)` and, with `dead`, for
     /// `mk_pi(fvars, b, true)`.
     fn mk_pi(&mut self, s: &Store, fvars: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
+        self.mk_binding(s, PI, fvars, b, dead)
+    }
+
+    /// `local_ctx::mk_binding`: `kind` is `PI` or `LAM`.
+    pub fn mk_binding(&mut self, s: &Store, kind: u32, fvars: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
         let mut r = self.terms.abstract_fvars(s, &mut self.levels, b, fvars)?;
         let mut i = fvars.len();
         while i > 0 {
@@ -571,13 +642,13 @@ impl Checker {
                 }
             } else {
                 let ty = self.terms.abstract_fvars(s, &mut self.levels, decl.ty, &fvars[..i])?;
-                r = self.terms.binder(s, &self.levels, PI, decl.info, decl.name, ty, r)?;
+                r = self.terms.binder(s, &self.levels, kind, decl.info, decl.name, ty, r)?;
             }
         }
         Ok(r)
     }
 
-    fn ensure_sort(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+    pub fn ensure_sort(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
         if self.look(s, e).kind == SORT {
             return Ok(e);
         }
@@ -612,7 +683,7 @@ impl Checker {
         self.terms.instantiate_lparams(s, &mut self.levels, body, &s.lists[at + 1..at + 1 + n], &values)
     }
 
-    fn param_count(&self, s: &Store, d: usize) -> usize {
+    pub fn param_count(&self, s: &Store, d: usize) -> usize {
         s.lists[s.decls[d].params as usize] as usize
     }
 
@@ -811,7 +882,7 @@ impl Checker {
     }
 
     /// `infer_type_core`.
-    fn infer_type_core(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+    pub fn infer_type_core(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
         let t = self.look(s, e);
         if t.loose > 0 {
             return Err(Stop::Reject(reject::LOOSE));
@@ -859,13 +930,13 @@ impl Checker {
     }
 
     /// The arguments in their order, and the function.
-    fn args_of(&self, s: &Store, e: u32, into: &mut Vec<u32>) -> u32 {
+    pub fn args_of(&self, s: &Store, e: u32, into: &mut Vec<u32>) -> u32 {
         let f = self.rev_args(s, e, into);
         into.reverse();
         f
     }
 
-    fn mk_app(&mut self, s: &Store, f: u32, args: &[u32]) -> Result<u32, Stop> {
+    pub fn mk_app(&mut self, s: &Store, f: u32, args: &[u32]) -> Result<u32, Stop> {
         let mut r = f;
         let mut k = 0;
         while k < args.len() {
