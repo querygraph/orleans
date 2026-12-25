@@ -1,6 +1,6 @@
 # Orleans kernel: design for review
 
-Status: **proposed, revision 2, not built.** Revised 2026-12-25 after
+Status: **proposed, revision 2 with experiments (section 13), not built.** Revised 2026-12-25 after
 [ASTRA-REVIEW1.md](ASTRA-REVIEW1.md) (on revision 1 at `0e3d763`). Section 12 says what changed
 and section 13 what is still open. The four reviews of other checkers are in `reviews/`.
 
@@ -304,20 +304,57 @@ Nothing of steps 2 to 4 starts before this revision is reviewed.
 | 6. Proofs | Proof bodies stay in memory for the first release (4). |
 | Decisions | K0 first. 4.37.0 first with a pinned pair. Accessors now, 16-byte terms as an experiment. Declines as counted gaps, none on the benchmark exports. Beat slean first. |
 
-## 13. Still open
+## 13. Open questions, and what experiments said (2026-12-25)
 
-1. **Where else Lean observes identity.** Levels in `instantiate` are established. Before K0, a
-   pass over every `is_eqp` and every `update_*` in `src/kernel` at v4.37.0 has to list each
-   place where pointer identity can change a result and not only save an allocation.
-2. **Identity under lazy instantiation.** K1 denotes a term without building it. Whether it can
-   say which level object a not-yet-built `Sort` would hold, without building it, is not known.
-   If it can't, K1 instantiates levels eagerly, or it doesn't exist.
-3. **Establishing the prelude.** Can the definitions behind `Nat.div`, `mod`, `gcd`, the bitwise
-   operations and `String` be checked completely against Lean's, or is the honest domain "the
-   file's prelude is, declaration for declaration, the one Lean 4.37.0 ships"?
-4. **One replay order.** `Replay.lean` follows dependencies from each root; whether its order is
-   a function of the file alone, with no dependence on hash-map iteration, has to be read off
-   the source before "serial replay order" is a definition.
-5. **K0's cost.** K0 allocates as Lean does, and Lean's kernel takes 20 CPU-minutes on Mathlib.
-   If K0 is that slow, "a release build finishes with K0" is too expensive on a file that fails,
-   and the release question for K1 comes back.
+`tools/oracle.sh` now asks Lean 4.37.0's `leanchecker` in the bench container; the first
+review's cases are in `tests/oracle` and all reproduce (`expected.tsv`).
+
+1. **Where else Lean observes identity. Answered by reading; one experiment.**
+   Every `is_eqp` and `update_*` in `src/kernel` at v4.37.0 was listed. Three kinds:
+   - *Changes a result:* `update_max` and `update_succ` in `level.cpp:261–275`, through
+     `instantiate` on levels, since `mk_max` and `mk_imax` simplify. This is the review's case.
+   - *Changes what work is done, not what is built:* the `update_*` of terms (`expr.cpp:262–312`,
+     `replace_fn.cpp`) rebuild a node of the same content; `is_def_eq_core` asks whether
+     `whnf_core` returned its argument by pointer (`type_checker.cpp:1168, 1194`) and otherwise
+     tries `quick_is_def_eq` again or recurses. K0 models these by allocating as Lean does, a
+     table hit returning the stored object.
+   - *Only a shortcut:* `is_eqp` at the head of `==`, `is_lt`, `is_norm_lt`, and the caches of
+     `expr_eq_fn.cpp` and `replace_fn.cpp` keyed by pointer.
+
+   Two things the list turned up that the design didn't have:
+   - **Two substitutions of levels exist.** The kernel's `instantiate_lparams` uses
+     `level.cpp`'s `instantiate`; `Expr.instantiateLevelParams` (`replace_fn.cpp:92–182`) calls
+     Lean's own `Level.instantiateParams` (`Lean/Level.lean:518–624`), whose `updateMax!`
+     simplifies with different rules and even when nothing changed. Which callers in the kernel
+     reach which has to be read off `instantiate.cpp` before `term.rt` is written.
+     `Lean/Level.lean` is tracked now.
+   - **A theorem's type and value are shared before the check** (`sharecommon_persistent_fn`,
+     `environment.cpp:199–203`), which could merge two objects of one level. Asked of Lean with
+     four cases (`level-sharing-{def,thm}-us{2,6}`): **a theorem gives the verdicts a definition
+     gives**, so an identity by the file's ids holds in both. Why sharing doesn't merge them
+     wasn't looked into.
+
+2. **Identity under lazy instantiation.** Still open, and narrower: the only identity that
+   reaches a result is "did `instantiate` on this level return its argument", which depends on
+   the levels substituted, known when a closure is made. Not yet tried.
+
+3. **Establishing the prelude.** Still open.
+
+4. **One replay order. Answered by reading** `Replay.lean:74–197`. The order is a function of
+   the file: `remaining` and each constant's used constants are `NameSet`s, walked in
+   `Name.quickCmp` order (by hash first), and the hash map only feeds them. A constant's
+   dependencies are replayed before it, so **which declarations are accepted doesn't depend on
+   the order**, only which error comes first. Reproducing Lean's first error needs Lean's
+   `Name.hash`. One case is left to ask Lean: a `Nat` literal in a declaration that doesn't name
+   `Nat`, replayed before `Nat` (string literals have such a rule, `Replay.lean:186–190`).
+
+5. **K0's cost. Measured.** Lean 4.37.0's own checker on `Lean.ndjson` in the bench container:
+   **234 s of CPU on one thread, 1.5 GB**, reading included (one run). slean takes 68 s there
+   and Gruszka 14 s. A K0 that allocates as Lean does is about 3.5 times slower than slean on
+   one thread, so K0 is the judge and the fallback for a failing declaration, and can't be the
+   kernel that is timed. The release question for K1 (section 7) is therefore the main one for
+   the next review.
+
+Also found while doing this: Lean 4.37's reader takes a line with keys it doesn't know, and
+Orleans declines it (as Lean 4.38's reader refuses it). That is a decline on a file the oracle
+accepts; Lean never writes one.

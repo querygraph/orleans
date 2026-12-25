@@ -49,6 +49,8 @@ pub enum Tag {
     Pi,
     /// `a`: the type. `b`: the value. `c`: the body. `d`: 1 if not dependent.
     Let,
+    /// A `let` that Lean marked as not dependent.
+    LetNondep,
     /// `a`: the structure's name. `b`: the index. `c`: the structure.
     Proj,
     /// `b`, `c`: the digits' start and length in the batch's text.
@@ -197,7 +199,7 @@ fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
         if scan.is(range, b"numMinors") { return NUM_MINORS }
         if scan.is(range, b"numNested") { return NUM_NESTED }
         if scan.is(range, b"nfields") { return NFIELDS }
-        if scan.is(range, b"nondep") || scan.is(range, b"nonDep") { return NONDEP }
+        if scan.is(range, b"nondep") { return NONDEP }
     } else if first == b't' {
         if scan.is(range, b"type") { return TYPE }
         if scan.is(range, b"typeName") { return TYPE_NAME }
@@ -740,8 +742,10 @@ fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Rec
             d: 0,
         }
     } else if scan.is(range, b"letE") {
-        fields.has(bit(TYPE) | bit(VALUE) | bit(BODY))?;
-        Record { tag: Tag::Let, id: 0, a: fields.id(TYPE)?, b: fields.id(VALUE)?, c: fields.id(BODY)?, d: fields.id(NONDEP)? }
+        // Lean's reader wants all five, the name too, which the kernel never reads.
+        fields.has(bit(NAME) | bit(TYPE) | bit(VALUE) | bit(BODY) | bit(NONDEP))?;
+        let tag = if fields.id(NONDEP)? == 1 { Tag::LetNondep } else { Tag::Let };
+        Record { tag, id: 0, a: fields.id(TYPE)?, b: fields.id(VALUE)?, c: fields.id(BODY)?, d: fields.id(NAME)? }
     } else if scan.is(range, b"proj") {
         fields.has(bit(TYPE_NAME) | bit(IDX) | bit(STRUCT))?;
         Record { tag: Tag::Proj, id: 0, a: fields.id(TYPE_NAME)?, b: fields.id(IDX)?, c: fields.id(STRUCT)?, d: 0 }

@@ -281,6 +281,14 @@ record and a name number above 32 bits.
   that Lean 4.37's verdict depends on which object a level is, and that the
   kernel's environment is what Lean's replay gives it, not a file prefix.
   The `Levels` below interns by content and is to be rebuilt.
+- **An oracle**: `tools/oracle.sh` runs Lean 4.37.0's `leanchecker
+  --from-export` in the bench container over `tests/oracle` (19 cases, from
+  the review and one experiment of ours) and keeps its verdicts in
+  `expected.tsv`. On Lean.ndjson that checker takes 234 s of CPU on one
+  thread and 1.5 GB.
+- Reader, after the review: a `let`'s name is resolved, `decl_of` covers every
+  name, a mask that can't be exact says so (`INEXACT`), and `Info::has_oracle`
+  says whether a file is of the pair Orleans is held against.
 - `kernel/` (`orleans_kernel`): **universe levels** after `level.cpp` of Lean
   4.37.0, function by function: `mk_max`, `mk_imax`, `normalize`,
   `is_equivalent`, `is_geq`, `instantiate`. Hash-consed, so Lean's `==` is

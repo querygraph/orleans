@@ -53,6 +53,31 @@ mod tests {
     }
 
     #[test]
+    fn resolves_what_the_kernel_never_reads() {
+        // A let whose name doesn't exist is no export for Lean, though nothing reads the name.
+        let good = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"letE\":{\"body\":0,\"name\":1,\"nondep\":true,\"type\":0,\"value\":0}}\n";
+        let Ok((store, info)) = read_bytes(&with_meta(good), 1) else { panic!() };
+        assert!(store.nodes[1].kind() == Kind::Let && info.has_oracle());
+        // A name with no declaration still has its place.
+        assert!(store.decl_of.len() == store.names.len() && store.decl_of[1] == 0);
+        let bad = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"letE\":{\"body\":0,\"name\":99,\"nondep\":false,\"type\":0,\"value\":0}}\n";
+        assert!(refusal(bad, 1) == Some((4, What::Store(Fault::NoName))));
+        let nameless = b"{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"letE\":{\"body\":0,\"nondep\":false,\"type\":0,\"value\":0}}\n";
+        assert!(refusal(nameless, 1) == Some((3, What::Missing)));
+    }
+
+    #[test]
+    fn says_when_a_mask_is_not_exact() {
+        // Variable 32 has no bit. Under one binder it is variable 31, and its bit is still clear,
+        // so the lambda's mask must not be trusted, though its loose bound is 32.
+        let lines = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"bvar\":32,\"ie\":0}\n{\"ie\":1,\"sort\":0}\n{\"ie\":2,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":1,\"type\":1}}\n{\"bvar\":31,\"ie\":3}\n";
+        let Ok((store, _)) = read_bytes(&with_meta(lines), 1) else { panic!() };
+        assert!(!store.nodes[0].mask_is_exact() && store.nodes[0].mask == 0);
+        assert!(store.nodes[2].loose() == 32 && store.nodes[2].mask == 0 && !store.nodes[2].mask_is_exact());
+        assert!(store.nodes[3].mask_is_exact() && store.nodes[3].mask == 1 << 31 && store.nodes[1].mask_is_exact());
+    }
+
+    #[test]
     fn keeps_metadata_and_drops_zeros() {
         let lines = b"{\"ie\":0,\"natVal\":\"007\"}\n{\"ie\":1,\"mdata\":{\"data\":{\"a\":[1,\"}\"]},\"expr\":0}}\n{\"ie\":2,\"natVal\":\"00018446744073709551616\"}\n";
         let Ok((store, _)) = read_bytes(&with_meta(lines), 1) else { panic!() };

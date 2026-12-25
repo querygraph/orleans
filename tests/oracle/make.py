@@ -102,6 +102,34 @@ def level_identity():
             f.write(f"level-identity-us{us}-type{type}")
 
 
+def level_sharing():
+    # The same question inside a definition and inside a theorem, whose type and value Lean
+    # shares before it checks them (environment.cpp, add_theorem): does sharing change which
+    # object a level is? q : (α : Sort (max b (a+1))) → Q α, applied to X.{a, b or its twin}.
+    for kind in ("def", "thm"):
+        for us in (2, 6):
+            f = File()
+            a, b = f.name("a"), f.name("b")
+            la, lb = f.level(param=a), f.level(param=b)
+            la1 = f.level(succ=la)
+            f.level(imax=[lb, la1]), f.level(max=[lb, la1]), f.level(param=b)
+            x_type, domain, prop = f.sort(4), f.sort(5), f.sort(0)
+            f.axiom("X", x_type, [a, b])
+            f.axiom("Q", f.binder("forallE", "α", domain, prop), [a, b])
+            q_of = f.app(f.const("Q", [1, 2]), f.expr(bvar=0))
+            f.axiom("q", f.binder("forallE", "α", domain, q_of), [a, b])
+            x = f.const("X", [1, us])
+            type = f.app(f.const("Q", [1, 2]), x)
+            value = f.app(f.const("q", [1, 2]), x)
+            n = f.name("T")
+            if kind == "def":
+                f.put({"def": {"all": [n], "hints": "opaque", "levelParams": [a, b], "name": n, "safety": "safe",
+                               "type": type, "value": value}})
+            else:
+                f.put({"thm": {"all": [n], "levelParams": [a, b], "name": n, "type": type, "value": value}})
+            f.write(f"level-sharing-{kind}-us{us}")
+
+
 def order():
     # axiom x : A, written before axiom A : Prop; without A; with A : A.
     for case, last in (("order-later", "prop"), ("order-missing", None), ("order-self", "self")):
@@ -183,6 +211,7 @@ def nat_add(lean):
 
 if __name__ == "__main__":
     level_identity()
+    level_sharing()
     order()
     safety()
     unused_name()

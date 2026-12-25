@@ -11,6 +11,9 @@ use std::time::Instant;
 /// Lean 4.38 writes 3.2, with flags on inductive types and byte array literals.
 const FORMAT_MAJOR: &[u8] = b"3.1.";
 
+/// The Lean whose checker Orleans is held against for that format (DESIGN.md, section 2).
+const ORACLE_LEAN: &[u8] = b"4.37.";
+
 /// What a file said about itself, and what reading it took.
 #[derive(Drop)]
 pub struct Info {
@@ -21,6 +24,14 @@ pub struct Info {
     pub bytes: u64,
     pub decode_nanos: u64,
     pub resolve_nanos: u64,
+}
+
+impl Info {
+    /// Whether the file is of the pair of format and Lean version that Orleans is held against.
+    /// A file of the format from another Lean is read, and a verdict on it has no oracle.
+    pub fn has_oracle(&self) -> bool {
+        self.lean.len() >= ORACLE_LEAN.len() && self.lean[..ORACLE_LEAN.len()] == *ORACLE_LEAN
+    }
 }
 
 #[derive(Drop)]
@@ -132,9 +143,9 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
             let id = stored(store.sort(record.a))?;
             placed(record, next, id)
         }
-        Tag::Let => {
+        Tag::Let | Tag::LetNondep => {
             let next = store.nodes.len();
-            let id = stored(store.let_in(record.d == 1, record.a, record.b, record.c))?;
+            let id = stored(store.let_in(record.tag == Tag::LetNondep, record.d, record.a, record.b, record.c))?;
             placed(record, next, id)
         }
         Tag::Proj => {
@@ -299,7 +310,8 @@ impl Reading {
 
     /// Gives the store, if the file said which format it is.
     fn end(self) -> Result<(Store, Info), Failure> {
-        let Reading { store, info, batches: _, line: _ } = self;
+        let Reading { mut store, info, batches: _, line: _ } = self;
+        store.freeze();
         if info.format.len() == 0 {
             return Err(Failure::Refused(1, What::Version));
         }

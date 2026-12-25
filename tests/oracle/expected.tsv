@@ -5,6 +5,10 @@ level-identity-us2-type0	98616babf02fddad	0	none	Lean default kernel accepts the
 level-identity-us2-type1	ee19818cb7599239	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) declaration type mismatch,
 level-identity-us6-type0	30ed322fabd3b1d7	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) declaration type mismatch,
 level-identity-us6-type1	86c3a68340cf3fb7	0	none	Lean default kernel accepts the solution 
+level-sharing-def-us2	59e04f291b63f64d	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) application type mismatch 
+level-sharing-def-us6	585d9958c99b0314	0	none	Lean default kernel accepts the solution 
+level-sharing-thm-us2	89285367cce99ece	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'T': (kernel) application type mismatch 
+level-sharing-thm-us6	656b2a2d201b3932	0	none	Lean default kernel accepts the solution 
 list-block-indices-12	d8d09f7696bb8eb1	0	none	Lean default kernel accepts the solution 
 list-block	847f2e4d81428957	0	none	Lean default kernel accepts the solution 
 nat-add-redefined-p1	f1e45a5bf48cff5f	1	kernel	Lean default kernel rejects the solution: while replaying declaration 'test': (kernel) declaration type mismat

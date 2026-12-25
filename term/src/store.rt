@@ -82,6 +82,13 @@ impl Store {
         if more <= LIMIT && self.text.len() <= LIMIT - more { Ok(()) } else { Err(Fault::TooLarge) }
     }
 
+    /// Ends the building: after it `decl_of` has a place for every name.
+    pub fn freeze(&mut self) {
+        if self.decl_of.len() < self.names.len() {
+            self.decl_of.resize(self.names.len(), 0);
+        }
+    }
+
     // Names.
 
     /// `pre` extended by a string. A name that the store has already keeps its id.
@@ -232,6 +239,10 @@ impl Store {
         if self.nodes.len() >= LIMIT {
             return Err(Fault::TooLarge);
         }
+        let mut node = node;
+        if node.loose() > 32 {
+            node.head |= expr::INEXACT;
+        }
         self.nodes.push(node);
         Ok((self.nodes.len() - 1) as u32)
     }
@@ -271,7 +282,7 @@ impl Store {
     pub fn app(&mut self, function: u32, argument: u32) -> Result<u32, Fault> {
         let f = self.node(function)?;
         let x = self.node(argument)?;
-        let bits = (f.head | x.head) & expr::HAS_PARAM;
+        let bits = (f.head | x.head) & expr::CARRIED;
         let head = expr::head(Kind::App, bits, larger(f.loose(), x.loose()));
         self.push(Node { head, a: function, b: argument, c: 0, mask: f.mask | x.mask })
     }
@@ -282,16 +293,19 @@ impl Store {
         let t = self.node(ty)?;
         let b = self.node(body)?;
         let kind = if lambda { Kind::Lam } else { Kind::Pi };
-        let bits = ((t.head | b.head) & expr::HAS_PARAM) | ((info & 3) << expr::BINDER_SHIFT);
+        let bits = ((t.head | b.head) & expr::CARRIED) | ((info & 3) << expr::BINDER_SHIFT);
         let head = expr::head(kind, bits, larger(t.loose(), lower(b.loose())));
         self.push(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1) })
     }
 
-    pub fn let_in(&mut self, nondep: bool, ty: u32, value: u32, body: u32) -> Result<u32, Fault> {
+    /// The name is checked and not kept: the kernel never reads a `let`'s name, and Lean's reader
+    /// refuses one that doesn't exist.
+    pub fn let_in(&mut self, nondep: bool, name: u32, ty: u32, value: u32, body: u32) -> Result<u32, Fault> {
+        self.name(name)?;
         let t = self.node(ty)?;
         let v = self.node(value)?;
         let b = self.node(body)?;
-        let bits = ((t.head | v.head | b.head) & expr::HAS_PARAM) | if nondep { expr::NONDEP } else { 0 };
+        let bits = ((t.head | v.head | b.head) & expr::CARRIED) | if nondep { expr::NONDEP } else { 0 };
         let head = expr::head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
         self.push(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1) })
     }
@@ -302,7 +316,7 @@ impl Store {
         if index > LIMIT as u64 {
             return Err(Fault::TooLarge);
         }
-        let head = expr::head(Kind::Proj, e.head & expr::HAS_PARAM, e.loose());
+        let head = expr::head(Kind::Proj, e.head & expr::CARRIED, e.loose());
         self.push(Node { head, a: structure, b: index as u32, c: of, mask: e.mask })
     }
 
@@ -354,7 +368,7 @@ impl Store {
     /// Metadata around a term.
     pub fn mdata(&mut self, of: u32) -> Result<u32, Fault> {
         let e = self.node(of)?;
-        let head = expr::head(Kind::MData, e.head & expr::HAS_PARAM, e.loose());
+        let head = expr::head(Kind::MData, e.head & expr::CARRIED, e.loose());
         self.push(Node { head, a: of, b: 0, c: 0, mask: e.mask })
     }
 
