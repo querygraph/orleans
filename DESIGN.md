@@ -1,212 +1,323 @@
 # Orleans kernel: design for review
 
-Status: **proposed, not built.** Written 2026-12-25 for review before any of it is built. What
-exists today is the reader, the frozen store and the universe levels (`GOALS.md`, status). The
-four reviews this rests on are in `reviews/`.
+Status: **proposed, revision 2, not built.** Revised 2026-12-25 after
+[ASTRA-REVIEW1.md](ASTRA-REVIEW1.md) (on revision 1 at `0e3d763`). Section 12 says what changed
+and section 13 what is still open. The four reviews of other checkers are in `reviews/`.
+
+The review's findings that I checked against Lean 4.37.0's sources and Orleans's code held:
+`update_max` keeps a node by pointer identity (`level.cpp`), there is no equivalence manager
+(`type_checker.h` says why), a `letE`'s name is decoded and dropped unresolved, `decl_of` can be
+shorter than the names. I did not rerun its 22 exports.
 
 ## 1. What is being decided
 
-How Orleans checks a Lean export: the store's layout, the kernel's structure, how it runs on
-many cores, how it follows Lean's versions, and how it is tested and proved. Section 10 lists
-the questions on which a reviewer's answer would change the design.
+How Orleans gets from an export file to a verdict: what the verdict means, which declarations
+the kernel is given and in which environment, the store's invariants, the literal kernel K0,
+what a faster kernel K1 has to reproduce, how many cores are used, and the order of building.
 
 ## 2. The contract
 
-**Orleans gives Lean's verdict.** For a file that Lean's `leanchecker` of the file's version
-accepts, Orleans accepts; for one it rejects, Orleans rejects. Orleans may *decline* (exit 2)
-what it can't do within a stated limit, and never accepts by declining.
+**The oracle is one program at one revision:** `leanchecker --from-export` of Lean **v4.37.0**
+(`8ace68f13a4e`) on exports of format **3.1.0**. Orleans checks that a file names a supported
+pair of format and Lean version before anything else; today the reader tests only a `3.1.`
+prefix. Lean 4.38 with format 3.2 is a second pair with its own oracle, qualified separately.
 
-The method is the one agreed on 2026-12-25: **function by function.** Every kernel function
-names the function of Lean's `src/kernel` that it ports and does its steps in its order. Speed
-comes from the data under the functions, from laziness that can't be seen in a result, and from
-parallelism; never from a different algorithm, unless that comes with a proof or stays behind a
-comparison with the literal one (section 6).
+A run ends in exactly one of five ways, kept apart in every report:
 
-Why so strict: in one week slean deleted its unproved shortcuts after a proof of `False`;
-Gruszka shipped proofs of `False` from the same shortcut; three of the four Arena checkers read
-have it too. The fast checkers are fast partly by what they haven't proved.
+| Outcome | Meaning | Exit |
+| --- | --- | --: |
+| accepted | the oracle accepts this file | 0 |
+| rejected | the kernel refuses a declaration, as the oracle does | 1 |
+| malformed | the file isn't an export the oracle's reader takes | 1 |
+| declined | Orleans can't decide within a documented gap, with the reason | 2 |
+| crashed | a defect in Orleans | other |
 
-## 3. The store
+Declines are coverage gaps, reported by reason and counted by version. **The named benchmark
+exports (`Lean.ndjson`, `Mathlib.ndjson`) must have none.**
 
-Frozen after reading, shared by every thread without locks. Changes from what exists:
+**The domain: a standard prelude.** Lean's kernel finds `Nat.add` and its like by name and
+computes them natively whatever the file defines (`type_checker.cpp:660–689`); the review's file
+with `def Nat.add x y := x` is rejected by Lean where plain unfolding accepts, and the reverse.
+So Orleans has no "fallback to unfolding": when a file uses a primitive and the definitions that
+primitive rests on are not established to be Lean's, Orleans **declines, naming the primitive.**
+Establishing them is by checking the definitions and what they rest on, without assuming the
+operation under test, and not by trying fixed arguments. Whether those checks can be complete
+for `div`, `mod`, `gcd` and the bitwise operations is open (section 13).
 
-| Part | Now | Proposed | From |
-| --- | --- | --- | --- |
-| Term | 20 bytes: head, three operands, mask | 16 bytes: kind and flags (1+1), loose range (2), two operands, mask; binder name and info, `let`'s third operand and `proj`'s index in a cold table beside | slean DEC-20 (Mathlib peak 4.41 to 3.66 GB) |
-| Proofs | among the other terms | a term reached only from theorems' values is marked at reading and its pages can be dropped once its theorem is checked | aitp (Mathlib in 0.8 GB), Gruszka's file |
-| Ids | export id is the term's place | the same; ids that aren't places are declined, as Lean 4.38's reader does | Lean `Parse.lean` |
-| Levels, names | interned | the same; levels get one id per content in the kernel (`Levels`, built) | |
-| Hash index of terms | none | none; the exporter already shares, and the kernel hash-conses only what it makes | slean DEC-15 |
+**Function by function.** Each kernel function names the function of Lean that it ports and
+does its steps in its order. Section 5 says what "the same" has to include.
 
-Reading stays two stages. Decoding is parallel today. Placing becomes parallel: each thread
-writes its chunk's terms at their ids and builds loose range and mask for those whose children
-are built; the rest wait for file order. Measured on Lean.ndjson with 4 MiB chunks: **45% of
-terms wait** (6.7% have a child in another thread's chunk; the rest depend on one that does), so
-the second pass is real work and the gain is bounded. Names, levels and declarations stay on
-the thread that works in order.
+## 3. From the file to the kernel
 
-## 4. The kernel
+Revision 1 gave the kernel a file prefix as its environment. That is wrong in both directions:
+Lean accepts `axiom x : A` written before `axiom A : Prop`, and rejects it when `A` is missing.
+What the kernel receives is decided by Lean code that isn't in `src/kernel`, and Orleans ports
+it too:
 
-### 4.1 Modules, each after one file of Lean
-
-| Orleans (`kernel/src`) | Lean (`src/kernel`) | Functions |
+| Orleans | Lean 4.37.0 | What it decides |
 | --- | --- | --- |
-| `level.rt` (built) | `level.cpp` | `mk_max`, `mk_imax`, `normalize`, `is_equivalent`, `is_geq`, `instantiate` |
-| `term.rt` | `expr.cpp`, `instantiate.cpp`, `abstract.cpp`, `replace_fn.cpp` | `instantiate`, `instantiate_rev`, `abstract`, `lift_loose_bvars`, `instantiate_lparams`, `head_beta` |
-| `env.rt` | `environment.cpp`, `declaration.cpp` | lookup of a constant as of a declaration; `add_decl`'s checks by kind |
-| `infer.rt` | `type_checker.cpp` | `infer_type_core` and its cases, `ensure_sort_core`, `ensure_pi_core`, `check` |
-| `whnf.rt` | `type_checker.cpp` | `whnf_core`, `whnf`, `reduce_recursor`, `reduce_proj`, `unfold_definition`, `reduce_nat`, `reduce_native` (by version) |
-| `defeq.rt` | `type_checker.cpp`, `equiv_manager.cpp` | `is_def_eq_core`, `quick_is_def_eq`, `lazy_delta_reduction`, `is_def_eq_proof_irrel`, eta, unit-like, `is_def_eq_app`, the equivalence manager |
-| `inductive.rt` | `inductive.cpp` | `add_inductive`: checks, recursor and rules made and compared with the file's; nested types |
-| `quot.rt` | `quot.cpp` | the four `Quot` constants are Lean's own |
-| `literal.rt` | `type_checker.cpp`, `runtime/mpz` | `Nat` and `String` literals; big numbers by `rox:num-bigint` from the den |
-| `rules.rt` | (differences between releases) | one switch per rule that differs, chosen by the file's Lean version |
-| `check.rt` | `environment.cpp` | one declaration; the pool that checks many |
+| `replay/check.rt` | `LeanChecker.lean:61–91` | what is read, which roots are replayed |
+| `replay/replay.rt` | `Lean/Replay.lean:74–197` | the order, by following each constant's dependencies through a map of the file's constants; what is skipped |
+| `replay/consts.rt` | `Lean/Util/FoldConsts.lean` | which constants a term names |
+| `kernel/env.rt` | `kernel/environment.cpp` | `add_decl` by kind |
 
-### 4.2 What a term is while checking
+These three files join `references.lock`, so a release that changes which declarations reach the
+kernel shows up in `tools/references.sh status lean4`.
 
-Lean's kernel substitutes: it instantiates a binder's body with a fresh free variable, and its
-caches are keyed by terms. Ported literally that costs what Lean's kernel costs (20 CPU-minutes
-on Mathlib against slean's one). The proposal keeps Lean's functions and changes only what an
-"expression" is:
+The design fixes **one serial replay order** and, for each step, the environment visible to it:
+the constants replayed before it, never "everything above this line" and never the whole map.
+It covers, each by its lines in `Replay.lean`:
 
-- **A checker's expression is a closure**: a term of the store (or one the worker made) with an
-  environment for its loose variables and a list of levels for its universe parameters. It
-  *denotes* exactly one Lean term, the one that substitution would have built. Substitution is
-  never done eagerly; `instantiate` extends an environment.
-- **Every function of 4.1 is written over closures** and does Lean's steps in Lean's order on
-  what they denote.
-- **Caches are Lean's, keyed as Lean keys them: by the denoted term.** Two closures of one
-  denoted term must hit the same entry and two of different terms must not, since a hit or a
-  miss changes what Lean does next. This needs one canonical key per denoted term (slean's FR87,
-  which it proved; hash by structure with the height, then full comparison).
-- **Free variables are always fresh.** A counter for each declaration, never reused, never
-  shared by two binders. This is the one rule that both `False` proofs broke.
-- **Nothing crosses declarations.** A worker's arenas, tables and counter are emptied before the
-  next declaration; what stays is capacity. The frozen store and the canonical levels are the
-  only shared state.
+- a constant's dependencies replayed before it, wherever they stand in the file; a cycle or a
+  missing constant is an error;
+- **partial and unsafe roots are skipped**: `def x : Prop := Prop` is accepted marked partial and
+  rejected marked safe;
+- an inductive block is added whole, and **what Lean regenerates is what the environment holds**:
+  the first block of `Lean.ndjson` with `List.numIndices` changed to 12 is accepted by 4.37, so
+  the file's numbers are not compared there; 4.38-rc2 does compare them
+  (`Replay.lean:135–139`), a difference kept in the version rules;
+- constructors and recursors named by the file are compared with the regenerated ones after
+  their block, as Lean postpones them; **no declaration ever reduces with a recursor that the
+  file supplied and the kernel didn't generate**;
+- the four quotient constants are added together;
+- the dependencies that string literals bring.
 
-What may differ from Lean without being seen: when work is done (lazily), where memory is, and
-which of two equal ids is held.
+## 4. The store
 
-### 4.3 Two kernels, one of them the judge
+Frozen after reading and shared without locks, as today. What changes is what it guarantees.
 
-- **K0, the literal kernel.** Substitution on hash-consed terms in a worker-local overlay,
-  exactly as Lean does it, written for being obviously Lean's and not for speed. Small.
-- **K1, the closure kernel** of 4.2, the one that is timed.
+**An id is an object.** Lean builds one object for each `in`, `il` and `ie` line, and its kernel
+observes which object a level is (section 5.1). So the store keeps a file's levels and terms
+each under its own id even when two have one content, which it already does, and the kernel may
+not merge them. (Names are compared by content everywhere; they stay interned.)
 
-K0 judges K1: on every declaration of Lean.ndjson and Mathlib.ndjson and on every crafted
-file, the two must agree on the verdict and, in a test build, on each `whnf` and each inferred
-type up to the denoted term. K0 is also what a fast path falls back to (section 6) and what an
-ill-typed declaration is checked with again before Orleans rejects, so that **a rejection always
-comes from the literal kernel**.
+**Every mandatory field is resolved before any is dropped.** A `letE` whose name is 99 in a file
+with two names is malformed for Lean (`LeanExport/Parse.lean:211–224`) and read by Orleans
+today. The reader checks every id of every record, including binder names and other fields the
+kernel never reads, and the tests include malformed records that nothing uses.
 
-### 4.4 Built-ins
+**Invariants, stated beside the types and then proved:**
 
-Native `Nat` operations, literals and `String` are used only after the file's own definitions
-are checked to be Lean's (slean FR63 and FR64, Gruszka's validation by equations), once, before
-the parallel check. A file whose definitions differ is checked without the native paths.
+- every id in a node, a list or a declaration is in range, and a term's children are before it;
+- `decl_of` covers every name (padded at freeze); a file may end in a name with no declaration;
+- **the mask is exact or marked inexact.** Today `bvar(32)` has mask zero and stays zero under
+  a binder, where it then reads slot 31. A node carries an *inexact* flag that every parent
+  inherits; an inexact mask is never used to trim or compare environments, and the kernel walks
+  the term or keeps the whole environment instead. Test: two environments that differ at slot 31
+  only;
+- the loose range saturates into an escape value and is never wrapped; an escaped range means
+  "ask by walking".
 
-## 5. Many cores
+**Layout.** The kernel reads terms through accessors only, so the layout can change under it.
+16-byte terms are a separate experiment after K0 is timed: on this export four bytes a term
+save 49.6 MiB, and a dense four-byte side index alone costs as much. It is kept only if peak
+RSS and total check time both say so.
 
-- Workers take declarations **in file order from one atomic counter** (slean DEC-26: Mathlib on
-  64 threads 20.8 s to 14.6 s against namespace order).
-- A declaration sees the constants declared before it in the file, by one comparison of
-  declaration indices; the reader has already refused forward references.
-- **The verdict is the first failing declaration in file order** (`fetch_min` on its index);
-  later checks stop at their next poll, earlier ones finish.
-- Each worker owns everything it writes. No locks, no shared tables.
-- Proof terms are dropped behind the lowest declaration still being checked.
+**Proof bodies stay in memory** for the first release. In 4.37 a theorem has a value that
+`is_delta` and `unfold_definition_core` use (`declaration.h:447–449`, `type_checker.cpp:543–570`),
+so a later constant can need a proof's body with no edge to it. And proofs share: of
+`Lean.ndjson`'s 13,014,199 terms, 4,378,717 are reachable from a permanent root, 7,598,803 from
+one theorem's value only, and 1,036,679 from two or more theorems' values. Those are counts of
+nodes, not pages. Dropping is revisited with 4.38, where theorems are opaque, and needs mixed
+pages, stable ids and reloading specified first; Rattle has no `mmap` or `madvise` yet
+(`UPSTREAM.md`).
 
-## 6. Where speed may come from, and the rule for it
+**Parallel placing** is an optimization of reading, measured after the serial kernel works.
+Each thread gets a disjoint output range from prefix counts and checks every id it decodes
+against its expected place before it writes; the same holds for list, text and cold-field
+offsets. A thread reads only completed earlier windows and its own earlier nodes; deferred nodes
+are finished in order after the join. Tests: duplicate ids across chunks, ids out of range,
+references that become valid only at a chunk's end, and every field compared with serial placing
+at several split points. The 45% of terms that are deferred says nothing yet about time saved.
 
-Allowed without ceremony, because no result can differ: layout (16-byte terms, values with
-their memo beside them, spines as shared prefixes, environments as runs), tables sized to the
-cache and below their growth thresholds (hyperlean: 15.5%), laziness, parallelism.
+## 5. What "the same as Lean" includes
 
-**A fast path may only answer "equal" or "this is the weak head normal form", and only with a
-proof in AnTT that Lean's functions give the same.** Otherwise it hands the question to the
-ported function. Candidates, in the order to try, each measured before it is kept:
+### 5.1 Three relations, kept apart at every call site
 
-1. identity of closures, and agreement of two environments on the variables a term reads
-   (exact sets only; slean FR10);
-2. "surely no proof" from a constant's type (hyperlean's `sort_class`), which only skips a
-   proof-irrelevance test that would fail;
-3. `casesOn` going straight to its alternative (with Gruszka's 0.2.3 shape check);
-4. a compiled evaluator for closed `Bool` and `Nat` terms (aitp's `fast_eval`);
-5. rules derived from definitions (35% on reduction-heavy inputs, 0.1% on Mathlib).
+| Relation | Lean | Orleans |
+| --- | --- | --- |
+| identity | `is_eqp`, pointer equality | object ids |
+| structural equality | `==` (`expr_eq_fn.cpp:61–112` for terms) | a structural key, computed apart from identity |
+| definitional equality | `is_def_eq` | the ported procedure |
 
-Not to be built at all: reuse of variables; anything kept across declarations; remembered
-failures beyond Lean's `m_failure`; budgets, probes and races of strategies; union-find over
-values beyond Lean's own equivalence manager; an expected type pushed into a lambda.
+**Identity changes verdicts.** `instantiate` on levels keeps a `max` or `imax` node when its
+children come back pointer-identical and otherwise rebuilds it with `mk_max` or `mk_imax`, which
+simplify (`level.cpp:268–275`). With `X.{a,b} : Sort (imax b (a+1))`, the constant `X.{a,b}` has
+type `Sort (imax b (a+1))` when its second level is the very object that `X`'s type names, and
+`Sort (max b (a+1))` when it is another object for `b`; 4.37's `normalize` tells those two
+apart. All four cells of the review's table are regression tests.
 
-## 7. Lean's versions
+The `Levels` built on 2026-12-25 interns levels by content and is **wrong on this**: it loses
+the distinction in both directions, one of them a false acceptance. It is rebuilt before K0:
 
-The file says its version. Format 3.1 (Lean 4.35 to 4.37) is read today; 3.2 (4.38) adds five
-flags on inductive types and byte array literals (`reviews/2026-12-25-lean-4.38-format.md`).
-The kernel takes the Lean version as a value and `rules.rt` holds every rule that differs
-(slean does the same in `nbe/rules.rs`): for 4.38, complete level equality, wider unit-like eta,
-eta of partial recursor applications, theorems opaque, `Quot` in `Sort (max 1 u)`, the flags
-checked and not believed. `tools/references.sh status lean4` lists what changed in
-`src/kernel` and `src/LeanExport` since the reviewed release.
+- a level is an object; the file's levels are the store's ids, and each level the kernel makes
+  is a new object wherever Lean allocates, and an old one wherever Lean returns its argument;
+- each object has a structural key (an id of its content) beside it, used for `==`, for hashing
+  and for the normal-form memo; never for "did this child change";
+- the same holds for what contains levels: a `Sort` or a constant made by the kernel holds level
+  objects.
 
-## 8. Tests and proofs
+For terms, structural equality ignores binder names and binder info and compares metadata and
+a `let`'s `nondep`; the original fields are kept for what inspects them.
 
-- **The oracle is Lean.** `leanchecker` of 4.37 and of 4.38 in the bench container; every test
-  is a file and Lean's verdict on it.
-- Files: both projects' 710 crafted files, the Arena's about 500 tests, and the mutator
-  (`tools/mutate.py`) turned from the reader on the kernel.
-- K1 against K0 on everything (4.3). A build that computes every cache hit again and compares
-  (nano-lean's `memocheck`).
-- Proofs in AnTT, in this order: the store's invariant (every id in range, children before
-  parents), so indexing needs no check; `Levels` (the laws that slean proved in
-  `proofs/kernel-levels`); one key per denoted term; then each fast path as it is proposed.
-  `rat prove` reports open goals for every package today.
+### 5.2 The state of a `type_checker`, per version
 
-## 9. Measuring and targets
+There is no equivalence manager in 4.37 and none may be added: `is_def_eq` is incomplete, so
+success on `(a,b)` and `(b,c)` doesn't give `(a,c)`, and closing successes transitively would
+make verdicts depend on order (`type_checker.h:33–41`).
 
-Same container, same input, slean built `--release` there (`tools/bench.sh`), wall time on
-16 CPUs and CPU time, minimum and median of interleaved runs.
+| State | Rule in v4.37.0 |
+| --- | --- |
+| Keys | structural equality of terms as in 5.1 |
+| `m_infer_type[2]` | inference and checking are two tables (`type_checker.cpp:318–348`); a hit in the first never discharges the second |
+| `m_whnf_core` | read in cheap mode too; **never written by a cheap call**; some full calls return before the insertion (lines 456–538) |
+| `m_whnf` | apart from `m_whnf_core` |
+| `m_success` | recorded at the `is_def_eq` wrapper; plain pairs |
+| `m_failure` | only for the comparison of arguments of two applications of one definition (lines 1006–1018, 1216–1220) |
+| `m_unfold` | as Lean fills it |
+| Lifetime | one state per construction of a `type_checker` in Lean: a safe definition shares one for its type and its value; many questions inside an inductive block get fresh ones (`environment.cpp:185–190`, `inductive.cpp:202–222, 845`) |
 
-| Checking Lean.ndjson | 1 thread | 8 threads |
-| --- | --: | --: |
-| slean 9e2e6eb, measured, rough | 67.6 s | 10.5 s |
-| Gruszka 0.4.2, measured, rough | 14.0 s | 2.9 s |
-| **Orleans, first target** | below slean | below slean |
-| **Orleans, stretch** | below Gruszka | below Gruszka |
+The same table is written for 4.38 when that pair is qualified. "Each declaration from nothing"
+in revision 1 was too coarse: the unit is each `type_checker` that Lean constructs.
 
-The first target is the goal as stated (beat slean). The stretch isn't promised: nobody has
-shown Gruszka's speed with Lean's verdict, and how much of it survives when each declaration
-starts empty is unmeasured (`SK_SESSION_DECLS=1` would say). The Arena (instructions on
-Mathlib, Lean 4.38) is entered once format 3.2 is read.
+## 6. K0, the literal kernel
 
-## 10. Questions for the reviewer
+K0 allocates and substitutes as Lean does: terms and levels are objects in a worker's arena on
+top of the frozen store, `instantiate` and `abstract` build new terms, free variables come from a
+counter that never repeats, and the tables of 5.2 are keyed by structural keys. It is written to
+be obviously Lean's. Its modules, each after one file:
 
-1. **Two kernels.** Is K0 worth writing first, as judge and fallback, or should K1 be held
-   against Lean's own `leanchecker` alone? K0 costs perhaps a quarter of the kernel's code and
-   delays the first timing.
-2. **Closures under Lean's functions.** Is "an expression is a closure that denotes one term,
-   caches keyed by the denoted term" the right reading of function by function, or should the
-   port be literal (substitution) throughout and accept Lean's own speed until fast paths are
-   proved?
-3. **Rejections only from K0.** Is checking a failing declaration twice acceptable? It costs
-   nothing on a file that passes.
-4. **Declining.** Fixed limits (nesting of levels past 4,096, ids that aren't places, a name
-   written twice) decline. Is that acceptable where Lean itself would accept?
-5. **Which Lean first.** The exports at hand are 4.37 (format 3.1); the Arena is 4.38. Build
-   for 4.37 and add 4.38's rules after, or go to 4.38 at once?
-6. **16-byte terms now or later.** The kernel is written against the store; changing the
-   layout first avoids doing it twice.
-7. **The stretch target.** Is beating Gruszka required, or is beating slean with Lean's
-   verdict the goal?
+| Orleans (`kernel/src`) | Lean (`src/kernel`) |
+| --- | --- |
+| `level.rt` (to be rebuilt) | `level.cpp` |
+| `term.rt` | `expr.cpp`, `expr_eq_fn.cpp`, `instantiate.cpp`, `abstract.cpp`, `replace_fn.cpp` |
+| `env.rt` | `environment.cpp`, `declaration.cpp` |
+| `infer.rt`, `whnf.rt`, `defeq.rt` | `type_checker.cpp` |
+| `inductive.rt` | `inductive.cpp` |
+| `quot.rt` | `quot.cpp` |
+| `literal.rt` | `type_checker.cpp`'s `Nat` and `String` paths; big numbers need `rox:num-bigint`, blocked today (`UPSTREAM.md`) |
+| `rules.rt` | every rule that differs between releases, chosen by the supported pair |
 
-## 11. Order of building, once this is agreed
+**Lean judges K0.** K0 is held against the oracle on every test; nothing else vouches for it.
+Full literal coverage isn't promised until `num-bigint` and `num-traits` are in the den.
 
-1. Store: 16-byte terms and the cold table; proofs marked. Reader: parallel placing.
-2. `term.rt`, `env.rt`, then K0: `infer`, `whnf`, `defeq`, `quot`, `literal`, for definitions
-   and theorems; Lean.ndjson's non-inductive declarations checked on one thread.
-3. `inductive.rt`; the whole of Lean.ndjson; the oracle and the crafted files in `tools/bench.sh`.
-4. The pool (section 5); first timings against slean.
-5. K1, held against K0; timings.
-6. Format 3.2 and 4.38's rules; Mathlib; the Arena.
-7. Fast paths, one at a time, each with its proof and its measurement.
+## 7. K1, experimental until it earns more
+
+K1 is the closure kernel of revision 1: an expression is a term with an environment and levels,
+denoting one Lean term; Lean's functions run over closures. It stays **experimental**, and no
+verdict of a release build rests on it alone, until both of these hold:
+
+- **Readback and state equivalence.** K1's term operations and key code are independent of
+  K0's. Tests: readback under binders, lifted open substitutions, partial application, forced
+  hash collisions, two closures of one term, distinct fresh variables of one type. K1 and K0 are
+  compared query by query under a consistent renaming of fresh variables. A cache is debugged by
+  replaying from the same prior state in isolation: recomputing in the live checker changes
+  later hits, and a cheap reduction may rightly compute less than a cached full one.
+- **The accepting path is covered.** Replaying rejections with K0 protects one direction only:
+  if K1 accepts a bad declaration, K0 is never asked. So K1's acceptances need section 2's proof
+  or comparison too. A proof of a fast path covers the immediate answer **and** what Lean would
+  have put in its tables and which exceptions it would have raised: skipping proof irrelevance,
+  say, skips an inference and comparisons that fill tables.
+
+How K1 carries the identity of levels through lazy instantiation isn't designed (section 13).
+
+**When K1 fails a check**, the whole check is replayed from fresh state by K0 with the same
+verified dependencies, and only a confirmed failure is published. A provisional failure that
+cancelled a later real one and then vanished would lose the real one. Differential tests fail on
+any disagreement, in either direction. A release build finishes with K0 where it can decide and
+passes a limit on as a decline. Test: a failure at job 5 that K0 reverses and a real one at 9.
+
+Fast paths, in the order to try and each kept only with its proof and a measured gain, are those
+of revision 1 less the equivalence manager: identity of closures and agreement on the variables
+read (exact masks only), "surely no proof" from a constant's type, `casesOn` to its alternative,
+a compiled evaluator for closed terms, derived rules. Never: reused variables, state across
+`type_checker`s, failures remembered beyond `m_failure`, budgets and races, transitive closure
+of equalities, an expected type pushed into a lambda.
+
+## 8. Many cores
+
+The serial replay of section 3 defines the result; the parallel checker must give the same.
+
+- A job has its **replay position**, its **block** and its **source position**. One atomic
+  counter hands jobs out in replay order once the environment a job needs is available.
+- A job blocked by a failed dependency establishes no failure of its own.
+- **The first error in file order is Orleans's convention for what it reports**, not the oracle's
+  behaviour; it is published by `fetch_min` only after K0 confirmed it.
+- Each worker owns what it writes; the store is the only shared state.
+- Serial and parallel results are compared on: a dependency declared later, a cycle, a forged
+  recursor, two independent errors; with 1, 8 and 16 workers and forced delays.
+
+## 9. Tests
+
+- **A pinned oracle runner** first: for each case the input's digest, Lean's revision, the
+  format, `LEAN_NAT_MAX_SIZE`, the exit code and the stage that failed (parse, replay, kernel).
+- Regression cases from the review: the four level cells; the declaration before its
+  dependency, the missing and the self-typed one; partial against safe; `List.numIndices`; the
+  redefined `Nat.add` in both variants; the unused `letE` name; slot 31.
+- Both projects' 710 crafted files and the Arena's tests, each labelled by the pair it applies
+  to. The Arena's `bad-prelude/` cases are labelled apart: there the Arena's expectation and the
+  official checker differ, and Orleans declines.
+- The mutator, on the reader and on the kernel.
+
+## 10. Proofs
+
+In AnTT, in this order: the store's invariants of section 4, so that indexing needs no check;
+exclusive writes in parallel placing; the level functions; one structural key per term; then
+each fast path as it is proposed, including its effect on the tables.
+
+## 11. Measuring, targets and order
+
+Same container, same input, slean built `--release` there. Every report gives wall time, CPU
+time, peak RSS, the revisions and the coverage (declines by reason), as interleaved minima and
+medians, with reading and validation included in end-to-end runs. **One thing varies per
+measurement.**
+
+Targets: beat slean first, on `Lean.ndjson` and `Mathlib.ndjson` at 4.37 with zero declines.
+Gruszka is the next target under G1; running it with `SK_SESSION_DECLS=1` isolates one of its
+costs and says nothing about whether its verdicts are Lean's.
+
+Order:
+
+1. The oracle runner and the regression cases. Rebuild `Levels` with identity. Reader: resolve
+   every field, pad `decl_of`, the inexact flag, the supported-pair check.
+2. Serial replay and K0 on self-contained examples, small inductive types early. Definitions
+   checked against recursors taken from the file are for debugging only. `num-bigint` and
+   `num-traits` into the den.
+3. Serial K0 verdicts on both 4.37 exports and the crafted files that apply. Then, one at a
+   time and each measured: layout, parallel placing, the scheduler with 1, 8 and 16 workers,
+   and last K1.
+4. Lean 4.38 with format 3.2 as a second pair: its replay, its state table, its rules, against
+   its own exports and the Arena's cases; proof reclamation looked at again there. Fast paths
+   after that, each with its proof and its gain.
+
+Nothing of steps 2 to 4 starts before this revision is reviewed.
+
+## 12. What changed from revision 1
+
+| Review | Change |
+| --- | --- |
+| 1. Level identity | Levels and kernel-made terms are objects; identity, structure and definitional equality are three relations (5.1). The built `Levels` is wrong and is rebuilt. |
+| 2. File to kernel | New section 3: `LeanChecker.lean`, `Replay.lean` and `FoldConsts.lean` are ported and tracked; the environment is what was replayed, not a prefix; regenerated inductive data. Scheduler by replay position (8). |
+| 3. Prelude | No fallback to unfolding; a nonstandard prelude is declined by name (2). |
+| 4. State | The equivalence manager is gone. The state table (5.2) and the lifetime per `type_checker`. K1 is experimental; failures are confirmed before they are published; the accepting path needs its own evidence (7). |
+| 5. Store | Every field resolved; `decl_of` padded; inexact masks; saturating loose range; the discipline for parallel writes (4). |
+| 6. Proofs | Proof bodies stay in memory for the first release (4). |
+| Decisions | K0 first. 4.37.0 first with a pinned pair. Accessors now, 16-byte terms as an experiment. Declines as counted gaps, none on the benchmark exports. Beat slean first. |
+
+## 13. Still open
+
+1. **Where else Lean observes identity.** Levels in `instantiate` are established. Before K0, a
+   pass over every `is_eqp` and every `update_*` in `src/kernel` at v4.37.0 has to list each
+   place where pointer identity can change a result and not only save an allocation.
+2. **Identity under lazy instantiation.** K1 denotes a term without building it. Whether it can
+   say which level object a not-yet-built `Sort` would hold, without building it, is not known.
+   If it can't, K1 instantiates levels eagerly, or it doesn't exist.
+3. **Establishing the prelude.** Can the definitions behind `Nat.div`, `mod`, `gcd`, the bitwise
+   operations and `String` be checked completely against Lean's, or is the honest domain "the
+   file's prelude is, declaration for declaration, the one Lean 4.37.0 ships"?
+4. **One replay order.** `Replay.lean` follows dependencies from each root; whether its order is
+   a function of the file alone, with no dependence on hash-map iteration, has to be read off
+   the source before "serial replay order" is a definition.
+5. **K0's cost.** K0 allocates as Lean does, and Lean's kernel takes 20 CPU-minutes on Mathlib.
+   If K0 is that slow, "a release build finishes with K0" is too expensive on a file that fails,
+   and the release question for K1 comes back.

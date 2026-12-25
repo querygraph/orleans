@@ -8,8 +8,11 @@
 //! on the order of a `max`'s arguments: that order is by parameters' names (`name::cmp_core`),
 //! which `Store::name_order` gives. It may never be by ids.
 //!
-//! One difference from Lean can't be seen in a verdict: `instantiate` builds a level again when a
-//! part changed, and "changed" is by pointer in Lean, by content here.
+//! **Known wrong, to be rebuilt (DESIGN.md, 5.1).** Lean's `instantiate` keeps a `max` or `imax`
+//! node when its children come back pointer-identical and rebuilds it otherwise, and 4.37 can
+//! tell the two results apart. This module interns by content, so it can't say which object a
+//! level is, and a checker built on it would accept a file that Lean rejects
+//! (ASTRA-REVIEW1.md, finding 1). Nothing uses it yet.
 
 use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
 use orleans_term::{LevelNode, Store};

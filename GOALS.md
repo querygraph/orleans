@@ -277,6 +277,10 @@ record and a name number above 32 bits.
 
 ### Kernel, begun 2026-12-25
 
+- **`DESIGN.md`, revision 2**, answers `ASTRA-REVIEW1.md`. The review found
+  that Lean 4.37's verdict depends on which object a level is, and that the
+  kernel's environment is what Lean's replay gives it, not a file prefix.
+  The `Levels` below interns by content and is to be rebuilt.
 - `kernel/` (`orleans_kernel`): **universe levels** after `level.cpp` of Lean
   4.37.0, function by function: `mk_max`, `mk_imax`, `normalize`,
   `is_equivalent`, `is_geq`, `instantiate`. Hash-consed, so Lean's `==` is
