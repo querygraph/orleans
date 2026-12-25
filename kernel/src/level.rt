@@ -30,6 +30,8 @@ pub enum Stop {
     TooDeep,
     /// What the kernel doesn't do yet. A decline, like the two above.
     Later,
+    /// Every plain declaration passed, with inductive types taken as the file gives them.
+    Given,
     /// Lean's kernel rejects the declaration: one of `check::reject`.
     Reject(u32),
 }
@@ -808,6 +810,22 @@ impl Levels {
 
     pub fn is_zero(&self, level: u32) -> bool {
         self.class(level) == 0
+    }
+
+    /// A level as text, for finding a fault.
+    pub fn show(&self, store: &Store, level: u32) -> String {
+        let node = self.look(store, level);
+        if node.kind == ZERO {
+            String::from("0")
+        } else if node.kind == SUCC {
+            format!("{}+1", self.show(store, node.a))
+        } else if node.kind == PARAM {
+            format!("u{}", node.a)
+        } else if node.kind == MAX {
+            format!("max({}, {})", self.show(store, node.a), self.show(store, node.b))
+        } else {
+            format!("imax({}, {})", self.show(store, node.a), self.show(store, node.b))
+        }
     }
 
     /// `normalizes_to_zero`.

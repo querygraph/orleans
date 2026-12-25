@@ -5,7 +5,7 @@
 
 use orleans_export::{Failure, What, read_file};
 use orleans_kernel::{Outcome, Stop, replay};
-use orleans_term::{DeclKind, Fault};
+use orleans_term::{DeclKind, Fault, Store};
 use std::env;
 use std::time::Instant;
 
@@ -35,6 +35,32 @@ fn text(bytes: &[u8]) -> &str {
 }
 
 #[unconfined]
+/// A name as Lean writes it, for a message.
+fn name_of(store: &Store, id: u32) -> String {
+    let mut parts: Vec<u32> = Vec::new();
+    let mut at = id;
+    while at != 0 {
+        parts.push(at);
+        at = store.names.nodes[at as usize].pre;
+    }
+    let mut out = String::new();
+    let mut k = parts.len();
+    while k > 0 {
+        k -= 1;
+        let node = store.names.nodes[parts[k] as usize];
+        if out.len() > 0 {
+            out.push('.');
+        }
+        if node.is_number() {
+            out.push_str(&format!("{}", node.number()));
+        } else {
+            let (start, end) = node.text();
+            out.push_str(text(&store.text[start..end]));
+        }
+    }
+    out
+}
+
 fn main() {
     let mut arguments = env::args().skip(1);
     let (Some(command), Some(path)) = (arguments.next(), arguments.next()) else {
@@ -64,19 +90,24 @@ fn main() {
         }
         Ok((store, _)) if command == "check" => {
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            match replay(&store) {
+            match replay(&store, env::var("ORLEANS_TRACE").is_ok()) {
                 Ok(Outcome::Accepted) => println!("accepted"),
                 Ok(Outcome::Rejected(decl, why)) => {
-                    println!("rejected: declaration {} of the file, reason {}", decl, why);
+                    println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);
                     std::process::exit(1);
                 }
                 Ok(Outcome::Declined(decl, stop)) => {
                     let what = match stop {
                         Stop::TooMany => "too many terms",
                         Stop::TooDeep => "too deep",
+                        Stop::Given => "every plain declaration passes; inductive types were taken as given, from here",
+                        Stop::Reject(_) => "a rejection after inductive types that were taken as given",
                         _ => "needs a part of the kernel that isn't built",
                     };
-                    println!("declined: declaration {} of the file, {}", decl, what);
+                    if let Stop::Reject(why) = stop {
+                        println!("reason {}", why);
+                    }
+                    println!("declined: {} (declaration {} of the file), {}", name_of(&store, store.decls[decl].name), decl, what);
                     std::process::exit(2);
                 }
                 Err(_) => {

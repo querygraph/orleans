@@ -38,3 +38,18 @@ repositories; Rattle's entries are reports.
 - **No prefetch.** Resolving a term reads its children, which may be far back in the store.
 - **`Vec::zeroed` needs `Zeroable`**, which a struct of five `u32` can't derive, so a lazily
   zeroed array of terms has to be a `Vec<u32>`.
+
+## Rattle: a shifted 64-bit value cast in an argument loses its high half (2026-12-25)
+
+Found in `kernel/src/term.rt`, `Terms::nat`. In a `rat build --release` program,
+
+```rust
+self.make(store, levels, NAT, value as u32, (value >> 32) as u32, 0, 0, 0)
+```
+
+passed 0 for `(value >> 32) as u32` when `value` was `1 << 32` at run time (`make` takes nine
+arguments with `self`, so this one goes on the stack). The same expression in a `println!` beside
+the call printed 1, and `rat test` (not optimized) passed with a value the compiler couldn't
+fold. Computing `let high = (value >> 32) as u32;` first and passing `high` is right. Not yet
+reduced to a file of its own, and not yet looked for in the compiler.
+

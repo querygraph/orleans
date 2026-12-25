@@ -4,13 +4,16 @@
 //! This is K0 (DESIGN.md, section 6): it does what Lean does in the order Lean does it, with
 //! Lean's five tables and two sets, which live for one declaration. It isn't meant to be fast.
 //!
-//! Not built yet, and answered with `Stop::Later`, a decline: literals, projections, recursors,
-//! quotients, eta for structures, and `Nat`'s arithmetic. A declaration that needs none of
-//! them gets Lean's verdict.
+//! Not built yet, and answered with `Stop::Later`, a decline: unsafe and partial definitions.
+//!
+//! Inductive types, constructors and recursors are read from the store as the file gives them.
+//! Lean makes them itself from the types and compares (`inductive.cpp`), which isn't built, so
+//! `replay` doesn't call a file with an inductive type accepted yet.
 
 use crate::level::{Levels, Stop};
+use crate::nat;
 use crate::term::{Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
-use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, PARTIAL, UNSAFE};
+use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{DeclKind, Store};
 
 /// Why Lean rejects, in `Stop::Reject`.
@@ -31,12 +34,16 @@ pub mod reject {
     pub const DUPLICATE_PARAM: u32 = 14;
     pub const UNKNOWN_FVAR: u32 = 15;
     pub const HAS_FVAR: u32 = 16;
+    pub const INVALID_PROJ: u32 = 17;
+    pub const NAT_TOO_BIG: u32 = 18;
 }
 
 /// How deep the checker's functions call each other before the file is declined. Lean goes by
 /// what is left of its stack.
 const DEPTH: u32 = 2500;
 const NONE: u32 = 0xffff_ffff;
+/// `LEAN_NAT_MAX_SIZE`'s default, 128 MiB, in limbs.
+const NAT_MAX_LIMBS: usize = 32 * 1024 * 1024;
 
 const UNSAFE_MODE: u32 = 0;
 const PARTIAL_MODE: u32 = 1;
@@ -56,11 +63,13 @@ const DIFF: u32 = 3;
 pub struct Env {
     /// For each declaration of the store, 1 once it was added.
     pub added: Vec<u8>,
+    /// `is_quot_initialized`.
+    pub quot: bool,
 }
 
 impl Env {
     pub fn new(store: &Store) -> Env {
-        Env { added: Vec::zeroed(store.decls.len()) }
+        Env { added: Vec::zeroed(store.decls.len()), quot: false }
     }
 
     /// `environment::find`.
@@ -143,8 +152,65 @@ struct Known {
     nat_zero: u32,
     nat_succ: u32,
     string_of_list: u32,
+    nat: u32,
+    string: u32,
+    bool_false: u32,
+    list_nil: u32,
+    list_cons: u32,
+    char: u32,
+    char_of_nat: u32,
+    quot_mk: u32,
+    quot_lift: u32,
+    quot_ind: u32,
 }
 
+/// What the store has for an inductive type: numParams, numIndices and its constructors.
+fn induct_ctors<'a>(s: &'a Store, d: usize) -> &'a [u32] {
+    let m = s.decls[d].more as usize;
+    let at = m + 4 + s.lists[m + 3] as usize;
+    let n = s.lists[at] as usize;
+    &s.lists[at + 1..at + 1 + n]
+}
+
+/// `is_non_rec_structure`, for a declaration that is in the environment.
+fn is_structure(s: &Store, d: usize) -> bool {
+    let decl = s.decls[d];
+    decl.kind == DeclKind::Induct
+        && induct_ctors(s, d).len() == 1
+        && s.lists[decl.more as usize + 1] == 0
+        && decl.flags & IS_REC == 0
+}
+
+/// A name as Lean writes it, for a message.
+pub fn name_text(store: &Store, id: u32) -> String {
+    let mut parts: Vec<u32> = Vec::new();
+    let mut at = id;
+    while at != 0 {
+        parts.push(at);
+        at = store.names.nodes[at as usize].pre;
+    }
+    let mut out = String::new();
+    let mut k = parts.len();
+    while k > 0 {
+        k -= 1;
+        let node = store.names.nodes[parts[k] as usize];
+        if out.len() > 0 {
+            out.push('.');
+        }
+        if node.is_number() {
+            out.push_str(&format!("{}", node.number()));
+        } else {
+            let (start, end) = node.text();
+            match std::str::from_utf8(&store.text[start..end]) {
+                Ok(text) => out.push_str(text),
+                Err(_) => out.push('?'),
+            }
+        }
+    }
+    out
+}
+
+/// The id of a name made of these strings, or `NONE` if the store has no such name.
 fn find_name(store: &Store, parts: &[&[u8]]) -> u32 {
     let mut pre = 0u32;
     let mut p = 0;
@@ -210,6 +276,8 @@ pub struct Checker {
     known: Known,
     nat_ops: Vec<u32>,
     dont_care: u32,
+    /// Say on standard error why a declaration is rejected.
+    pub trace: bool,
 }
 
 const INFER: usize = 0;
@@ -264,9 +332,20 @@ impl Checker {
                 nat_zero: find_name(store, &[b"Nat", b"zero"]),
                 nat_succ: find_name(store, &[b"Nat", b"succ"]),
                 string_of_list: find_name(store, &[b"String", b"ofList"]),
+                nat: find_name(store, &[b"Nat"]),
+                string: find_name(store, &[b"String"]),
+                bool_false: find_name(store, &[b"Bool", b"false"]),
+                list_nil: find_name(store, &[b"List", b"nil"]),
+                list_cons: find_name(store, &[b"List", b"cons"]),
+                char: find_name(store, &[b"Char"]),
+                char_of_nat: find_name(store, &[b"Char", b"ofNat"]),
+                quot_mk: find_name(store, &[b"Quot", b"mk"]),
+                quot_lift: find_name(store, &[b"Quot", b"lift"]),
+                quot_ind: find_name(store, &[b"Quot", b"ind"]),
             },
             nat_ops,
             dont_care: NONE,
+            trace: false,
         })
     }
 
@@ -583,6 +662,10 @@ impl Checker {
                 self.is_def_eq(s, env, a_type, pi.a)?
             };
             if !same {
+                if self.trace {
+                    eprintln!("application type mismatch\n  function: {}\n  argument: {}\n  expects:  {}\n  has:      {}",
+                        self.show(s, t.a, 6), self.show(s, t.b, 6), self.show(s, pi.a, 12), self.show(s, a_type, 12));
+                }
                 return Err(Stop::Reject(reject::APP_MISMATCH));
             }
             self.terms.instantiate1(s, &mut self.levels, pi.b, t.b)
@@ -681,8 +764,15 @@ impl Checker {
             self.depth -= 1;
             return Ok(r);
         }
-        let r = if t.kind == NAT || t.kind == BIGNAT || t.kind == STR || t.kind == PROJ {
-            return Err(Stop::Later);
+        let r = if is_lit(t.kind) {
+            // `infer_lit`. A file without the name can't be checked against it.
+            let name = if t.kind == STR { self.known.string } else { self.known.nat };
+            if name == NONE {
+                return Err(Stop::Later);
+            }
+            self.terms.constant(s, &self.levels, name, &[])?
+        } else if t.kind == PROJ {
+            self.infer_proj(s, env, e, infer_only)?
         } else if t.kind == MDATA {
             self.infer_type_core(s, env, t.a, infer_only)?
         } else if t.kind == FVAR {
@@ -710,6 +800,432 @@ impl Checker {
         Ok(r)
     }
 
+    /// The arguments in their order, and the function.
+    fn args_of(&self, s: &Store, e: u32, into: &mut Vec<u32>) -> u32 {
+        let f = self.rev_args(s, e, into);
+        into.reverse();
+        f
+    }
+
+    fn mk_app(&mut self, s: &Store, f: u32, args: &[u32]) -> Result<u32, Stop> {
+        let mut r = f;
+        let mut k = 0;
+        while k < args.len() {
+            r = self.terms.app(s, &self.levels, r, args[k])?;
+            k += 1;
+        }
+        Ok(r)
+    }
+
+    /// `infer_proj`.
+    fn infer_proj(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        let of = self.infer_type_core(s, env, t.c, infer_only)?;
+        let ty = self.whnf(s, env, of)?;
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.args_of(s, ty, &mut args);
+        let i = self.look(s, head);
+        if i.kind != CONST || i.a != t.a {
+            return Err(Stop::Reject(reject::INVALID_PROJ));
+        }
+        let Some(d) = env.find(s, i.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.decls[d].kind != DeclKind::Induct {
+            return Err(Stop::Reject(reject::INVALID_PROJ));
+        }
+        let more = s.decls[d].more as usize;
+        let nparams = s.lists[more] as usize;
+        let nindices = s.lists[more + 1] as usize;
+        if induct_ctors(s, d).len() != 1 || args.len() != nparams + nindices {
+            return Err(Stop::Reject(reject::INVALID_PROJ));
+        }
+        let ctor = induct_ctors(s, d)[0];
+        let Some(c) = env.find(s, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if self.param_count(s, c) != self.terms.levels_of(s, i.b).len() {
+            return Err(Stop::Later);
+        }
+        let mut r = self.instantiate_decl(s, c, s.decls[c].ty, i.b)?;
+        let mut k = 0;
+        while k < nparams {
+            r = self.whnf(s, env, r)?;
+            let pi = self.look(s, r);
+            if pi.kind != PI {
+                return Err(Stop::Reject(reject::INVALID_PROJ));
+            }
+            r = self.terms.instantiate1(s, &mut self.levels, pi.b, args[k])?;
+            k += 1;
+        }
+        let is_prop_type = self.is_prop(s, env, ty)?;
+        k = 0;
+        while k < t.b as usize {
+            r = self.whnf(s, env, r)?;
+            let pi = self.look(s, r);
+            if pi.kind != PI {
+                return Err(Stop::Reject(reject::INVALID_PROJ));
+            }
+            if self.look(s, pi.b).loose > 0 {
+                if is_prop_type && !self.is_prop(s, env, pi.a)? {
+                    return Err(Stop::Reject(reject::INVALID_PROJ));
+                }
+                let field = self.terms.proj(s, &self.levels, t.a, k as u32, t.c)?;
+                r = self.terms.instantiate1(s, &mut self.levels, pi.b, field)?;
+            } else {
+                r = pi.b;
+            }
+            k += 1;
+        }
+        r = self.whnf(s, env, r)?;
+        let pi = self.look(s, r);
+        if pi.kind != PI {
+            return Err(Stop::Reject(reject::INVALID_PROJ));
+        }
+        if is_prop_type && !self.is_prop(s, env, pi.a)? {
+            return Err(Stop::Reject(reject::INVALID_PROJ));
+        }
+        Ok(pi.a)
+    }
+
+    /// The limbs of a literal of `Nat`, or of `Nat.zero`: none.
+    fn nat_value(&self, s: &Store, e: u32) -> Vec<u32> {
+        if self.look(s, e).kind == CONST { Vec::new() } else { self.terms.limbs(s, e) }
+    }
+
+    fn const0(&mut self, s: &Store, name: u32) -> Result<u32, Stop> {
+        if name == NONE {
+            return Err(Stop::Later);
+        }
+        self.terms.constant(s, &self.levels, name, &[])
+    }
+
+    /// `nat_lit_to_constructor`.
+    fn nat_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+        let v = self.nat_value(s, e);
+        if v.len() == 0 {
+            return self.const0(s, self.known.nat_zero);
+        }
+        let succ = self.const0(s, self.known.nat_succ)?;
+        let pred = self.terms.nat_limbs(s, &self.levels, &nat::sub(&v, &[1]))?;
+        self.terms.app(s, &self.levels, succ, pred)
+    }
+
+    /// `string_lit_to_constructor`: `String.ofList [Char.ofNat c, ...]`.
+    fn string_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        let k = self.known;
+        if k.list_nil == NONE || k.list_cons == NONE || k.char == NONE {
+            return Err(Stop::Later);
+        }
+        let char = self.const0(s, k.char)?;
+        let of_nat = self.const0(s, k.char_of_nat)?;
+        let of_list = self.const0(s, k.string_of_list)?;
+        let nil = self.terms.constant(s, &self.levels, k.list_nil, &[0])?;
+        let cons = self.terms.constant(s, &self.levels, k.list_cons, &[0])?;
+        let nil = self.terms.app(s, &self.levels, nil, char)?;
+        let cons = self.terms.app(s, &self.levels, cons, char)?;
+        // The code points, from the well-formed UTF-8 that the reader kept.
+        let mut points: Vec<u32> = Vec::new();
+        let bytes = &s.text[t.a as usize..(t.a + t.b) as usize];
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i] as u32;
+            let (more, mut c) = if b < 0x80 {
+                (0, b)
+            } else if b < 0xe0 {
+                (1, b & 0x1f)
+            } else if b < 0xf0 {
+                (2, b & 0x0f)
+            } else {
+                (3, b & 0x07)
+            };
+            let mut j = 0;
+            while j < more && i + 1 + j < bytes.len() {
+                c = (c << 6) | (bytes[i + 1 + j] as u32 & 0x3f);
+                j += 1;
+            }
+            points.push(c);
+            i += 1 + more;
+        }
+        let mut r = nil;
+        let mut i = points.len();
+        while i > 0 {
+            i -= 1;
+            let lit = self.terms.nat(s, &self.levels, points[i] as u64)?;
+            let c = self.terms.app(s, &self.levels, of_nat, lit)?;
+            let head = self.terms.app(s, &self.levels, cons, c)?;
+            r = self.terms.app(s, &self.levels, head, r)?;
+        }
+        self.terms.app(s, &self.levels, of_list, r)
+    }
+
+    /// `reduce_proj_core`.
+    fn reduce_proj_core(&mut self, s: &Store, env: &Env, c: u32, structure: u32, idx: u32) -> Result<Option<u32>, Stop> {
+        let mut c = c;
+        if self.look(s, c).kind == STR {
+            let list = self.string_lit_to_constructor(s, c)?;
+            c = self.whnf(s, env, list)?;
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let mk = self.look(s, self.args_of(s, c, &mut args));
+        if mk.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = env.find(s, mk.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.decls[d].kind != DeclKind::Ctor {
+            return Ok(None);
+        }
+        let more = s.decls[d].more as usize;
+        if s.lists[more] != structure {
+            return Ok(None);
+        }
+        let at = s.lists[more + 2] as usize + idx as usize;
+        Ok(if at < args.len() { Some(args[at]) } else { None })
+    }
+
+    /// `reduce_proj`.
+    fn reduce_proj(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<Option<u32>, Stop> {
+        let t = self.look(s, e);
+        let c = if cheap_proj { self.whnf_core(s, env, t.c, cheap_rec, cheap_proj)? } else { self.whnf(s, env, t.c)? };
+        self.reduce_proj_core(s, env, c, t.a, t.b)
+    }
+
+    /// `quot_reduce_rec`.
+    fn quot_reduce_rec(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.look(s, self.args_of(s, e, &mut args));
+        if f.kind != CONST {
+            return Ok(None);
+        }
+        let mk_pos = if f.a == self.known.quot_lift {
+            5
+        } else if f.a == self.known.quot_ind {
+            4
+        } else {
+            return Ok(None);
+        };
+        if args.len() <= mk_pos {
+            return Ok(None);
+        }
+        let mk = self.whnf(s, env, args[mk_pos])?;
+        let mut mk_args: Vec<u32> = Vec::new();
+        let mk_fn = self.look(s, self.rev_args(s, mk, &mut mk_args));
+        if mk_fn.kind != CONST || mk_fn.a != self.known.quot_mk || mk_args.len() != 3 {
+            return Ok(None);
+        }
+        let r = self.terms.app(s, &self.levels, args[3], mk_args[0])?;
+        Ok(Some(self.mk_app(s, r, &args[mk_pos + 1..])?))
+    }
+
+    /// `recursor_val::get_major_induct`: the head of the major premise's type.
+    fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
+        let mut t = s.decls[d].ty;
+        let mut k = 0;
+        while k < major_idx {
+            t = self.look(s, t).b;
+            k += 1;
+        }
+        let domain = self.look(s, t).a;
+        self.look(s, self.app_fn(s, domain)).a
+    }
+
+    /// `to_cnstr_when_K`.
+    fn to_cnstr_when_k(&mut self, s: &Store, env: &Env, induct: u32, nparams: usize, e: u32) -> Result<u32, Stop> {
+        let ty = self.infer_type_core(s, env, e, true)?;
+        let app_type = self.whnf(s, env, ty)?;
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.look(s, self.args_of(s, app_type, &mut args));
+        if head.kind != CONST || head.a != induct {
+            return Ok(e);
+        }
+        // `mk_nullary_cnstr`.
+        let Some(d) = env.find(s, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.decls[d].kind != DeclKind::Induct || induct_ctors(s, d).len() == 0 {
+            return Ok(e);
+        }
+        let ctor = induct_ctors(s, d)[0];
+        let mut list: Vec<u32> = Vec::new();
+        list.extend_from_slice(self.terms.levels_of(s, head.b));
+        let c = self.terms.constant(s, &self.levels, ctor, &list)?;
+        let keep = if nparams < args.len() { nparams } else { args.len() };
+        let new_app = self.mk_app(s, c, &args[..keep])?;
+        let new_type = self.infer_type_core(s, env, new_app, true)?;
+        if !self.is_def_eq(s, env, app_type, new_type)? {
+            return Ok(e);
+        }
+        Ok(new_app)
+    }
+
+    /// `to_cnstr_when_structure`.
+    fn to_cnstr_when_structure(&mut self, s: &Store, env: &Env, rec: usize, induct: u32, e: u32) -> Result<u32, Stop> {
+        let Some(d) = env.find(s, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if !is_structure(s, d) {
+            return Ok(e);
+        }
+        let f = self.look(s, self.app_fn(s, e));
+        if f.kind == CONST {
+            if let Some(c) = env.find(s, f.a) {
+                if s.decls[c].kind == DeclKind::Ctor {
+                    return Ok(e);
+                }
+            }
+        }
+        let ty = self.infer_type_core(s, env, e, true)?;
+        let e_type = self.whnf(s, env, ty)?;
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.look(s, self.args_of(s, e_type, &mut args));
+        if head.kind != CONST || head.a != induct {
+            return Ok(e);
+        }
+        // The first type of the block, by the recursor's `all`.
+        let more = s.decls[rec].more as usize;
+        let first = s.lists[more + 5];
+        let Some(first_d) = env.find(s, first) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if self.param_count(s, rec) == self.param_count(s, first_d) {
+            return Ok(e);
+        }
+        // `expand_eta_struct`.
+        if induct_ctors(s, d).len() == 0 {
+            return Ok(e);
+        }
+        let ctor = induct_ctors(s, d)[0];
+        let Some(c) = env.find(s, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let cm = s.decls[c].more as usize;
+        let nparams = s.lists[cm + 2] as usize;
+        let nfields = s.lists[cm + 3];
+        let mut list: Vec<u32> = Vec::new();
+        list.extend_from_slice(self.terms.levels_of(s, head.b));
+        let c = self.terms.constant(s, &self.levels, ctor, &list)?;
+        let keep = if nparams < args.len() { nparams } else { args.len() };
+        let mut r = self.mk_app(s, c, &args[..keep])?;
+        let mut i = 0;
+        while i < nfields {
+            let field = self.terms.proj(s, &self.levels, head.a, i, e)?;
+            r = self.terms.app(s, &self.levels, r, field)?;
+            i += 1;
+        }
+        Ok(r)
+    }
+
+    /// `inductive_reduce_rec`.
+    fn inductive_reduce_rec(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<Option<u32>, Stop> {
+        let mut rec_args: Vec<u32> = Vec::new();
+        let rec_fn = self.look(s, self.args_of(s, e, &mut rec_args));
+        if rec_fn.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = env.find(s, rec_fn.a) else { return Ok(None) };
+        let decl = s.decls[d];
+        if decl.kind != DeclKind::Rec {
+            return Ok(None);
+        }
+        let more = decl.more as usize;
+        let nparams = s.lists[more] as usize;
+        let first = nparams + s.lists[more + 2] as usize + s.lists[more + 3] as usize;
+        let major_idx = first + s.lists[more + 1] as usize;
+        if major_idx >= rec_args.len() {
+            return Ok(None);
+        }
+        let induct = self.major_induct(s, d, major_idx);
+        let mut major = rec_args[major_idx];
+        if decl.flags & K != 0 {
+            major = self.to_cnstr_when_k(s, env, induct, nparams, major)?;
+        }
+        let major_type = self.infer_type_core(s, env, major, true)?;
+        if !self.is_prop(s, env, major_type)? {
+            major = if cheap_rec { self.whnf_core(s, env, major, cheap_rec, cheap_proj)? } else { self.whnf(s, env, major)? };
+        }
+        let kind = self.look(s, major).kind;
+        if kind == NAT || kind == BIGNAT {
+            major = self.nat_lit_to_constructor(s, major)?;
+        } else if kind == STR {
+            let list = self.string_lit_to_constructor(s, major)?;
+            major = self.whnf(s, env, list)?;
+        } else {
+            major = self.to_cnstr_when_structure(s, env, d, induct, major)?;
+        }
+        // `get_rec_rule_for`.
+        let mut major_args: Vec<u32> = Vec::new();
+        let major_fn = self.look(s, self.args_of(s, major, &mut major_args));
+        if major_fn.kind != CONST {
+            return Ok(None);
+        }
+        let rules = more + 5 + s.lists[more + 4] as usize;
+        let count = s.lists[rules] as usize;
+        let mut found = NONE as usize;
+        let mut k = 0;
+        while k < count {
+            if s.lists[rules + 1 + 3 * k] == major_fn.a {
+                found = rules + 1 + 3 * k;
+                break;
+            }
+            k += 1;
+        }
+        if found == NONE as usize {
+            return Ok(None);
+        }
+        let nfields = s.lists[found + 1] as usize;
+        if nfields > major_args.len() {
+            return Ok(None);
+        }
+        if self.terms.levels_of(s, rec_fn.b).len() != self.param_count(s, d) {
+            return Ok(None);
+        }
+        let at = decl.params as usize;
+        let n = s.lists[at] as usize;
+        let mut values: Vec<u32> = Vec::new();
+        values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
+        let mut rhs = self.terms.instantiate_lparams(s, &mut self.levels, s.lists[found + 2], &s.lists[at + 1..at + 1 + n], &values)?;
+        rhs = self.mk_app(s, rhs, &rec_args[..first])?;
+        rhs = self.mk_app(s, rhs, &major_args[major_args.len() - nfields..])?;
+        rhs = self.mk_app(s, rhs, &rec_args[major_idx + 1..])?;
+        Ok(Some(rhs))
+    }
+
+    /// A term as text, for finding a fault: to `depth` nodes deep.
+    pub fn show(&self, s: &Store, e: u32, depth: u32) -> String {
+        let t = self.look(s, e);
+        if depth == 0 {
+            return String::from("..");
+        }
+        if t.kind == BVAR {
+            format!("#{}", t.a)
+        } else if t.kind == FVAR {
+            format!("x{}", t.a)
+        } else if t.kind == SORT {
+            format!("Sort {}", self.levels.show(s, t.a))
+        } else if t.kind == CONST {
+            let list = self.terms.levels_of(s, t.b);
+            let mut out = name_text(s, t.a);
+            if list.len() > 0 {
+                out.push_str(".{");
+                let mut k = 0;
+                while k < list.len() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&self.levels.show(s, list[k]));
+                    k += 1;
+                }
+                out.push('}');
+            }
+            out
+        } else if t.kind == APP {
+            format!("({} {})", self.show(s, t.a, depth - 1), self.show(s, t.b, depth - 1))
+        } else if t.kind == LAM {
+            format!("(fun {} => {})", self.show(s, t.a, depth - 1), self.show(s, t.b, depth - 1))
+        } else if t.kind == PI {
+            format!("(Pi {}, {})", self.show(s, t.a, depth - 1), self.show(s, t.b, depth - 1))
+        } else if t.kind == LET {
+            format!("(let {} := {}; {})", self.show(s, t.a, depth - 1), self.show(s, t.b, depth - 1), self.show(s, t.c, depth - 1))
+        } else if t.kind == PROJ {
+            format!("{}.{}", self.show(s, t.c, depth - 1), t.b)
+        } else if t.kind == NAT {
+            format!("{}", ((t.b as u64) << 32) | t.a as u64)
+        } else if t.kind == MDATA {
+            self.show(s, t.a, depth)
+        } else {
+            String::from("<lit>")
+        }
+    }
+
     /// `is_prop`.
     fn is_prop(&mut self, s: &Store, env: &Env, e: u32) -> Result<bool, Stop> {
         let ty = self.infer_type_core(s, env, e, true)?;
@@ -724,19 +1240,14 @@ impl Checker {
         }
     }
 
-    /// `reduce_recursor`, which isn't built: a recursor or a quotient's rule at the head is a
-    /// decline, and anything else doesn't reduce.
-    fn reduce_recursor(&self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
-        let f = self.look(s, self.app_fn(s, e));
-        if f.kind == CONST {
-            if let Some(d) = env.find(s, f.a) {
-                let kind = s.decls[d].kind;
-                if kind == DeclKind::Rec || kind == DeclKind::Quot {
-                    return Err(Stop::Later);
-                }
+    /// `reduce_recursor`.
+    fn reduce_recursor(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<Option<u32>, Stop> {
+        if env.quot {
+            if let Some(r) = self.quot_reduce_rec(s, env, e)? {
+                return Ok(Some(r));
             }
         }
-        Ok(None)
+        self.inductive_reduce_rec(s, env, e, cheap_rec, cheap_proj)
     }
 
     /// `whnf_core`.
@@ -764,7 +1275,10 @@ impl Checker {
             self.depth -= 1;
             return Ok(r);
         } else if t.kind == PROJ {
-            return Err(Stop::Later);
+            match self.reduce_proj(s, env, e, cheap_rec, cheap_proj)? {
+                Some(m) => self.whnf_core(s, env, m, cheap_rec, cheap_proj)?,
+                None => e,
+            }
         } else if t.kind == APP {
             let mut args: Vec<u32> = Vec::new();
             let f0 = self.rev_args(s, e, &mut args);
@@ -786,7 +1300,7 @@ impl Checker {
                 let next = self.mk_rev_app(s, inst, &args[..n - m])?;
                 self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
             } else if self.equal(s, f, f0)? {
-                let r = match self.reduce_recursor(s, env, e)? {
+                let r = match self.reduce_recursor(s, env, e, cheap_rec, cheap_proj)? {
                     Some(r) => self.whnf_core(s, env, r, cheap_rec, cheap_proj)?,
                     None => e,
                 };
@@ -862,8 +1376,22 @@ impl Checker {
         t.kind == NAT || t.kind == BIGNAT || (t.kind == CONST && t.a == self.known.nat_zero && self.terms.levels_of(s, t.b).len() == 0)
     }
 
-    /// `reduce_nat`, which isn't built: where Lean would look at the arguments, a decline.
-    fn reduce_nat(&self, s: &Store, e: u32) -> Result<Option<u32>, Stop> {
+    /// The value of an argument of `Nat`'s arithmetic after `whnf`, if it is a literal.
+    fn nat_arg(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<Vec<u32>>, Stop> {
+        let w = self.whnf(s, env, e)?;
+        if !self.is_nat_lit_ext(s, w) {
+            return Ok(None);
+        }
+        Ok(Some(self.nat_value(s, w)))
+    }
+
+    /// `check_nat_size`, by limbs: Lean counts GMP's bytes, which differ by a few.
+    fn check_nat_size(&self, limbs: usize) -> Result<(), Stop> {
+        if limbs > NAT_MAX_LIMBS { Err(Stop::Reject(reject::NAT_TOO_BIG)) } else { Ok(()) }
+    }
+
+    /// `reduce_nat`.
+    fn reduce_nat(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
         let t = self.look(s, e);
         if t.kind != APP {
             return Ok(None);
@@ -871,21 +1399,89 @@ impl Checker {
         let f = self.look(s, t.a);
         if f.kind == CONST {
             if f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0 {
-                return Err(Stop::Later);
+                let Some(v) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
+                let v = nat::add(&v, &[1]);
+                self.check_nat_size(v.len())?;
+                return Ok(Some(self.terms.nat_limbs(s, &self.levels, &v)?));
             }
-        } else if f.kind == APP {
-            let g = self.look(s, f.a);
-            if g.kind == CONST && self.terms.levels_of(s, g.b).len() == 0 {
-                let mut k = 0;
-                while k < self.nat_ops.len() {
-                    if self.nat_ops[k] == g.a {
-                        return Err(Stop::Later);
-                    }
-                    k += 1;
-                }
-            }
+            return Ok(None);
         }
-        Ok(None)
+        if f.kind != APP {
+            return Ok(None);
+        }
+        let g = self.look(s, f.a);
+        if g.kind != CONST || self.terms.levels_of(s, g.b).len() != 0 {
+            return Ok(None);
+        }
+        let mut op = NONE as usize;
+        let mut k = 0;
+        while k < self.nat_ops.len() {
+            if self.nat_ops[k] == g.a {
+                op = k;
+                break;
+            }
+            k += 1;
+        }
+        if op == NONE as usize {
+            return Ok(None);
+        }
+        let Some(x) = self.nat_arg(s, env, f.b)? else { return Ok(None) };
+        let Some(y) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
+        // The order of `NAT_OPS`.
+        if op == 7 || op == 8 {
+            let c = nat::cmp(&x, &y);
+            let holds = if op == 7 { c == 0 } else { c <= 0 };
+            let name = if holds { self.known.bool_true } else { self.known.bool_false };
+            return Ok(Some(self.const0(s, name)?));
+        }
+        let v = if op == 0 {
+            let v = nat::add(&x, &y);
+            self.check_nat_size(v.len())?;
+            v
+        } else if op == 1 {
+            nat::sub(&x, &y)
+        } else if op == 2 {
+            self.check_nat_size(x.len() + y.len())?;
+            nat::mul(&x, &y)
+        } else if op == 3 {
+            // `get_count_arg`: the exponent fits 32 bits, or Lean refuses.
+            let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
+            if k > 0xffff_ffff {
+                return Err(Stop::Reject(reject::NAT_TOO_BIG));
+            }
+            let above_one = x.len() > 1 || (x.len() == 1 && x[0] > 1);
+            if above_one && k != 0 && x.len() as u64 > NAT_MAX_LIMBS as u64 / k {
+                return Err(Stop::Reject(reject::NAT_TOO_BIG));
+            }
+            nat::pow(&x, k)
+        } else if op == 4 {
+            nat::gcd(&x, &y)
+        } else if op == 5 {
+            let (_, r) = nat::divmod(&x, &y);
+            r
+        } else if op == 6 {
+            let (q, _) = nat::divmod(&x, &y);
+            q
+        } else if op == 9 || op == 10 || op == 11 {
+            nat::bitwise((op - 9) as u32, &x, &y)
+        } else if op == 12 {
+            if x.len() == 0 {
+                x
+            } else {
+                let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
+                if k > 0xffff_ffff {
+                    return Err(Stop::Reject(reject::NAT_TOO_BIG));
+                }
+                self.check_nat_size(x.len() + (k / 32) as usize + 1)?;
+                nat::shl(&x, k)
+            }
+        } else {
+            match nat::to_u64(&y) {
+                Some(k) => nat::shr(&x, k),
+                None => Vec::new(),
+            }
+        };
+        Ok(Some(self.terms.nat_limbs(s, &self.levels, &v)?))
     }
 
     /// `whnf`.
@@ -907,7 +1503,7 @@ impl Checker {
         let mut t = e;
         loop {
             let t1 = self.whnf_core(s, env, t, false, false)?;
-            if let Some(v) = self.reduce_nat(s, t1)? {
+            if let Some(v) = self.reduce_nat(s, env, t1)? {
                 self.map_add(WHNF, e, v);
                 return Ok(v);
             }
@@ -1040,14 +1636,107 @@ impl Checker {
         self.is_def_eq(s, env, t, new_u)
     }
 
-    /// `try_eta_struct_core`, which isn't built: a constructor at the head is a decline.
-    fn try_eta_struct_core(&mut self, s: &Store, env: &Env, u: u32) -> Result<bool, Stop> {
+    /// `try_eta_struct_core`: whether `u` is `mk t.1 ... t.n`.
+    fn try_eta_struct_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
         let f = self.look(s, self.app_fn(s, u));
         if f.kind != CONST {
             return Ok(false);
         }
         let Some(d) = env.find(s, f.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
-        if s.decls[d].kind == DeclKind::Ctor { Err(Stop::Later) } else { Ok(false) }
+        if s.decls[d].kind != DeclKind::Ctor {
+            return Ok(false);
+        }
+        let more = s.decls[d].more as usize;
+        let induct = s.lists[more];
+        let nparams = s.lists[more + 2] as usize;
+        let nfields = s.lists[more + 3] as usize;
+        let Some(i) = env.find(s, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if !is_structure(s, i) {
+            return Ok(false);
+        }
+        let t_type = self.infer_type_core(s, env, t, true)?;
+        let mut u_type = self.infer_type_core(s, env, u, true)?;
+        if !self.is_def_eq(s, env, t_type, u_type)? {
+            return Ok(false);
+        }
+        let mut t = t;
+        let mut u = u;
+        let mut u_args: Vec<u32> = Vec::new();
+        self.args_of(s, u, &mut u_args);
+        if u_args.len() < nparams + nfields {
+            loop {
+                let pi = self.look(s, u_type);
+                if pi.kind != PI {
+                    break;
+                }
+                let x = self.local(s, pi.c, pi.a, NONE, pi.info())?;
+                u_type = self.terms.instantiate1(s, &mut self.levels, pi.b, x)?;
+                t = self.terms.app(s, &self.levels, t, x)?;
+                u = self.terms.app(s, &self.levels, u, x)?;
+            }
+            u_args.truncate(0);
+            self.args_of(s, u, &mut u_args);
+        }
+        let mut k = nparams;
+        while k < u_args.len() {
+            let field = self.terms.proj(s, &self.levels, induct, (k - nparams) as u32, t)?;
+            if !self.is_def_eq(s, env, field, u_args[k])? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        Ok(true)
+    }
+
+    /// `lazy_delta_proj_reduction`.
+    fn lazy_delta_proj_reduction(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32, structure: u32, idx: u32) -> Result<bool, Stop> {
+        loop {
+            let r = self.lazy_delta_reduction_step(s, env, t_n, u_n)?;
+            if r == EQUAL {
+                return Ok(true);
+            }
+            if r != CONTINUE {
+                if let Some(t) = self.reduce_proj_core(s, env, *t_n, structure, idx)? {
+                    if let Some(u) = self.reduce_proj_core(s, env, *u_n, structure, idx)? {
+                        return self.is_def_eq_core(s, env, t, u);
+                    }
+                }
+                return self.is_def_eq_core(s, env, *t_n, *u_n);
+            }
+        }
+    }
+
+    /// `is_nat_succ`: what `e` is the successor of.
+    fn nat_pred(&mut self, s: &Store, e: u32) -> Result<Option<u32>, Stop> {
+        let t = self.look(s, e);
+        if t.kind == NAT || t.kind == BIGNAT {
+            let v = self.nat_value(s, e);
+            if v.len() != 0 {
+                return Ok(Some(self.terms.nat_limbs(s, &self.levels, &nat::sub(&v, &[1]))?));
+            }
+        }
+        if t.kind == APP {
+            let f = self.look(s, t.a);
+            if f.kind == CONST && f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0 {
+                return Ok(Some(t.b));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `is_def_eq_offset`.
+    fn is_def_eq_offset(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<u32, Stop> {
+        let zero = |c: &Checker, e: u32| -> bool {
+            let x = c.look(s, e);
+            (x.kind == NAT && x.a == 0 && x.b == 0)
+                || (x.kind == CONST && x.a == c.known.nat_zero && c.terms.levels_of(s, x.b).len() == 0)
+        };
+        if zero(self, t) && zero(self, u) {
+            return Ok(TRUE);
+        }
+        let Some(pt) = self.nat_pred(s, t)? else { return Ok(UNDEF) };
+        let Some(pu) = self.nat_pred(s, u)? else { return Ok(UNDEF) };
+        Ok(if self.is_def_eq_core(s, env, pt, pu)? { TRUE } else { FALSE })
     }
 
     /// `is_def_eq_app`.
@@ -1157,30 +1846,20 @@ impl Checker {
         Ok(if r == TRUE { EQUAL } else if r == FALSE { DIFF } else { CONTINUE })
     }
 
-    /// Whether Lean's `is_nat_zero` or `is_nat_succ` holds: `Nat.zero`, a literal, or
-    /// `Nat.succ _`.
-    fn is_offset_term(&self, s: &Store, e: u32) -> bool {
-        if self.is_nat_lit_ext(s, e) {
-            return true;
-        }
-        let t = self.look(s, e);
-        if t.kind == APP {
-            let f = self.look(s, t.a);
-            return f.kind == CONST && f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0;
-        }
-        false
-    }
-
     /// `lazy_delta_reduction`.
     fn lazy_delta_reduction(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
         loop {
-            // `is_def_eq_offset`, which isn't built, answers only when both are such terms.
-            if self.is_offset_term(s, *t_n) && self.is_offset_term(s, *u_n) {
-                return Err(Stop::Later);
+            let r = self.is_def_eq_offset(s, env, *t_n, *u_n)?;
+            if r != UNDEF {
+                return Ok(r);
             }
             if (!self.look(s, *t_n).has_fvar() && !self.look(s, *u_n).has_fvar()) || self.eager {
-                self.reduce_nat(s, *t_n)?;
-                self.reduce_nat(s, *u_n)?;
+                if let Some(v) = self.reduce_nat(s, env, *t_n)? {
+                    return Ok(if self.is_def_eq_core(s, env, v, *u_n)? { TRUE } else { FALSE });
+                }
+                if let Some(v) = self.reduce_nat(s, env, *u_n)? {
+                    return Ok(if self.is_def_eq_core(s, env, *t_n, v)? { TRUE } else { FALSE });
+                }
             }
             let r = self.lazy_delta_reduction_step(s, env, t_n, u_n)?;
             if r == UNKNOWN {
@@ -1199,6 +1878,9 @@ impl Checker {
     fn is_def_eq_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
         self.down()?;
         let r = self.is_def_eq_core_at(s, env, t, u)?;
+        if self.trace && !r {
+            eprintln!("differ at depth {}:\n    {}\n    {}", self.depth, self.show(s, t, 7), self.show(s, u, 7));
+        }
         self.depth -= 1;
         Ok(r)
     }
@@ -1238,8 +1920,12 @@ impl Checker {
         if a.kind == FVAR && b.kind == FVAR && a.a == b.a {
             return Ok(true);
         }
-        if a.kind == PROJ && b.kind == PROJ {
-            return Err(Stop::Later);
+        if a.kind == PROJ && b.kind == PROJ && a.a == b.a && a.b == b.b {
+            let mut t_c = a.c;
+            let mut u_c = b.c;
+            if self.lazy_delta_proj_reduction(s, env, &mut t_c, &mut u_c, a.a, a.b)? {
+                return Ok(true);
+            }
         }
         let t_nn = self.whnf_core(s, env, t_n, false, false)?;
         let u_nn = self.whnf_core(s, env, u_n, false, false)?;
@@ -1252,24 +1938,38 @@ impl Checker {
         if self.try_eta_expansion_core(s, env, t_n, u_n)? || self.try_eta_expansion_core(s, env, u_n, t_n)? {
             return Ok(true);
         }
-        if self.try_eta_struct_core(s, env, u_n)? || self.try_eta_struct_core(s, env, t_n)? {
+        if self.try_eta_struct_core(s, env, t_n, u_n)? || self.try_eta_struct_core(s, env, u_n, t_n)? {
             return Ok(true);
         }
-        if a.kind == STR || b.kind == STR {
-            return Err(Stop::Later);
+        // `try_string_lit_expansion`, one way and the other.
+        let mut k = 0;
+        while k < 2 {
+            let (x, y) = if k == 0 { (t_n, u_n) } else { (u_n, t_n) };
+            let yy = self.look(s, y);
+            if self.look(s, x).kind == STR && yy.kind == APP && self.is_const(s, yy.a, self.known.string_of_list) {
+                let list = self.string_lit_to_constructor(s, x)?;
+                let w = self.whnf(s, env, list)?;
+                return self.is_def_eq_core(s, env, w, y);
+            }
+            k += 1;
         }
-        // `is_def_eq_unit_like`, which isn't built: an inductive type at the head is a decline.
+        // `is_def_eq_unit_like`.
         let ty = self.infer_type_core(s, env, t_n, true)?;
         let t_type = self.whnf(s, env, ty)?;
         let head = self.look(s, self.app_fn(s, t_type));
-        if head.kind == CONST {
-            if let Some(d) = env.find(s, head.a) {
-                if s.decls[d].kind == DeclKind::Induct {
-                    return Err(Stop::Later);
-                }
-            }
+        if head.kind != CONST {
+            return Ok(false);
         }
-        Ok(false)
+        let Some(d) = env.find(s, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if !is_structure(s, d) {
+            return Ok(false);
+        }
+        let Some(c) = env.find(s, induct_ctors(s, d)[0]) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.lists[s.decls[c].more as usize + 3] != 0 {
+            return Ok(false);
+        }
+        let u_type = self.infer_type_core(s, env, u_n, true)?;
+        self.is_def_eq_core(s, env, t_type, u_type)
     }
 
     /// `is_def_eq`.

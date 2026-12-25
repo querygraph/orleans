@@ -1,0 +1,323 @@
+//! Natural numbers of any size, for the literals that Lean's kernel computes with
+//! (`reduce_nat` in `type_checker.cpp`, over GMP there).
+//!
+//! A number is its 32-bit limbs, the lowest first, with no zero limb at the top: zero has none.
+//! The algorithms are the schoolbook ones. Division by more than one limb goes bit by bit, which
+//! is slow and right; the den has no `num-bigint` yet (UPSTREAM.md).
+
+pub fn trim(v: &mut Vec<u32>) {
+    while v.len() > 0 && v[v.len() - 1] == 0 {
+        v.truncate(v.len() - 1);
+    }
+}
+
+pub fn from_u64(x: u64) -> Vec<u32> {
+    let mut v = Vec::new();
+    let low = (x & 0xffff_ffff) as u32;
+    let high = (x >> 32) as u32;
+    v.push(low);
+    v.push(high);
+    trim(&mut v);
+    v
+}
+
+pub fn to_u64(a: &[u32]) -> Option<u64> {
+    if a.len() > 2 {
+        return None;
+    }
+    let low = if a.len() > 0 { a[0] as u64 } else { 0 };
+    let high = if a.len() > 1 { a[1] as u64 } else { 0 };
+    Some((high << 32) | low)
+}
+
+/// From decimal digits, which the caller has checked to be digits.
+pub fn from_decimal(digits: &[u8]) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < digits.len() {
+        let mut carry = (digits[k] - b'0') as u64;
+        let mut i = 0;
+        while i < v.len() {
+            let x = v[i] as u64 * 10 + carry;
+            v[i] = (x & 0xffff_ffff) as u32;
+            carry = x >> 32;
+            i += 1;
+        }
+        if carry != 0 {
+            v.push(carry as u32);
+        }
+        k += 1;
+    }
+    v
+}
+
+/// Below 0 if `a < b`, 0 if they are one number, above 0 otherwise.
+pub fn cmp(a: &[u32], b: &[u32]) -> i32 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 };
+    }
+    let mut k = a.len();
+    while k > 0 {
+        k -= 1;
+        if a[k] != b[k] {
+            return if a[k] < b[k] { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+pub fn add(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut v: Vec<u32> = Vec::new();
+    let mut carry = 0u64;
+    let mut k = 0;
+    while k < n {
+        let x = if k < a.len() { a[k] as u64 } else { 0 };
+        let y = if k < b.len() { b[k] as u64 } else { 0 };
+        let sum = x + y + carry;
+        v.push((sum & 0xffff_ffff) as u32);
+        carry = sum >> 32;
+        k += 1;
+    }
+    if carry != 0 {
+        v.push(carry as u32);
+    }
+    v
+}
+
+/// `a - b`, or zero if `b` is the larger, as `Nat.sub`.
+pub fn sub(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    if cmp(a, b) <= 0 {
+        return v;
+    }
+    let mut borrow = 0u64;
+    let mut k = 0;
+    while k < a.len() {
+        let x = a[k] as u64;
+        let y = if k < b.len() { b[k] as u64 } else { 0 } + borrow;
+        if x >= y {
+            v.push((x - y) as u32);
+            borrow = 0;
+        } else {
+            v.push((x + (1u64 << 32) - y) as u32);
+            borrow = 1;
+        }
+        k += 1;
+    }
+    trim(&mut v);
+    v
+}
+
+pub fn mul(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    if a.len() == 0 || b.len() == 0 {
+        return v;
+    }
+    v.resize(a.len() + b.len(), 0);
+    let mut i = 0;
+    while i < a.len() {
+        let mut carry = 0u64;
+        let x = a[i] as u64;
+        let mut j = 0;
+        while j < b.len() {
+            let t = x * b[j] as u64 + v[i + j] as u64 + carry;
+            v[i + j] = (t & 0xffff_ffff) as u32;
+            carry = t >> 32;
+            j += 1;
+        }
+        v[i + b.len()] = carry as u32;
+        i += 1;
+    }
+    trim(&mut v);
+    v
+}
+
+pub fn bits(a: &[u32]) -> u64 {
+    if a.len() == 0 {
+        return 0;
+    }
+    let mut top = a[a.len() - 1];
+    let mut n = 0u64;
+    while top != 0 {
+        top = top >> 1;
+        n += 1;
+    }
+    (a.len() as u64 - 1) * 32 + n
+}
+
+fn bit(a: &[u32], i: u64) -> bool {
+    let limb = (i / 32) as usize;
+    limb < a.len() && (a[limb] >> (i % 32) as u32) & 1 != 0
+}
+
+pub fn shl(a: &[u32], count: u64) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    if a.len() == 0 {
+        return v;
+    }
+    let limbs = (count / 32) as usize;
+    let by = (count % 32) as u32;
+    v.resize(limbs, 0);
+    let mut carry = 0u32;
+    let mut k = 0;
+    while k < a.len() {
+        if by == 0 {
+            v.push(a[k]);
+        } else {
+            v.push((a[k] << by) | carry);
+            carry = a[k] >> (32 - by);
+        }
+        k += 1;
+    }
+    if carry != 0 {
+        v.push(carry);
+    }
+    v
+}
+
+pub fn shr(a: &[u32], count: u64) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    let limbs = count / 32;
+    if limbs >= a.len() as u64 {
+        return v;
+    }
+    let limbs = limbs as usize;
+    let by = (count % 32) as u32;
+    let mut k = limbs;
+    while k < a.len() {
+        if by == 0 {
+            v.push(a[k]);
+        } else {
+            let high = if k + 1 < a.len() { a[k + 1] << (32 - by) } else { 0 };
+            v.push((a[k] >> by) | high);
+        }
+        k += 1;
+    }
+    trim(&mut v);
+    v
+}
+
+/// The quotient and the remainder; by zero they are zero and `a`, as `Nat.div` and `Nat.mod`.
+pub fn divmod(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut q: Vec<u32> = Vec::new();
+    let mut r: Vec<u32> = Vec::new();
+    if b.len() == 0 || cmp(a, b) < 0 {
+        r.extend_from_slice(a);
+        return (q, r);
+    }
+    if b.len() == 1 {
+        let d = b[0] as u64;
+        q.resize(a.len(), 0);
+        let mut rem = 0u64;
+        let mut k = a.len();
+        while k > 0 {
+            k -= 1;
+            let x = (rem << 32) | a[k] as u64;
+            q[k] = (x / d) as u32;
+            rem = x % d;
+        }
+        trim(&mut q);
+        if rem != 0 {
+            r.push(rem as u32);
+        }
+        return (q, r);
+    }
+    q.resize(a.len(), 0);
+    let mut i = bits(a);
+    while i > 0 {
+        i -= 1;
+        r = shl(&r, 1);
+        if bit(a, i) {
+            if r.len() == 0 {
+                r.push(1);
+            } else {
+                r[0] |= 1;
+            }
+        }
+        if cmp(&r, b) >= 0 {
+            r = sub(&r, b);
+            q[(i / 32) as usize] |= 1u32 << (i % 32) as u32;
+        }
+    }
+    trim(&mut q);
+    (q, r)
+}
+
+pub fn gcd(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut x: Vec<u32> = Vec::new();
+    x.extend_from_slice(a);
+    let mut y: Vec<u32> = Vec::new();
+    y.extend_from_slice(b);
+    while y.len() != 0 {
+        let (_, r) = divmod(&x, &y);
+        x = y;
+        y = r;
+    }
+    x
+}
+
+/// `a` to the power `e`. The caller bounds the result's size.
+pub fn pow(a: &[u32], e: u64) -> Vec<u32> {
+    let mut result = from_u64(1);
+    let mut base: Vec<u32> = Vec::new();
+    base.extend_from_slice(a);
+    let mut e = e;
+    while e != 0 {
+        if e & 1 != 0 {
+            result = mul(&result, &base);
+        }
+        e = e >> 1;
+        if e != 0 {
+            base = mul(&base, &base);
+        }
+    }
+    result
+}
+
+/// `op`: 0 and, 1 or, 2 exclusive or.
+pub fn bitwise(op: u32, a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut v: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < n {
+        let x = if k < a.len() { a[k] } else { 0 };
+        let y = if k < b.len() { b[k] } else { 0 };
+        v.push(if op == 0 { x & y } else if op == 1 { x | y } else { x ^ y });
+        k += 1;
+    }
+    trim(&mut v);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add, bits, bitwise, cmp, divmod, from_decimal, from_u64, gcd, mul, pow, shl, shr, sub, to_u64};
+
+    #[test]
+    fn computes_as_arithmetic_does() {
+        let two64 = from_decimal(b"18446744073709551616");
+        assert!(two64.len() == 3 && two64[0] == 0 && two64[1] == 0 && two64[2] == 1);
+        assert!(cmp(&pow(&from_u64(2), 64), &two64) == 0 && bits(&two64) == 65);
+        assert!(cmp(&add(&from_u64(0xffff_ffff_ffff_ffff), &from_u64(1)), &two64) == 0);
+        assert!(to_u64(&sub(&two64, &from_u64(1))) == Some(0xffff_ffff_ffff_ffff));
+        assert!(sub(&from_u64(3), &two64).len() == 0 && to_u64(&two64) == None);
+        let big = from_decimal(b"340282366920938463463374607431768211456");
+        assert!(cmp(&mul(&two64, &two64), &big) == 0 && cmp(&shl(&two64, 64), &big) == 0);
+        assert!(cmp(&shr(&big, 64), &two64) == 0 && shr(&big, 200).len() == 0);
+        let (q, r) = divmod(&add(&big, &from_u64(7)), &two64);
+        assert!(cmp(&q, &two64) == 0 && to_u64(&r) == Some(7));
+        let (q, r) = divmod(&from_decimal(b"1000000000000000000000"), &from_u64(1000));
+        assert!(cmp(&q, &from_decimal(b"1000000000000000000")) == 0 && r.len() == 0);
+        let (q, r) = divmod(&from_u64(5), &from_u64(0));
+        assert!(q.len() == 0 && to_u64(&r) == Some(5));
+        let m = from_decimal(b"36893488147419103231");
+        let (q, r) = divmod(&mul(&m, &m), &m);
+        assert!(cmp(&q, &m) == 0 && r.len() == 0);
+        assert!(to_u64(&gcd(&mul(&two64, &from_u64(12)), &mul(&two64, &from_u64(18)))).is_none());
+        assert!(cmp(&gcd(&mul(&two64, &from_u64(12)), &mul(&two64, &from_u64(18))), &mul(&two64, &from_u64(6))) == 0);
+        assert!(to_u64(&bitwise(0, &from_u64(12), &from_u64(10))) == Some(8));
+        assert!(to_u64(&bitwise(1, &from_u64(12), &from_u64(10))) == Some(14));
+        assert!(to_u64(&bitwise(2, &from_u64(12), &from_u64(10))) == Some(6) && bitwise(2, &big, &big).len() == 0);
+    }
+}

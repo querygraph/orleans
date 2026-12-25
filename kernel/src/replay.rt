@@ -13,6 +13,8 @@ use crate::level::Stop;
 use orleans_term::decl::{PARTIAL, UNSAFE};
 use orleans_term::{DeclKind, Store};
 
+const NONE: usize = 0xffff_ffff_ffff;
+
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Outcome {
     /// Lean's kernel takes every constant that is replayed.
@@ -31,17 +33,8 @@ struct Frame {
     end: usize,
 }
 
-/// `getUsedConstantsAsSet` for a plain declaration: the constants of its type and its value, as
-/// declarations of the store, each once.
-fn used(store: &Store, d: usize, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) {
-    let decl = store.decls[d];
-    let stamp = d as u32 + 1;
-    work.truncate(0);
-    work.push(decl.ty);
-    let valued = decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque;
-    if valued {
-        work.push(decl.value);
-    }
+/// The constants of the terms in `work`, as declarations of the store, each once for `stamp`.
+fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) {
     while work.len() > 0 {
         let e = work[work.len() - 1];
         work.truncate(work.len() - 1);
@@ -71,8 +64,81 @@ fn used(store: &Store, d: usize, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps:
     }
 }
 
-pub fn replay(store: &Store) -> Result<Outcome, Stop> {
+fn is_plain(kind: DeclKind) -> bool {
+    kind == DeclKind::Axiom || kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque
+}
+
+/// The declarations of `d`'s record: itself if it is plain, and otherwise its whole block, which
+/// the reader wrote one after another.
+fn unit(store: &Store, d: usize) -> (usize, usize) {
+    if is_plain(store.decls[d].kind) {
+        return (d, d + 1);
+    }
+    let block = store.decls[d].block;
+    let mut from = d;
+    while from > 0 && store.decls[from - 1].block == block && !is_plain(store.decls[from - 1].kind) {
+        from -= 1;
+    }
+    let mut to = d + 1;
+    while to < store.decls.len() && store.decls[to].block == block && !is_plain(store.decls[to].kind) {
+        to += 1;
+    }
+    (from, to)
+}
+
+/// Takes a unit off `remaining` and pushes it with what it uses: `getUsedConstantsAsSet`, and
+/// for a quotient `Eq`, which Lean replays first.
+fn enter(
+    store: &Store,
+    d: usize,
+    todo: &mut Vec<u8>,
+    seen: &mut Vec<u32>,
+    work: &mut Vec<u32>,
+    deps: &mut Vec<u32>,
+    stack: &mut Vec<Frame>,
+    eq: u32,
+) {
+    let (from, to) = unit(store, d);
+    let start = deps.len();
+    work.truncate(0);
+    let mut k = from;
+    while k < to {
+        todo[k] = 0;
+        let decl = store.decls[k];
+        // A recursor's type and rules are made by Lean from the types and the constructors.
+        if decl.kind != DeclKind::Rec {
+            work.push(decl.ty);
+        }
+        if decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque {
+            work.push(decl.value);
+        }
+        if decl.kind == DeclKind::Quot && eq != 0 {
+            deps.push(eq - 1);
+        }
+        k += 1;
+    }
+    used(store, from as u32 + 1, seen, work, deps);
+    stack.push(Frame { decl: from, start, end: deps.len() });
+}
+
+fn find_eq(store: &Store) -> u32 {
+    let mut k = 1;
+    while k < store.names.nodes.len() {
+        let node = store.names.nodes[k];
+        if node.pre == 0 && !node.is_number() {
+            let (start, end) = node.text();
+            if store.text[start..end] == *b"Eq" {
+                return store.decl_of[k];
+            }
+        }
+        k += 1;
+    }
+    0
+}
+
+pub fn replay(store: &Store, trace: bool) -> Result<Outcome, Stop> {
     let mut checker = Checker::new(store)?;
+    checker.trace = trace;
     let mut env = Env::new(store);
     let n = store.decls.len();
     // `remaining`.
@@ -86,17 +152,17 @@ pub fn replay(store: &Store) -> Result<Outcome, Stop> {
         }
         d += 1;
     }
+    let eq = find_eq(store);
     let mut seen: Vec<u32> = Vec::zeroed(store.nodes.len());
     let mut work: Vec<u32> = Vec::new();
     let mut deps: Vec<u32> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
+    // Whether a block was taken as the file gives it, unchecked.
+    let mut given = NONE;
     let mut root = 0;
     while root < n {
         if todo[root] != 0 {
-            todo[root] = 0;
-            let start = deps.len();
-            used(store, root, &mut seen, &mut work, &mut deps);
-            stack.push(Frame { decl: root, start, end: deps.len() });
+            enter(store, root, &mut todo, &mut seen, &mut work, &mut deps, &mut stack, eq);
         }
         while stack.len() > 0 {
             let top = stack.len() - 1;
@@ -105,10 +171,7 @@ pub fn replay(store: &Store) -> Result<Outcome, Stop> {
                 stack[top].start += 1;
                 let next = deps[frame.start] as usize;
                 if todo[next] != 0 {
-                    todo[next] = 0;
-                    let start = deps.len();
-                    used(store, next, &mut seen, &mut work, &mut deps);
-                    stack.push(Frame { decl: next, start, end: deps.len() });
+                    enter(store, next, &mut todo, &mut seen, &mut work, &mut deps, &mut stack, eq);
                 }
                 continue;
             }
@@ -116,18 +179,38 @@ pub fn replay(store: &Store) -> Result<Outcome, Stop> {
             if top == 0 {
                 deps.truncate(0);
             }
-            let kind = store.decls[frame.decl].kind;
-            let plain = kind == DeclKind::Axiom || kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque;
-            if !plain {
-                return Ok(Outcome::Declined(frame.decl, Stop::Later));
+            if !is_plain(store.decls[frame.decl].kind) {
+                // Not built: `add_inductive` and `add_quot`. The block goes in as the file has it.
+                let (from, to) = unit(store, frame.decl);
+                let mut k = from;
+                while k < to {
+                    env.added[k] = 1;
+                    if store.decls[k].kind == DeclKind::Quot {
+                        env.quot = true;
+                    }
+                    k += 1;
+                }
+                if given == NONE {
+                    given = frame.decl;
+                }
+                continue;
             }
             match checker.check_plain(store, &env, frame.decl) {
                 Ok(()) => env.added[frame.decl] = 1,
-                Err(Stop::Reject(why)) => return Ok(Outcome::Rejected(frame.decl, why)),
+                Err(Stop::Reject(why)) => {
+                    // With an unchecked block before it, a rejection isn't Lean's yet either.
+                    if given != NONE {
+                        return Ok(Outcome::Declined(frame.decl, Stop::Reject(why)));
+                    }
+                    return Ok(Outcome::Rejected(frame.decl, why));
+                }
                 Err(stop) => return Ok(Outcome::Declined(frame.decl, stop)),
             }
         }
         root += 1;
+    }
+    if given != NONE {
+        return Ok(Outcome::Declined(given, Stop::Given));
     }
     Ok(Outcome::Accepted)
 }

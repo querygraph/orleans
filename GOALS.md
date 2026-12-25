@@ -288,13 +288,20 @@ record and a name number above 32 bits.
   thread and 1.5 GB.
 - **Levels with identity** (`kernel/src/level.rt`): objects over classes of
   content; the review's case holds in both directions in a unit test.
-- **K0 begun** (`kernel/src/term.rt`, `check.rt`, `replay.rt`; `orleans check
-  FILE`): terms as objects, Lean 4.37's type checker function by function
-  with its five tables and two sets, and replay by dependencies. It gives
-  Lean's verdict on the 14 oracle cases that need no inductive type, literal
-  or projection, the eight level cases among them, and declines the rest.
-  Next: inductive types and recursors (`inductive.cpp`), projections, the
-  quotient, literals and `Nat`'s arithmetic, unsafe and partial definitions.
+- **K0** (`kernel/src/term.rt`, `check.rt`, `nat.rt`, `replay.rt`; `orleans
+  check FILE`; `ORLEANS_TRACE=1` says why a declaration is rejected): terms as
+  objects, Lean 4.37's type checker function by function with its five tables
+  and two sets, projections, recursor and quotient reduction, eta for
+  structures, literals with numbers of any size, and replay by dependencies.
+  - Oracle cases: Lean's verdict on the 14 without an inductive type, and on
+    the other four well-formed ones the answer Lean gives, reported as a
+    decline because the block isn't checked yet.
+  - **`Lean.ndjson`: all 172,612 plain declarations pass, in 85.6 s on one
+    thread and 644 MB** (one run, bench container). Lean's checker takes 234 s
+    there for everything, slean 68 s on one thread, Gruszka 14 s.
+  - Not built: `add_inductive` (checking a block and making its recursors,
+    `inductive.cpp`), `add_quot`, unsafe and partial definitions; so no file
+    with an inductive type is called accepted yet. Then threads.
 - **LeanOx compared** (`reviews/2026-12-25-leanox.md`): its build here differs
   from Lean 4.37 on 8 of the 19 oracle cases.
 - Reader, after the review: a `let`'s name is resolved, `decl_of` covers every
