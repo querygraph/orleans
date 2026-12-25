@@ -25,7 +25,7 @@ install() {
     docker exec "$box" "$lean/lean" --version
 }
 
-# Prints one line a case: name, digest, exit code, stage, message, and Orleans's reader's exit code.
+# Prints one line a case: name, digest, exit code, stage, message, and Orleans's exit code (0 accepts, 1 rejects, 2 can't say).
 ask() {
     tar -C "$root/tests" -cf - oracle | docker exec -i "$box" sh -c 'rm -rf /tmp/oracle && tar -xf - -C /tmp'
     docker exec "$box" sh -c "
@@ -40,7 +40,7 @@ ask() {
             *accepts*) stage=none ;;
             *) stage=parse ;;
             esac
-            /work/bin/orleans stat \$f 1 >/dev/null 2>&1 && ours=0 || ours=\$?
+            /work/bin/orleans check \$f 1 >/dev/null 2>&1 && ours=0 || ours=\$?
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' \"\${f%.ndjson}\" \"\$(sha256sum \$f | cut -c1-16)\" \$code \$stage \"\$text\" \$ours
         done"
 }
@@ -54,7 +54,7 @@ record)
 check)
     ask > /tmp/orleans-oracle.$$
     cut -f1-5 /tmp/orleans-oracle.$$ | diff "$cases/expected.tsv" - && echo "Lean says what expected.tsv says."
-    echo "case, Lean's exit code, stage, Orleans's reader's exit code:"
+    echo "case, Lean's exit code, stage, Orleans's exit code (0 accepts, 1 rejects, 2 can't say):"
     grep -v '^#' /tmp/orleans-oracle.$$ | cut -f1,3,4,6
     rm -f /tmp/orleans-oracle.$$
     ;;

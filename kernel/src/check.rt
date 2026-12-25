@@ -1,0 +1,1334 @@
+//! The type checker, function by function after `src/kernel/type_checker.cpp` and the plain
+//! declarations of `environment.cpp` of Lean 4.37.0.
+//!
+//! This is K0 (DESIGN.md, section 6): it does what Lean does in the order Lean does it, with
+//! Lean's five tables and two sets, which live for one declaration. It isn't meant to be fast.
+//!
+//! Not built yet, and answered with `Stop::Later`, a decline: literals, projections, recursors,
+//! quotients, eta for structures, and `Nat`'s arithmetic. A declaration that needs none of
+//! them gets Lean's verdict.
+
+use crate::level::{Levels, Stop};
+use crate::term::{Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, PARTIAL, UNSAFE};
+use orleans_term::{DeclKind, Store};
+
+/// Why Lean rejects, in `Stop::Reject`.
+pub mod reject {
+    pub const LOOSE: u32 = 1;
+    pub const UNKNOWN_CONSTANT: u32 = 2;
+    pub const LEVEL_COUNT: u32 = 3;
+    pub const USES_UNSAFE: u32 = 4;
+    pub const USES_PARTIAL: u32 = 5;
+    pub const UNDEF_PARAM: u32 = 6;
+    pub const TYPE_EXPECTED: u32 = 7;
+    pub const FUNCTION_EXPECTED: u32 = 8;
+    pub const APP_MISMATCH: u32 = 9;
+    pub const LET_MISMATCH: u32 = 10;
+    pub const DEF_MISMATCH: u32 = 11;
+    pub const NOT_PROP: u32 = 12;
+    pub const DECLARED: u32 = 13;
+    pub const DUPLICATE_PARAM: u32 = 14;
+    pub const UNKNOWN_FVAR: u32 = 15;
+    pub const HAS_FVAR: u32 = 16;
+}
+
+/// How deep the checker's functions call each other before the file is declined. Lean goes by
+/// what is left of its stack.
+const DEPTH: u32 = 2500;
+const NONE: u32 = 0xffff_ffff;
+
+const UNSAFE_MODE: u32 = 0;
+const PARTIAL_MODE: u32 = 1;
+const SAFE_MODE: u32 = 2;
+
+const FALSE: u32 = 0;
+const TRUE: u32 = 1;
+const UNDEF: u32 = 2;
+
+const CONTINUE: u32 = 0;
+const UNKNOWN: u32 = 1;
+const EQUAL: u32 = 2;
+const DIFF: u32 = 3;
+
+/// Which declarations are in the environment.
+#[derive(Drop)]
+pub struct Env {
+    /// For each declaration of the store, 1 once it was added.
+    pub added: Vec<u8>,
+}
+
+impl Env {
+    pub fn new(store: &Store) -> Env {
+        Env { added: Vec::zeroed(store.decls.len()) }
+    }
+
+    /// `environment::find`.
+    pub fn find(&self, store: &Store, name: u32) -> Option<usize> {
+        let d = store.decl_of[name as usize];
+        if d != 0 && self.added[(d - 1) as usize] != 0 { Some((d - 1) as usize) } else { None }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Local {
+    ty: u32,
+    /// `NONE` unless it came from a `let`.
+    value: u32,
+    name: u32,
+    info: u32,
+}
+
+/// A table from terms to terms, or a set of pairs of terms, with Lean's `==` on the keys.
+#[derive(Drop)]
+struct Table {
+    /// Entries plus one, 0 for an empty slot. A power of two long, at most half in use.
+    slots: Vec<u32>,
+    used: Vec<u32>,
+    left: Vec<u32>,
+    right: Vec<u32>,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table { slots: Vec::zeroed(1 << 10), used: Vec::new(), left: Vec::new(), right: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        let mut k = 0;
+        while k < self.used.len() {
+            self.slots[self.used[k] as usize] = 0;
+            k += 1;
+        }
+        self.used.truncate(0);
+        self.left.truncate(0);
+        self.right.truncate(0);
+    }
+
+    fn add(&mut self, hash: u32, hashes: &[u32], left: u32, right: u32) {
+        if (self.left.len() + 1) * 2 > self.slots.len() {
+            let size = self.slots.len() * 2;
+            let mut slots: Vec<u32> = Vec::zeroed(size);
+            self.used.truncate(0);
+            let mut k = 0;
+            while k < self.left.len() {
+                let mut slot = hashes[k] as usize & (size - 1);
+                while slots[slot] != 0 {
+                    slot = (slot + 1) & (size - 1);
+                }
+                slots[slot] = k as u32 + 1;
+                self.used.push(slot as u32);
+                k += 1;
+            }
+            self.slots = slots;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        while self.slots[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.left.push(left);
+        self.right.push(right);
+        self.slots[slot] = self.left.len() as u32;
+        self.used.push(slot as u32);
+    }
+}
+
+/// The names that Lean's kernel knows, as ids of the store, or `NONE` if the file has no such
+/// name: then no term names it.
+#[derive(Clone, Copy, Drop)]
+struct Known {
+    bool_true: u32,
+    eager_reduce: u32,
+    nat_zero: u32,
+    nat_succ: u32,
+    string_of_list: u32,
+}
+
+fn find_name(store: &Store, parts: &[&[u8]]) -> u32 {
+    let mut pre = 0u32;
+    let mut p = 0;
+    while p < parts.len() {
+        let mut found = NONE;
+        let mut k = 1;
+        while k < store.names.nodes.len() {
+            let node = store.names.nodes[k];
+            if node.pre == pre && !node.is_number() {
+                let (start, end) = node.text();
+                if store.text[start..end] == *parts[p] {
+                    found = k as u32;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if found == NONE {
+            return NONE;
+        }
+        pre = found;
+        p += 1;
+    }
+    pre
+}
+
+const NAT_OPS: [&[u8]; 14] = [
+    b"add", b"sub", b"mul", b"pow", b"gcd", b"mod", b"div", b"beq", b"ble", b"land", b"lor", b"xor", b"shiftLeft",
+    b"shiftRight",
+];
+
+fn is_lit(kind: u32) -> bool {
+    kind == NAT || kind == BIGNAT || kind == STR
+}
+
+/// `constant_info::get_hints`: only a definition has other than opaque.
+fn hint_of(s: &Store, d: usize) -> u32 {
+    if s.decls[d].kind == DeclKind::Def { s.decls[d].hint } else { HINT_OPAQUE }
+}
+
+fn is_regular(hint: u32) -> bool {
+    hint != HINT_OPAQUE && hint != HINT_ABBREV
+}
+
+#[derive(Drop)]
+pub struct Checker {
+    pub levels: Levels,
+    pub terms: Terms,
+    /// `m_infer_type[0]`, `m_infer_type[1]`, `m_whnf_core`, `m_whnf`, `m_unfold`.
+    maps: Vec<Table>,
+    map_hashes: Vec<Vec<u32>>,
+    /// `m_success`, `m_failure`.
+    pairs: Vec<Table>,
+    pair_hashes: Vec<Vec<u32>>,
+    locals: Vec<Local>,
+    /// `m_definition_safety`.
+    safety: u32,
+    /// `m_lparams`.
+    params: Vec<u32>,
+    /// `m_eager_reduce`.
+    eager: bool,
+    depth: u32,
+    known: Known,
+    nat_ops: Vec<u32>,
+    dont_care: u32,
+}
+
+const INFER: usize = 0;
+const INFER_ONLY: usize = 1;
+const WHNF_CORE: usize = 2;
+const WHNF: usize = 3;
+const UNFOLD: usize = 4;
+const SUCCESS: usize = 0;
+const FAILURE: usize = 1;
+
+impl Checker {
+    pub fn new(store: &Store) -> Result<Checker, Stop> {
+        let levels = Levels::new(store)?;
+        let terms = Terms::new(store, &levels);
+        let mut maps = Vec::new();
+        let mut map_hashes = Vec::new();
+        let mut k = 0;
+        while k < 5 {
+            maps.push(Table::new());
+            map_hashes.push(Vec::new());
+            k += 1;
+        }
+        let mut pairs = Vec::new();
+        let mut pair_hashes = Vec::new();
+        k = 0;
+        while k < 2 {
+            pairs.push(Table::new());
+            pair_hashes.push(Vec::new());
+            k += 1;
+        }
+        let mut nat_ops = Vec::new();
+        k = 0;
+        while k < NAT_OPS.len() {
+            nat_ops.push(find_name(store, &[b"Nat", NAT_OPS[k]]));
+            k += 1;
+        }
+        Ok(Checker {
+            levels,
+            terms,
+            maps,
+            map_hashes,
+            pairs,
+            pair_hashes,
+            locals: Vec::new(),
+            safety: SAFE_MODE,
+            params: Vec::new(),
+            eager: false,
+            depth: 0,
+            known: Known {
+                bool_true: find_name(store, &[b"Bool", b"true"]),
+                eager_reduce: find_name(store, &[b"eagerReduce"]),
+                nat_zero: find_name(store, &[b"Nat", b"zero"]),
+                nat_succ: find_name(store, &[b"Nat", b"succ"]),
+                string_of_list: find_name(store, &[b"String", b"ofList"]),
+            },
+            nat_ops,
+            dont_care: NONE,
+        })
+    }
+
+    /// A new `type_checker`: nothing of the last one is left.
+    fn begin(&mut self, safety: u32) {
+        self.levels.reset();
+        self.terms.reset();
+        let mut k = 0;
+        while k < 5 {
+            self.maps[k].clear();
+            self.map_hashes[k].truncate(0);
+            k += 1;
+        }
+        k = 0;
+        while k < 2 {
+            self.pairs[k].clear();
+            self.pair_hashes[k].truncate(0);
+            k += 1;
+        }
+        self.locals.truncate(0);
+        self.safety = safety;
+        self.params.truncate(0);
+        self.eager = false;
+        self.depth = 0;
+        self.dont_care = NONE;
+    }
+
+    fn map_find(&mut self, s: &Store, which: usize, key: u32) -> Result<Option<u32>, Stop> {
+        let hash = self.terms.hash_at(key);
+        let mask = self.maps[which].slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry = self.maps[which].slots[slot];
+            if entry == 0 {
+                return Ok(None);
+            }
+            let at = (entry - 1) as usize;
+            if self.map_hashes[which][at] == hash {
+                let there = self.maps[which].left[at];
+                if self.terms.equal(s, &self.levels, there, key)? {
+                    return Ok(Some(self.maps[which].right[at]));
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn map_add(&mut self, which: usize, key: u32, value: u32) {
+        let hash = self.terms.hash_at(key);
+        self.maps[which].add(hash, &self.map_hashes[which], key, value);
+        self.map_hashes[which].push(hash);
+    }
+
+    /// Whether the pair is in the set, in either order.
+    fn pair_find(&mut self, s: &Store, which: usize, t: u32, u: u32) -> Result<bool, Stop> {
+        let hash = self.terms.hash_at(t) ^ self.terms.hash_at(u);
+        let mask = self.pairs[which].slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry = self.pairs[which].slots[slot];
+            if entry == 0 {
+                return Ok(false);
+            }
+            let at = (entry - 1) as usize;
+            if self.pair_hashes[which][at] == hash {
+                let a = self.pairs[which].left[at];
+                let b = self.pairs[which].right[at];
+                if self.terms.equal(s, &self.levels, a, t)? && self.terms.equal(s, &self.levels, b, u)? {
+                    return Ok(true);
+                }
+                if self.terms.equal(s, &self.levels, a, u)? && self.terms.equal(s, &self.levels, b, t)? {
+                    return Ok(true);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn pair_add(&mut self, which: usize, t: u32, u: u32) {
+        let hash = self.terms.hash_at(t) ^ self.terms.hash_at(u);
+        self.pairs[which].add(hash, &self.pair_hashes[which], t, u);
+        self.pair_hashes[which].push(hash);
+    }
+
+    fn look(&self, s: &Store, e: u32) -> Tm {
+        self.terms.look(s, e)
+    }
+
+    fn down(&mut self) -> Result<(), Stop> {
+        self.depth += 1;
+        if self.depth > DEPTH { Err(Stop::TooDeep) } else { Ok(()) }
+    }
+
+    fn equal(&mut self, s: &Store, t: u32, u: u32) -> Result<bool, Stop> {
+        self.terms.equal(s, &self.levels, t, u)
+    }
+
+    fn app_fn(&self, s: &Store, e: u32) -> u32 {
+        let mut f = e;
+        loop {
+            let t = self.look(s, f);
+            if t.kind != APP {
+                return f;
+            }
+            f = t.a;
+        }
+    }
+
+    /// `get_app_rev_args`: the arguments, the last one first, and the function.
+    fn rev_args(&self, s: &Store, e: u32, into: &mut Vec<u32>) -> u32 {
+        let mut f = e;
+        loop {
+            let t = self.look(s, f);
+            if t.kind != APP {
+                return f;
+            }
+            into.push(t.b);
+            f = t.a;
+        }
+    }
+
+    fn mk_rev_app(&mut self, s: &Store, f: u32, rev: &[u32]) -> Result<u32, Stop> {
+        let mut r = f;
+        let mut k = rev.len();
+        while k > 0 {
+            k -= 1;
+            r = self.terms.app(s, &self.levels, r, rev[k])?;
+        }
+        Ok(r)
+    }
+
+    fn is_const(&self, s: &Store, e: u32, name: u32) -> bool {
+        let t = self.look(s, e);
+        t.kind == CONST && t.a == name
+    }
+
+    /// `m_lctx.mk_local_decl`.
+    fn local(&mut self, s: &Store, name: u32, ty: u32, value: u32, info: u32) -> Result<u32, Stop> {
+        let fvar = self.terms.fresh(s, &self.levels)?;
+        // A free variable's number is one more than its place here.
+        self.locals.push(Local { ty, value, name, info });
+        Ok(fvar)
+    }
+
+    fn local_of(&self, s: &Store, fvar: u32) -> Option<Local> {
+        let number = self.look(s, fvar).a as usize;
+        if number >= 1 && number <= self.locals.len() { Some(self.locals[number - 1]) } else { None }
+    }
+
+    /// `local_ctx::mk_binding`, for `mk_pi(fvars, b)` and, with `dead`, for
+    /// `mk_pi(fvars, b, true)`.
+    fn mk_pi(&mut self, s: &Store, fvars: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
+        let mut r = self.terms.abstract_fvars(s, &mut self.levels, b, fvars)?;
+        let mut i = fvars.len();
+        while i > 0 {
+            i -= 1;
+            let Some(decl) = self.local_of(s, fvars[i]) else { return Err(Stop::Reject(reject::UNKNOWN_FVAR)) };
+            if decl.value != NONE {
+                if !dead || self.terms.has_loose_bvar(s, r, 0)? {
+                    let ty = self.terms.abstract_fvars(s, &mut self.levels, decl.ty, &fvars[..i])?;
+                    let value = self.terms.abstract_fvars(s, &mut self.levels, decl.value, &fvars[..i])?;
+                    r = self.terms.let_in(s, &self.levels, false, ty, value, r)?;
+                } else {
+                    r = self.terms.lower(s, &mut self.levels, r)?;
+                }
+            } else {
+                let ty = self.terms.abstract_fvars(s, &mut self.levels, decl.ty, &fvars[..i])?;
+                r = self.terms.binder(s, &self.levels, PI, decl.info, decl.name, ty, r)?;
+            }
+        }
+        Ok(r)
+    }
+
+    fn ensure_sort(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        if self.look(s, e).kind == SORT {
+            return Ok(e);
+        }
+        let new_e = self.whnf(s, env, e)?;
+        if self.look(s, new_e).kind == SORT { Ok(new_e) } else { Err(Stop::Reject(reject::TYPE_EXPECTED)) }
+    }
+
+    fn ensure_pi(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        if self.look(s, e).kind == PI {
+            return Ok(e);
+        }
+        let new_e = self.whnf(s, env, e)?;
+        if self.look(s, new_e).kind == PI { Ok(new_e) } else { Err(Stop::Reject(reject::FUNCTION_EXPECTED)) }
+    }
+
+    fn check_level(&self, s: &Store, level: u32, check_params: bool) -> Result<(), Stop> {
+        if check_params && self.levels.has_undef_param(s, level, &self.params) {
+            return Err(Stop::Reject(reject::UNDEF_PARAM));
+        }
+        Ok(())
+    }
+
+    /// `instantiate_type_lparams` and `instantiate_value_lparams`.
+    fn instantiate_decl(&mut self, s: &Store, d: usize, body: u32, levels_at: u32) -> Result<u32, Stop> {
+        let mut values: Vec<u32> = Vec::new();
+        values.extend_from_slice(self.terms.levels_of(s, levels_at));
+        if values.len() == 0 || !self.look(s, body).has_param() {
+            return Ok(body);
+        }
+        let at = s.decls[d].params as usize;
+        let n = s.lists[at] as usize;
+        self.terms.instantiate_lparams(s, &mut self.levels, body, &s.lists[at + 1..at + 1 + n], &values)
+    }
+
+    fn param_count(&self, s: &Store, d: usize) -> usize {
+        s.lists[s.decls[d].params as usize] as usize
+    }
+
+    fn infer_constant(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        let Some(d) = env.find(s, t.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let decl = s.decls[d];
+        let count = self.terms.levels_of(s, t.b).len();
+        if self.param_count(s, d) != count {
+            return Err(Stop::Reject(reject::LEVEL_COUNT));
+        }
+        if !infer_only {
+            if decl.flags & UNSAFE != 0 && self.safety != UNSAFE_MODE {
+                return Err(Stop::Reject(reject::USES_UNSAFE));
+            }
+            if decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0 && self.safety == SAFE_MODE {
+                return Err(Stop::Reject(reject::USES_PARTIAL));
+            }
+            let mut k = 0;
+            while k < count {
+                let level = self.terms.levels_of(s, t.b)[k];
+                self.check_level(s, level, true)?;
+                k += 1;
+            }
+        }
+        self.instantiate_decl(s, d, decl.ty, t.b)
+    }
+
+    fn infer_lambda(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let mut fvars: Vec<u32> = Vec::new();
+        let mut e = e;
+        loop {
+            let t = self.look(s, e);
+            if t.kind != LAM {
+                break;
+            }
+            let d = self.terms.instantiate_rev(s, &mut self.levels, t.a, &fvars)?;
+            if !infer_only {
+                let ty = self.infer_type_core(s, env, d, infer_only)?;
+                self.ensure_sort(s, env, ty)?;
+            }
+            let fvar = self.local(s, t.c, d, NONE, t.info())?;
+            fvars.push(fvar);
+            e = t.b;
+        }
+        let body = self.terms.instantiate_rev(s, &mut self.levels, e, &fvars)?;
+        let r = self.infer_type_core(s, env, body, infer_only)?;
+        let r = self.cheap_beta_reduce(s, r)?;
+        self.mk_pi(s, &fvars, r, false)
+    }
+
+    fn infer_pi(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let mut fvars: Vec<u32> = Vec::new();
+        let mut us: Vec<u32> = Vec::new();
+        let mut e = e;
+        loop {
+            let t = self.look(s, e);
+            if t.kind != PI {
+                break;
+            }
+            let d = self.terms.instantiate_rev(s, &mut self.levels, t.a, &fvars)?;
+            let ty = self.infer_type_core(s, env, d, infer_only)?;
+            let t1 = self.ensure_sort(s, env, ty)?;
+            us.push(self.look(s, t1).a);
+            let fvar = self.local(s, t.c, d, NONE, t.info())?;
+            fvars.push(fvar);
+            e = t.b;
+        }
+        let body = self.terms.instantiate_rev(s, &mut self.levels, e, &fvars)?;
+        let ty = self.infer_type_core(s, env, body, infer_only)?;
+        let sort = self.ensure_sort(s, env, ty)?;
+        let mut r = self.look(s, sort).a;
+        let mut i = fvars.len();
+        while i > 0 {
+            i -= 1;
+            r = self.levels.imax(s, us[i], r)?;
+        }
+        self.terms.sort(s, &self.levels, r)
+    }
+
+    /// `is_eager_reduce`: `eagerReduce _ _`.
+    fn is_eager_reduce(&self, s: &Store, e: u32) -> bool {
+        let t = self.look(s, e);
+        if t.kind != APP {
+            return false;
+        }
+        let f = self.look(s, t.a);
+        f.kind == APP && self.is_const(s, f.a, self.known.eager_reduce)
+    }
+
+    fn infer_app(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        if !infer_only {
+            let f = self.infer_type_core(s, env, t.a, infer_only)?;
+            let f_type = self.ensure_pi(s, env, f)?;
+            let a_type = self.infer_type_core(s, env, t.b, infer_only)?;
+            let pi = self.look(s, f_type);
+            let same = if self.is_eager_reduce(s, t.b) {
+                let before = self.eager;
+                self.eager = true;
+                let r = self.is_def_eq(s, env, a_type, pi.a);
+                self.eager = before;
+                r?
+            } else {
+                self.is_def_eq(s, env, a_type, pi.a)?
+            };
+            if !same {
+                return Err(Stop::Reject(reject::APP_MISMATCH));
+            }
+            self.terms.instantiate1(s, &mut self.levels, pi.b, t.b)
+        } else {
+            let mut args: Vec<u32> = Vec::new();
+            let f = self.rev_args(s, e, &mut args);
+            args.reverse();
+            let mut f_type = self.infer_type_core(s, env, f, true)?;
+            let mut j = 0;
+            let mut i = 0;
+            while i < args.len() {
+                let ft = self.look(s, f_type);
+                if ft.kind == PI {
+                    f_type = ft.b;
+                } else {
+                    f_type = self.instantiate_rev_range(s, f_type, &args[j..i])?;
+                    f_type = self.ensure_pi(s, env, f_type)?;
+                    f_type = self.look(s, f_type).b;
+                    j = i;
+                }
+                i += 1;
+            }
+            self.instantiate_rev_range(s, f_type, &args[j..])
+        }
+    }
+
+    fn instantiate_rev_range(&mut self, s: &Store, e: u32, subst: &[u32]) -> Result<u32, Stop> {
+        self.terms.instantiate_rev(s, &mut self.levels, e, subst)
+    }
+
+    fn infer_let(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let mut fvars: Vec<u32> = Vec::new();
+        let mut e = e;
+        loop {
+            let t = self.look(s, e);
+            if t.kind != LET {
+                break;
+            }
+            let ty = self.terms.instantiate_rev(s, &mut self.levels, t.a, &fvars)?;
+            let value = self.terms.instantiate_rev(s, &mut self.levels, t.b, &fvars)?;
+            if !infer_only {
+                let sort = self.infer_type_core(s, env, ty, infer_only)?;
+                self.ensure_sort(s, env, sort)?;
+                let value_type = self.infer_type_core(s, env, value, infer_only)?;
+                if !self.is_def_eq(s, env, value_type, ty)? {
+                    return Err(Stop::Reject(reject::LET_MISMATCH));
+                }
+            }
+            let fvar = self.local(s, 0, ty, value, 0)?;
+            fvars.push(fvar);
+            e = t.c;
+        }
+        let body = self.terms.instantiate_rev(s, &mut self.levels, e, &fvars)?;
+        let r = self.infer_type_core(s, env, body, infer_only)?;
+        let r = self.cheap_beta_reduce(s, r)?;
+        self.mk_pi(s, &fvars, r, true)
+    }
+
+    /// `cheap_beta_reduce`.
+    fn cheap_beta_reduce(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+        if self.look(s, e).kind != APP {
+            return Ok(e);
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let mut f = self.rev_args(s, e, &mut args);
+        if self.look(s, f).kind != LAM {
+            return Ok(e);
+        }
+        let mut i = 0;
+        while self.look(s, f).kind == LAM && i < args.len() {
+            i += 1;
+            f = self.look(s, f).b;
+        }
+        let t = self.look(s, f);
+        let n = args.len();
+        if t.loose == 0 {
+            self.mk_rev_app(s, f, &args[..n - i])
+        } else if t.kind == BVAR {
+            // Argument `i - index - 1`, counted from the first.
+            let arg = args[n - 1 - (i - t.a as usize - 1)];
+            self.mk_rev_app(s, arg, &args[..n - i])
+        } else {
+            Ok(e)
+        }
+    }
+
+    /// `infer_type_core`.
+    fn infer_type_core(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        if t.loose > 0 {
+            return Err(Stop::Reject(reject::LOOSE));
+        }
+        self.down()?;
+        let which = if infer_only { INFER_ONLY } else { INFER };
+        if let Some(r) = self.map_find(s, which, e)? {
+            self.depth -= 1;
+            return Ok(r);
+        }
+        let r = if t.kind == NAT || t.kind == BIGNAT || t.kind == STR || t.kind == PROJ {
+            return Err(Stop::Later);
+        } else if t.kind == MDATA {
+            self.infer_type_core(s, env, t.a, infer_only)?
+        } else if t.kind == FVAR {
+            let Some(decl) = self.local_of(s, e) else { return Err(Stop::Reject(reject::UNKNOWN_FVAR)) };
+            decl.ty
+        } else if t.kind == SORT {
+            if !infer_only {
+                self.check_level(s, t.a, true)?;
+            }
+            let up = self.levels.succ(t.a)?;
+            self.terms.sort(s, &self.levels, up)?
+        } else if t.kind == CONST {
+            self.infer_constant(s, env, e, infer_only)?
+        } else if t.kind == LAM {
+            self.infer_lambda(s, env, e, infer_only)?
+        } else if t.kind == PI {
+            self.infer_pi(s, env, e, infer_only)?
+        } else if t.kind == APP {
+            self.infer_app(s, env, e, infer_only)?
+        } else {
+            self.infer_let(s, env, e, infer_only)?
+        };
+        self.map_add(which, e, r);
+        self.depth -= 1;
+        Ok(r)
+    }
+
+    /// `is_prop`.
+    fn is_prop(&mut self, s: &Store, env: &Env, e: u32) -> Result<bool, Stop> {
+        let ty = self.infer_type_core(s, env, e, true)?;
+        let sort = self.ensure_sort(s, env, ty)?;
+        Ok(self.levels.normalizes_to_zero(s, self.look(s, sort).a))
+    }
+
+    fn is_let_fvar(&self, s: &Store, e: u32) -> bool {
+        match self.local_of(s, e) {
+            Some(decl) => decl.value != NONE,
+            None => false,
+        }
+    }
+
+    /// `reduce_recursor`, which isn't built: a recursor or a quotient's rule at the head is a
+    /// decline, and anything else doesn't reduce.
+    fn reduce_recursor(&self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let f = self.look(s, self.app_fn(s, e));
+        if f.kind == CONST {
+            if let Some(d) = env.find(s, f.a) {
+                let kind = s.decls[d].kind;
+                if kind == DeclKind::Rec || kind == DeclKind::Quot {
+                    return Err(Stop::Later);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `whnf_core`.
+    fn whnf_core(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        if t.kind == MDATA {
+            return self.whnf_core(s, env, t.a, cheap_rec, cheap_proj);
+        }
+        if t.kind == FVAR {
+            if !self.is_let_fvar(s, e) {
+                return Ok(e);
+            }
+        } else if t.kind != APP && t.kind != LET && t.kind != PROJ {
+            return Ok(e);
+        }
+        self.down()?;
+        if let Some(r) = self.map_find(s, WHNF_CORE, e)? {
+            self.depth -= 1;
+            return Ok(r);
+        }
+        let r = if t.kind == FVAR {
+            // `whnf_fvar`: its result isn't put in the table.
+            let Some(decl) = self.local_of(s, e) else { return Err(Stop::Reject(reject::UNKNOWN_FVAR)) };
+            let r = self.whnf_core(s, env, decl.value, cheap_rec, cheap_proj)?;
+            self.depth -= 1;
+            return Ok(r);
+        } else if t.kind == PROJ {
+            return Err(Stop::Later);
+        } else if t.kind == APP {
+            let mut args: Vec<u32> = Vec::new();
+            let f0 = self.rev_args(s, e, &mut args);
+            let mut f = self.whnf_core(s, env, f0, cheap_rec, cheap_proj)?;
+            if self.look(s, f).kind == LAM {
+                let mut m = 1;
+                let n = args.len();
+                loop {
+                    let body = self.look(s, f).b;
+                    if self.look(s, body).kind == LAM && m < n {
+                        f = body;
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let body = self.look(s, f).b;
+                let inst = self.terms.instantiate(s, &mut self.levels, body, 0, &args[n - m..])?;
+                let next = self.mk_rev_app(s, inst, &args[..n - m])?;
+                self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+            } else if self.equal(s, f, f0)? {
+                let r = match self.reduce_recursor(s, env, e)? {
+                    Some(r) => self.whnf_core(s, env, r, cheap_rec, cheap_proj)?,
+                    None => e,
+                };
+                self.depth -= 1;
+                return Ok(r);
+            } else {
+                let next = self.mk_rev_app(s, f, &args)?;
+                self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+            }
+        } else {
+            let next = self.terms.instantiate1(s, &mut self.levels, t.c, t.b)?;
+            self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+        };
+        if !cheap_rec && !cheap_proj {
+            self.map_add(WHNF_CORE, e, r);
+        }
+        self.depth -= 1;
+        Ok(r)
+    }
+
+    /// `is_delta`.
+    fn is_delta(&self, s: &Store, env: &Env, e: u32) -> Option<usize> {
+        let f = self.look(s, self.app_fn(s, e));
+        if f.kind == CONST {
+            if let Some(d) = env.find(s, f.a) {
+                let kind = s.decls[d].kind;
+                if (kind == DeclKind::Def || kind == DeclKind::Thm)
+                    && self.terms.levels_of(s, f.b).len() == self.param_count(s, d)
+                {
+                    return Some(d);
+                }
+            }
+        }
+        None
+    }
+
+    /// `unfold_definition_core`.
+    fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let t = self.look(s, e);
+        if t.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = self.is_delta(s, env, e) else { return Ok(None) };
+        if self.terms.levels_of(s, t.b).len() > 0 {
+            if let Some(r) = self.map_find(s, UNFOLD, e)? {
+                return Ok(Some(r));
+            }
+            let r = self.instantiate_decl(s, d, s.decls[d].value, t.b)?;
+            self.map_add(UNFOLD, e, r);
+            Ok(Some(r))
+        } else {
+            Ok(Some(self.instantiate_decl(s, d, s.decls[d].value, t.b)?))
+        }
+    }
+
+    /// `unfold_definition`.
+    fn unfold_definition(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        if self.look(s, e).kind == APP {
+            let mut args: Vec<u32> = Vec::new();
+            let f0 = self.rev_args(s, e, &mut args);
+            match self.unfold_definition_core(s, env, f0)? {
+                Some(f) => Ok(Some(self.mk_rev_app(s, f, &args)?)),
+                None => Ok(None),
+            }
+        } else {
+            self.unfold_definition_core(s, env, e)
+        }
+    }
+
+    /// Whether `e` is `Nat.zero` or a literal of `Nat`.
+    fn is_nat_lit_ext(&self, s: &Store, e: u32) -> bool {
+        let t = self.look(s, e);
+        t.kind == NAT || t.kind == BIGNAT || (t.kind == CONST && t.a == self.known.nat_zero && self.terms.levels_of(s, t.b).len() == 0)
+    }
+
+    /// `reduce_nat`, which isn't built: where Lean would look at the arguments, a decline.
+    fn reduce_nat(&self, s: &Store, e: u32) -> Result<Option<u32>, Stop> {
+        let t = self.look(s, e);
+        if t.kind != APP {
+            return Ok(None);
+        }
+        let f = self.look(s, t.a);
+        if f.kind == CONST {
+            if f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0 {
+                return Err(Stop::Later);
+            }
+        } else if f.kind == APP {
+            let g = self.look(s, f.a);
+            if g.kind == CONST && self.terms.levels_of(s, g.b).len() == 0 {
+                let mut k = 0;
+                while k < self.nat_ops.len() {
+                    if self.nat_ops[k] == g.a {
+                        return Err(Stop::Later);
+                    }
+                    k += 1;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `whnf`.
+    pub fn whnf(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        if t.kind == MDATA {
+            return self.whnf(s, env, t.a);
+        }
+        if t.kind == FVAR {
+            if !self.is_let_fvar(s, e) {
+                return Ok(e);
+            }
+        } else if t.kind != LAM && t.kind != APP && t.kind != CONST && t.kind != LET && t.kind != PROJ {
+            return Ok(e);
+        }
+        if let Some(r) = self.map_find(s, WHNF, e)? {
+            return Ok(r);
+        }
+        let mut t = e;
+        loop {
+            let t1 = self.whnf_core(s, env, t, false, false)?;
+            if let Some(v) = self.reduce_nat(s, t1)? {
+                self.map_add(WHNF, e, v);
+                return Ok(v);
+            }
+            match self.unfold_definition(s, env, t1)? {
+                Some(next) => t = next,
+                None => {
+                    self.map_add(WHNF, e, t1);
+                    return Ok(t1);
+                }
+            }
+        }
+    }
+
+    /// `is_def_eq_binding`.
+    fn is_def_eq_binding(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let kind = self.look(s, t).kind;
+        let mut subst: Vec<u32> = Vec::new();
+        let mut t = t;
+        let mut u = u;
+        loop {
+            let a = self.look(s, t);
+            let b = self.look(s, u);
+            let mut var_type = NONE;
+            if !self.equal(s, a.a, b.a)? {
+                var_type = self.terms.instantiate_rev(s, &mut self.levels, b.a, &subst)?;
+                let other = self.terms.instantiate_rev(s, &mut self.levels, a.a, &subst)?;
+                if !self.is_def_eq(s, env, other, var_type)? {
+                    return Ok(false);
+                }
+            }
+            if self.look(s, a.b).loose > 0 || self.look(s, b.b).loose > 0 {
+                if var_type == NONE {
+                    var_type = self.terms.instantiate_rev(s, &mut self.levels, b.a, &subst)?;
+                }
+                let fvar = self.local(s, b.c, var_type, NONE, b.info())?;
+                subst.push(fvar);
+            } else {
+                if self.dont_care == NONE {
+                    // Lean has a constant here. It is never looked at: nothing refers to it.
+                    self.dont_care = self.local(s, 0, 0, NONE, 0)?;
+                }
+                subst.push(self.dont_care);
+            }
+            t = a.b;
+            u = b.b;
+            if self.look(s, t).kind != kind || self.look(s, u).kind != kind {
+                break;
+            }
+        }
+        let t = self.terms.instantiate_rev(s, &mut self.levels, t, &subst)?;
+        let u = self.terms.instantiate_rev(s, &mut self.levels, u, &subst)?;
+        self.is_def_eq(s, env, t, u)
+    }
+
+    /// `is_def_eq` on two lists of levels.
+    fn is_def_eq_levels(&mut self, s: &Store, at1: u32, at2: u32) -> Result<bool, Stop> {
+        let n = self.terms.levels_of(s, at1).len();
+        if n != self.terms.levels_of(s, at2).len() {
+            return Ok(false);
+        }
+        let mut k = 0;
+        while k < n {
+            let l1 = self.terms.levels_of(s, at1)[k];
+            let l2 = self.terms.levels_of(s, at2)[k];
+            if !self.levels.is_equivalent(s, l1, l2)? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        Ok(true)
+    }
+
+    /// `quick_is_def_eq`.
+    fn quick_is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<u32, Stop> {
+        if self.equal(s, t, u)? || self.pair_find(s, SUCCESS, t, u)? {
+            return Ok(TRUE);
+        }
+        let a = self.look(s, t);
+        let b = self.look(s, u);
+        if is_lit(a.kind) && is_lit(b.kind) {
+            // Lean has one kind for literals, and two that aren't `==` differ.
+            return Ok(FALSE);
+        }
+        if a.kind == b.kind {
+            if a.kind == LAM || a.kind == PI {
+                return Ok(if self.is_def_eq_binding(s, env, t, u)? { TRUE } else { FALSE });
+            }
+            if a.kind == SORT {
+                return Ok(if self.levels.is_equivalent(s, a.a, b.a)? { TRUE } else { FALSE });
+            }
+            if a.kind == MDATA {
+                return Ok(if self.is_def_eq(s, env, a.a, b.a)? { TRUE } else { FALSE });
+            }
+        }
+        Ok(UNDEF)
+    }
+
+    /// `is_def_eq_args`.
+    fn is_def_eq_args(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let mut t = t;
+        let mut u = u;
+        loop {
+            let a = self.look(s, t);
+            let b = self.look(s, u);
+            if a.kind != APP || b.kind != APP {
+                return Ok(a.kind != APP && b.kind != APP);
+            }
+            if !self.is_def_eq(s, env, a.b, b.b)? {
+                return Ok(false);
+            }
+            t = a.a;
+            u = b.a;
+        }
+    }
+
+    /// `try_eta_expansion_core`.
+    fn try_eta_expansion_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        if self.look(s, t).kind != LAM || self.look(s, u).kind == LAM {
+            return Ok(false);
+        }
+        let ty = self.infer_type_core(s, env, u, true)?;
+        let u_type = self.whnf(s, env, ty)?;
+        let pi = self.look(s, u_type);
+        if pi.kind != PI {
+            return Ok(false);
+        }
+        let v0 = self.terms.bvar(s, &self.levels, 0)?;
+        let body = self.terms.app(s, &self.levels, u, v0)?;
+        let new_u = self.terms.binder(s, &self.levels, LAM, pi.info(), pi.c, pi.a, body)?;
+        self.is_def_eq(s, env, t, new_u)
+    }
+
+    /// `try_eta_struct_core`, which isn't built: a constructor at the head is a decline.
+    fn try_eta_struct_core(&mut self, s: &Store, env: &Env, u: u32) -> Result<bool, Stop> {
+        let f = self.look(s, self.app_fn(s, u));
+        if f.kind != CONST {
+            return Ok(false);
+        }
+        let Some(d) = env.find(s, f.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if s.decls[d].kind == DeclKind::Ctor { Err(Stop::Later) } else { Ok(false) }
+    }
+
+    /// `is_def_eq_app`.
+    fn is_def_eq_app(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        if self.look(s, t).kind != APP || self.look(s, u).kind != APP {
+            return Ok(false);
+        }
+        let mut t_args: Vec<u32> = Vec::new();
+        let mut u_args: Vec<u32> = Vec::new();
+        let t_fn = self.rev_args(s, t, &mut t_args);
+        let u_fn = self.rev_args(s, u, &mut u_args);
+        if self.is_def_eq(s, env, t_fn, u_fn)? && t_args.len() == u_args.len() {
+            let mut i = t_args.len();
+            while i > 0 {
+                i -= 1;
+                if !self.is_def_eq(s, env, t_args[i], u_args[i])? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `is_def_eq_proof_irrel`.
+    fn is_def_eq_proof_irrel(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<u32, Stop> {
+        let t_type = self.infer_type_core(s, env, t, true)?;
+        if !self.is_prop(s, env, t_type)? {
+            return Ok(UNDEF);
+        }
+        let u_type = self.infer_type_core(s, env, u, true)?;
+        Ok(if self.is_def_eq(s, env, t_type, u_type)? { TRUE } else { FALSE })
+    }
+
+    /// `try_unfold_proj_app`.
+    fn try_unfold_proj_app(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        if self.look(s, self.app_fn(s, e)).kind == PROJ {
+            let new_e = self.whnf_core(s, env, e, false, false)?;
+            return Ok(if self.equal(s, new_e, e)? { None } else { Some(new_e) });
+        }
+        Ok(None)
+    }
+
+    fn unfold_and_reduce(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
+        // `is_delta` held, so there is something to unfold.
+        let Some(next) = self.unfold_definition(s, env, e)? else { return Err(Stop::Later) };
+        self.whnf_core(s, env, next, false, true)
+    }
+
+    /// `compare` on two declarations' hints: below 0 to unfold the first, above 0 the second.
+    fn compare_hints(&self, s: &Store, d1: usize, d2: usize) -> i32 {
+        let h1 = hint_of(s, d1);
+        let h2 = hint_of(s, d2);
+        if is_regular(h1) && is_regular(h2) {
+            if h1 == h2 { 0 } else if h1 > h2 { -1 } else { 1 }
+        } else if h1 == h2 {
+            0
+        } else if h1 == HINT_OPAQUE {
+            1
+        } else if h2 == HINT_OPAQUE {
+            -1
+        } else if h1 == HINT_ABBREV {
+            -1
+        } else {
+            1
+        }
+    }
+
+    /// `lazy_delta_reduction_step`.
+    fn lazy_delta_reduction_step(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
+        let d_t = self.is_delta(s, env, *t_n);
+        let d_u = self.is_delta(s, env, *u_n);
+        match (d_t, d_u) {
+            (None, None) => return Ok(UNKNOWN),
+            (Some(_), None) => match self.try_unfold_proj_app(s, env, *u_n)? {
+                Some(new) => *u_n = new,
+                None => *t_n = self.unfold_and_reduce(s, env, *t_n)?,
+            },
+            (None, Some(_)) => match self.try_unfold_proj_app(s, env, *t_n)? {
+                Some(new) => *t_n = new,
+                None => *u_n = self.unfold_and_reduce(s, env, *u_n)?,
+            },
+            (Some(d1), Some(d2)) => {
+                let c = self.compare_hints(s, d1, d2);
+                if c < 0 {
+                    *t_n = self.unfold_and_reduce(s, env, *t_n)?;
+                } else if c > 0 {
+                    *u_n = self.unfold_and_reduce(s, env, *u_n)?;
+                } else {
+                    let regular = is_regular(hint_of(s, d1));
+                    if self.look(s, *t_n).kind == APP && self.look(s, *u_n).kind == APP && d1 == d2 && regular {
+                        if !self.pair_find(s, FAILURE, *t_n, *u_n)? {
+                            let at1 = self.look(s, self.app_fn(s, *t_n)).b;
+                            let at2 = self.look(s, self.app_fn(s, *u_n)).b;
+                            if self.is_def_eq_levels(s, at1, at2)? && self.is_def_eq_args(s, env, *t_n, *u_n)? {
+                                return Ok(EQUAL);
+                            }
+                            self.pair_add(FAILURE, *t_n, *u_n);
+                        }
+                    }
+                    *t_n = self.unfold_and_reduce(s, env, *t_n)?;
+                    *u_n = self.unfold_and_reduce(s, env, *u_n)?;
+                }
+            }
+        }
+        let r = self.quick_is_def_eq(s, env, *t_n, *u_n)?;
+        Ok(if r == TRUE { EQUAL } else if r == FALSE { DIFF } else { CONTINUE })
+    }
+
+    /// Whether Lean's `is_nat_zero` or `is_nat_succ` holds: `Nat.zero`, a literal, or
+    /// `Nat.succ _`.
+    fn is_offset_term(&self, s: &Store, e: u32) -> bool {
+        if self.is_nat_lit_ext(s, e) {
+            return true;
+        }
+        let t = self.look(s, e);
+        if t.kind == APP {
+            let f = self.look(s, t.a);
+            return f.kind == CONST && f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0;
+        }
+        false
+    }
+
+    /// `lazy_delta_reduction`.
+    fn lazy_delta_reduction(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
+        loop {
+            // `is_def_eq_offset`, which isn't built, answers only when both are such terms.
+            if self.is_offset_term(s, *t_n) && self.is_offset_term(s, *u_n) {
+                return Err(Stop::Later);
+            }
+            if (!self.look(s, *t_n).has_fvar() && !self.look(s, *u_n).has_fvar()) || self.eager {
+                self.reduce_nat(s, *t_n)?;
+                self.reduce_nat(s, *u_n)?;
+            }
+            let r = self.lazy_delta_reduction_step(s, env, t_n, u_n)?;
+            if r == UNKNOWN {
+                return Ok(UNDEF);
+            }
+            if r == EQUAL {
+                return Ok(TRUE);
+            }
+            if r == DIFF {
+                return Ok(FALSE);
+            }
+        }
+    }
+
+    /// `is_def_eq_core`.
+    fn is_def_eq_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        self.down()?;
+        let r = self.is_def_eq_core_at(s, env, t, u)?;
+        self.depth -= 1;
+        Ok(r)
+    }
+
+    fn is_def_eq_core_at(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let r = self.quick_is_def_eq(s, env, t, u)?;
+        if r != UNDEF {
+            return Ok(r == TRUE);
+        }
+        if (!self.look(s, t).has_fvar() || self.eager) && self.is_const(s, u, self.known.bool_true) {
+            let w = self.whnf(s, env, t)?;
+            if self.is_const(s, w, self.known.bool_true) {
+                return Ok(true);
+            }
+        }
+        let r = self.is_def_eq_proof_irrel(s, env, t, u)?;
+        if r != UNDEF {
+            return Ok(r == TRUE);
+        }
+        let mut t_n = self.whnf_core(s, env, t, false, true)?;
+        let mut u_n = self.whnf_core(s, env, u, false, true)?;
+        if t_n != t || u_n != u {
+            let r = self.quick_is_def_eq(s, env, t_n, u_n)?;
+            if r != UNDEF {
+                return Ok(r == TRUE);
+            }
+        }
+        let r = self.lazy_delta_reduction(s, env, &mut t_n, &mut u_n)?;
+        if r != UNDEF {
+            return Ok(r == TRUE);
+        }
+        let a = self.look(s, t_n);
+        let b = self.look(s, u_n);
+        if a.kind == CONST && b.kind == CONST && a.a == b.a && self.is_def_eq_levels(s, a.b, b.b)? {
+            return Ok(true);
+        }
+        if a.kind == FVAR && b.kind == FVAR && a.a == b.a {
+            return Ok(true);
+        }
+        if a.kind == PROJ && b.kind == PROJ {
+            return Err(Stop::Later);
+        }
+        let t_nn = self.whnf_core(s, env, t_n, false, false)?;
+        let u_nn = self.whnf_core(s, env, u_n, false, false)?;
+        if t_nn != t_n || u_nn != u_n {
+            return self.is_def_eq_core(s, env, t_nn, u_nn);
+        }
+        if self.is_def_eq_app(s, env, t_n, u_n)? {
+            return Ok(true);
+        }
+        if self.try_eta_expansion_core(s, env, t_n, u_n)? || self.try_eta_expansion_core(s, env, u_n, t_n)? {
+            return Ok(true);
+        }
+        if self.try_eta_struct_core(s, env, u_n)? || self.try_eta_struct_core(s, env, t_n)? {
+            return Ok(true);
+        }
+        if a.kind == STR || b.kind == STR {
+            return Err(Stop::Later);
+        }
+        // `is_def_eq_unit_like`, which isn't built: an inductive type at the head is a decline.
+        let ty = self.infer_type_core(s, env, t_n, true)?;
+        let t_type = self.whnf(s, env, ty)?;
+        let head = self.look(s, self.app_fn(s, t_type));
+        if head.kind == CONST {
+            if let Some(d) = env.find(s, head.a) {
+                if s.decls[d].kind == DeclKind::Induct {
+                    return Err(Stop::Later);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// `is_def_eq`.
+    pub fn is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let r = self.is_def_eq_core(s, env, t, u)?;
+        if r {
+            self.pair_add(SUCCESS, t, u);
+        }
+        Ok(r)
+    }
+
+    /// `check_constant_val`: the name is new, the parameters differ, and the type is a type.
+    fn check_constant_val(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+        let decl = s.decls[d];
+        if env.find(s, decl.name).is_some() {
+            return Err(Stop::Reject(reject::DECLARED));
+        }
+        let at = decl.params as usize;
+        let n = s.lists[at] as usize;
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n {
+                if s.lists[at + 1 + i] == s.lists[at + 1 + j] {
+                    return Err(Stop::Reject(reject::DUPLICATE_PARAM));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        self.params.truncate(0);
+        self.params.extend_from_slice(&s.lists[at + 1..at + 1 + n]);
+        let sort = self.infer_type_core(s, env, decl.ty, false)?;
+        self.ensure_sort(s, env, sort)?;
+        Ok(())
+    }
+
+    /// `add_axiom`, `add_definition`, `add_theorem` and `add_opaque` with `check`: whether Lean
+    /// takes declaration `d` into `env`. The caller adds it.
+    pub fn check_plain(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+        let decl = s.decls[d];
+        let unsafe_decl = decl.flags & UNSAFE != 0;
+        if decl.kind == DeclKind::Axiom {
+            self.begin(if unsafe_decl { UNSAFE_MODE } else { SAFE_MODE });
+            return self.check_constant_val(s, env, d);
+        }
+        if decl.kind == DeclKind::Def && (unsafe_decl || decl.flags & PARTIAL != 0) {
+            // An unsafe definition may name itself, and a partial one comes in `add_mutual`.
+            return Err(Stop::Later);
+        }
+        self.begin(SAFE_MODE);
+        self.check_constant_val(s, env, d)?;
+        if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
+            return Err(Stop::Reject(reject::NOT_PROP));
+        }
+        let value_type = self.infer_type_core(s, env, decl.value, false)?;
+        if !self.is_def_eq(s, env, value_type, decl.ty)? {
+            return Err(Stop::Reject(reject::DEF_MISMATCH));
+        }
+        Ok(())
+    }
+}

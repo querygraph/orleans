@@ -1,8 +1,10 @@
 #![targets("x86_64-linux")]
 
 //! `orleans stat FILE`: read an export, and say what it holds and what reading took.
+//! `orleans check FILE`: say whether Lean's kernel takes it.
 
 use orleans_export::{Failure, What, read_file};
+use orleans_kernel::{Outcome, Stop, replay};
 use orleans_term::{DeclKind, Fault};
 use std::env;
 use std::time::Instant;
@@ -36,11 +38,11 @@ fn text(bytes: &[u8]) -> &str {
 fn main() {
     let mut arguments = env::args().skip(1);
     let (Some(command), Some(path)) = (arguments.next(), arguments.next()) else {
-        eprintln!("usage: orleans stat FILE.ndjson [THREADS]");
+        eprintln!("usage: orleans stat|check FILE.ndjson [THREADS]");
         std::process::exit(2);
     };
-    if command != "stat" {
-        eprintln!("usage: orleans stat FILE.ndjson [THREADS]");
+    if command != "stat" && command != "check" {
+        eprintln!("usage: orleans stat|check FILE.ndjson [THREADS]");
         std::process::exit(2);
     }
     let threads = match arguments.next() {
@@ -59,6 +61,29 @@ fn main() {
         Err(Failure::Refused(line, what)) => {
             eprintln!("orleans: declined {} at line {}: {}", path, line, reason(what));
             std::process::exit(2);
+        }
+        Ok((store, _)) if command == "check" => {
+            // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
+            match replay(&store) {
+                Ok(Outcome::Accepted) => println!("accepted"),
+                Ok(Outcome::Rejected(decl, why)) => {
+                    println!("rejected: declaration {} of the file, reason {}", decl, why);
+                    std::process::exit(1);
+                }
+                Ok(Outcome::Declined(decl, stop)) => {
+                    let what = match stop {
+                        Stop::TooMany => "too many terms",
+                        Stop::TooDeep => "too deep",
+                        _ => "needs a part of the kernel that isn't built",
+                    };
+                    println!("declined: declaration {} of the file, {}", decl, what);
+                    std::process::exit(2);
+                }
+                Err(_) => {
+                    println!("declined: the file's levels are too many or too deep");
+                    std::process::exit(2);
+                }
+            }
         }
         Ok((store, info)) => {
             let took = start.elapsed().as_nanos() as u64;

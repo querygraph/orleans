@@ -170,6 +170,8 @@ fn bytes_hash(seed: u32, bytes: &[u8]) -> u32 {
 enum Op {
     /// `lift_loose_bvars(e, start, d)`.
     Lift,
+    /// `lower_loose_bvars(e, start, d)`.
+    Lower,
     /// `instantiate(e, start, n, subst)`.
     Inst,
     /// `instantiate_rev(e, n, subst)`.
@@ -262,7 +264,7 @@ impl Terms {
         }
     }
 
-    fn hash_at(&self, id: u32) -> u32 {
+    pub fn hash_at(&self, id: u32) -> u32 {
         let at = id as usize;
         if at < self.base { self.hashes[at] } else { self.made[at - self.base].hash }
     }
@@ -397,6 +399,53 @@ impl Terms {
         self.walk(store, levels, e, 0, Op::Lift, start, d, &[], &[], 0)
     }
 
+    /// `lower_loose_bvars(e, 1, 1)`: every loose variable one down. Variable 0 must not occur.
+    pub fn lower(&mut self, store: &Store, levels: &mut Levels, e: u32) -> Result<u32, Stop> {
+        if self.look(store, e).loose <= 1 {
+            return Ok(e);
+        }
+        self.lifts.clear();
+        self.walk(store, levels, e, 0, Op::Lower, 1, 1, &[], &[], 0)
+    }
+
+    /// `has_loose_bvar(e, i)`.
+    pub fn has_loose_bvar(&mut self, store: &Store, e: u32, i: u32) -> Result<bool, Stop> {
+        self.lifts.clear();
+        self.occurs(store, e, i, 0)
+    }
+
+    fn occurs(&mut self, store: &Store, e: u32, i: u32, depth: u32) -> Result<bool, Stop> {
+        let t = self.look(store, e);
+        if i >= t.loose {
+            return Ok(false);
+        }
+        if t.kind == BVAR {
+            return Ok(t.a == i);
+        }
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let key = ((i as u64) << 32) | e as u64;
+        if let Some(r) = self.lifts.get(key) {
+            return Ok(r == 1);
+        }
+        let r = if t.kind == APP {
+            self.occurs(store, t.a, i, depth + 1)? || self.occurs(store, t.b, i, depth + 1)?
+        } else if t.kind == LAM || t.kind == PI {
+            self.occurs(store, t.a, i, depth + 1)? || self.occurs(store, t.b, i + 1, depth + 1)?
+        } else if t.kind == LET {
+            self.occurs(store, t.a, i, depth + 1)?
+                || self.occurs(store, t.b, i, depth + 1)?
+                || self.occurs(store, t.c, i + 1, depth + 1)?
+        } else if t.kind == PROJ {
+            self.occurs(store, t.c, i, depth + 1)?
+        } else {
+            self.occurs(store, t.a, i, depth + 1)?
+        };
+        self.lifts.put(key, if r { 1 } else { 0 });
+        Ok(r)
+    }
+
     /// `instantiate(e, start, n, subst)`: the loose variable `start + i` becomes `subst[i]`.
     pub fn instantiate(&mut self, store: &Store, levels: &mut Levels, e: u32, start: u32, subst: &[u32]) -> Result<u32, Stop> {
         if start >= self.look(store, e).loose || subst.len() == 0 {
@@ -454,7 +503,7 @@ impl Terms {
         depth: u32,
     ) -> Result<u32, Stop> {
         let t = self.look(store, e);
-        let skip = if op == Op::Lift || op == Op::Inst {
+        let skip = if op == Op::Lift || op == Op::Lower || op == Op::Inst {
             start + offset >= t.loose
         } else if op == Op::InstRev {
             offset >= t.loose
@@ -470,7 +519,7 @@ impl Terms {
             return Err(Stop::TooDeep);
         }
         let key = ((offset as u64) << 32) | e as u64;
-        let known = if op == Op::Lift { self.lifts.get(key) } else { self.memo.get(key) };
+        let known = if op == Op::Lift || op == Op::Lower { self.lifts.get(key) } else { self.memo.get(key) };
         if let Some(r) = known {
             return Ok(r);
         }
@@ -482,6 +531,8 @@ impl Terms {
                     return Err(Stop::TooMany);
                 }
                 self.bvar(store, levels, t.a + d)?
+            } else if op == Op::Lower {
+                self.bvar(store, levels, t.a - d)?
             } else if op == Op::Inst {
                 let s1 = start + offset;
                 if t.a - s1 < n {
@@ -555,7 +606,7 @@ impl Terms {
         } else {
             e
         };
-        if op == Op::Lift {
+        if op == Op::Lift || op == Op::Lower {
             self.lifts.put(key, r);
         } else {
             self.memo.put(key, r);

@@ -1,0 +1,133 @@
+//! From a file to the kernel, after `Lean/Replay.lean` of Lean 4.37.0: a constant's used
+//! constants are replayed before it, whatever the file's order; an unsafe or a partial constant
+//! is never replayed, so a constant that needs one meets an unknown constant.
+//!
+//! Lean walks the constants in the order of their names' hashes. The order decides which error
+//! comes first and never whether there is one, so this goes by the file's order.
+//!
+//! Not built yet: inductive types, constructors, recursors and the quotient. A file that has one
+//! of them among what is replayed is declined.
+
+use crate::check::{Checker, Env};
+use crate::level::Stop;
+use orleans_term::decl::{PARTIAL, UNSAFE};
+use orleans_term::{DeclKind, Store};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Outcome {
+    /// Lean's kernel takes every constant that is replayed.
+    Accepted,
+    /// It rejects this declaration, for one of `check::reject`.
+    Rejected(usize, u32),
+    /// Orleans can't say, because of this declaration.
+    Declined(usize, Stop),
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Frame {
+    decl: usize,
+    /// Where its used constants start and end in `deps`.
+    start: usize,
+    end: usize,
+}
+
+/// `getUsedConstantsAsSet` for a plain declaration: the constants of its type and its value, as
+/// declarations of the store, each once.
+fn used(store: &Store, d: usize, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) {
+    let decl = store.decls[d];
+    let stamp = d as u32 + 1;
+    work.truncate(0);
+    work.push(decl.ty);
+    let valued = decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque;
+    if valued {
+        work.push(decl.value);
+    }
+    while work.len() > 0 {
+        let e = work[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if seen[e as usize] == stamp {
+            continue;
+        }
+        seen[e as usize] = stamp;
+        let node = store.nodes[e as usize];
+        let kind = node.head & 15;
+        if kind == 2 {
+            let of = store.decl_of[node.a as usize];
+            if of != 0 {
+                deps.push(of - 1);
+            }
+        } else if kind == 3 || kind == 4 || kind == 5 {
+            work.push(node.a);
+            work.push(node.b);
+        } else if kind == 6 {
+            work.push(node.a);
+            work.push(node.b);
+            work.push(node.c);
+        } else if kind == 7 {
+            work.push(node.c);
+        } else if kind == 11 {
+            work.push(node.a);
+        }
+    }
+}
+
+pub fn replay(store: &Store) -> Result<Outcome, Stop> {
+    let mut checker = Checker::new(store)?;
+    let mut env = Env::new(store);
+    let n = store.decls.len();
+    // `remaining`.
+    let mut todo: Vec<u8> = Vec::zeroed(n);
+    let mut d = 0;
+    while d < n {
+        let decl = store.decls[d];
+        let partial = decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0;
+        if decl.flags & UNSAFE == 0 && !partial {
+            todo[d] = 1;
+        }
+        d += 1;
+    }
+    let mut seen: Vec<u32> = Vec::zeroed(store.nodes.len());
+    let mut work: Vec<u32> = Vec::new();
+    let mut deps: Vec<u32> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut root = 0;
+    while root < n {
+        if todo[root] != 0 {
+            todo[root] = 0;
+            let start = deps.len();
+            used(store, root, &mut seen, &mut work, &mut deps);
+            stack.push(Frame { decl: root, start, end: deps.len() });
+        }
+        while stack.len() > 0 {
+            let top = stack.len() - 1;
+            let frame = stack[top];
+            if frame.start < frame.end {
+                stack[top].start += 1;
+                let next = deps[frame.start] as usize;
+                if todo[next] != 0 {
+                    todo[next] = 0;
+                    let start = deps.len();
+                    used(store, next, &mut seen, &mut work, &mut deps);
+                    stack.push(Frame { decl: next, start, end: deps.len() });
+                }
+                continue;
+            }
+            stack.truncate(top);
+            if top == 0 {
+                deps.truncate(0);
+            }
+            let kind = store.decls[frame.decl].kind;
+            let plain = kind == DeclKind::Axiom || kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque;
+            if !plain {
+                return Ok(Outcome::Declined(frame.decl, Stop::Later));
+            }
+            match checker.check_plain(store, &env, frame.decl) {
+                Ok(()) => env.added[frame.decl] = 1,
+                Err(Stop::Reject(why)) => return Ok(Outcome::Rejected(frame.decl, why)),
+                Err(stop) => return Ok(Outcome::Declined(frame.decl, stop)),
+            }
+        }
+        root += 1;
+    }
+    Ok(Outcome::Accepted)
+}

@@ -288,6 +288,13 @@ record and a name number above 32 bits.
   thread and 1.5 GB.
 - **Levels with identity** (`kernel/src/level.rt`): objects over classes of
   content; the review's case holds in both directions in a unit test.
+- **K0 begun** (`kernel/src/term.rt`, `check.rt`, `replay.rt`; `orleans check
+  FILE`): terms as objects, Lean 4.37's type checker function by function
+  with its five tables and two sets, and replay by dependencies. It gives
+  Lean's verdict on the 14 oracle cases that need no inductive type, literal
+  or projection, the eight level cases among them, and declines the rest.
+  Next: inductive types and recursors (`inductive.cpp`), projections, the
+  quotient, literals and `Nat`'s arithmetic, unsafe and partial definitions.
 - **LeanOx compared** (`reviews/2026-12-25-leanox.md`): its build here differs
   from Lean 4.37 on 8 of the 19 oracle cases.
 - Reader, after the review: a `let`'s name is resolved, `decl_of` covers every

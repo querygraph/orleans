@@ -28,6 +28,10 @@ pub enum Stop {
     TooMany,
     /// A level nested deeper than `DEPTH`.
     TooDeep,
+    /// What the kernel doesn't do yet. A decline, like the two above.
+    Later,
+    /// Lean's kernel rejects the declaration: one of `check::reject`.
+    Reject(u32),
 }
 
 /// How deep `max` and `imax` may nest. Lean has no such number: it runs out of stack.
@@ -804,6 +808,41 @@ impl Levels {
 
     pub fn is_zero(&self, level: u32) -> bool {
         self.class(level) == 0
+    }
+
+    /// `normalizes_to_zero`.
+    pub fn normalizes_to_zero(&self, store: &Store, level: u32) -> bool {
+        let node = self.look(store, level);
+        if node.kind == ZERO {
+            true
+        } else if node.kind == MAX {
+            self.normalizes_to_zero(store, node.a) && self.normalizes_to_zero(store, node.b)
+        } else if node.kind == IMAX {
+            self.normalizes_to_zero(store, node.b)
+        } else {
+            false
+        }
+    }
+
+    /// `get_undef_param`: whether the level has a parameter that isn't one of `params`.
+    pub fn has_undef_param(&self, store: &Store, level: u32, params: &[u32]) -> bool {
+        let node = self.look(store, level);
+        if !self.classes.has_param(node.class) {
+            false
+        } else if node.kind == PARAM {
+            let mut k = 0;
+            while k < params.len() {
+                if params[k] == node.a {
+                    return false;
+                }
+                k += 1;
+            }
+            true
+        } else if node.kind == SUCC {
+            self.has_undef_param(store, node.a, params)
+        } else {
+            self.has_undef_param(store, node.a, params) || self.has_undef_param(store, node.b, params)
+        }
     }
 
     pub fn has_param(&self, level: u32) -> bool {
