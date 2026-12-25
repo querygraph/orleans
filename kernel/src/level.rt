@@ -1,18 +1,22 @@
 //! Universe levels, as `src/kernel/level.cpp` of Lean 4.37.0 decides them.
 //!
-//! Levels are hash-consed, so `==` in Lean's code is `==` of ids here. A `Levels` starts as the
-//! store's levels, each under its one id (a file may write one level twice), and a worker adds to
-//! it while it checks a declaration and takes that off again with `reset`.
+//! Lean has three relations on levels, and they are kept apart here (DESIGN.md, 5.1):
 //!
-//! Lean's `normalize` finds many equal levels to be one, not all of them, and which ones depends
-//! on the order of a `max`'s arguments: that order is by parameters' names (`name::cmp_core`),
-//! which `Store::name_order` gives. It may never be by ids.
+//! - **Which object a level is.** `instantiate` keeps a `max` or `imax` when its operands come
+//!   back as the very objects they were, and builds it again with `mk_max` or `mk_imax`
+//!   otherwise, and those simplify. Lean 4.37 can tell the two results apart, so a verdict can
+//!   depend on it (ASTRA-REVIEW1.md, finding 1; `tests/oracle/level-identity-*`). A `Levels` is
+//!   a table of objects: those of the store under the store's ids, since Lean's reader makes one
+//!   object for each `il` line, and after them the ones the kernel makes, a new one wherever Lean
+//!   allocates and an old one wherever Lean returns its argument.
+//! - **Content**, Lean's `==`. Every object has a class, and two objects are `==` when they have
+//!   one class. `Classes` holds one node for each content.
+//! - **Being one universe**, `is_equivalent`, and `is_geq`. Both go by `normalize`, which looks
+//!   at content only, so they are asked of classes.
 //!
-//! **Known wrong, to be rebuilt (DESIGN.md, 5.1).** Lean's `instantiate` keeps a `max` or `imax`
-//! node when its children come back pointer-identical and rebuilds it otherwise, and 4.37 can
-//! tell the two results apart. This module interns by content, so it can't say which object a
-//! level is, and a checker built on it would accept a file that Lean rejects
-//! (ASTRA-REVIEW1.md, finding 1). Nothing uses it yet.
+//! `normalize` finds many equal levels to be one, not all of them, and which ones depends on the
+//! order of a `max`'s arguments: that order is by parameters' names (`name::cmp_core`), which
+//! `Store::name_order` gives. It may never be by ids.
 
 use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
 use orleans_term::{LevelNode, Store};
@@ -31,8 +35,9 @@ const DEPTH: u32 = 4096;
 
 const LIMIT: usize = 0xffff_ffff;
 
+/// One node for each content of a level.
 #[derive(Drop)]
-pub struct Levels {
+pub struct Classes {
     /// `nodes[0]` is zero. A node's operands are before it.
     nodes: Vec<LevelNode>,
     /// Open addressing over ids plus one, 0 for an empty slot. Its length is a power of two and at
@@ -58,14 +63,15 @@ fn hash(kind: u32, a: u32, b: u32) -> usize {
     ((h >> 29) ^ h) as usize
 }
 
-impl Levels {
-    /// The store's levels. A store's level has its operands before it, so one pass takes them.
-    pub fn new(store: &Store) -> Result<Levels, Stop> {
+impl Classes {
+    /// The classes of the store's levels. A store's level has its operands before it, so one
+    /// pass takes them.
+    pub fn new(store: &Store) -> Result<Classes, Stop> {
         let mut nodes = Vec::new();
         nodes.push(LevelNode { kind: ZERO, a: 0, b: 0, has_param: false });
         let mut norm = Vec::new();
         norm.push(0);
-        let mut levels = Levels {
+        let mut levels = Classes {
             nodes,
             table: Vec::zeroed(1 << 10),
             norm,
@@ -594,9 +600,216 @@ impl Levels {
     }
 }
 
+/// A level that the kernel made: its kind, its operands as objects, and its class.
+#[derive(Clone, Copy, Drop)]
+struct Made {
+    kind: u32,
+    a: u32,
+    b: u32,
+    class: u32,
+}
+
+/// Levels as objects. An id below the store's count of levels is that level of the store; the
+/// others were made here since the last `reset`.
+#[derive(Drop)]
+pub struct Levels {
+    classes: Classes,
+    /// How many levels the store has.
+    base: usize,
+    made: Vec<Made>,
+}
+
+impl Levels {
+    pub fn new(store: &Store) -> Result<Levels, Stop> {
+        Ok(Levels { classes: Classes::new(store)?, base: store.levels.len(), made: Vec::new() })
+    }
+
+    /// Takes off every level made since `new` or the last `reset`.
+    pub fn reset(&mut self) {
+        self.classes.reset();
+        self.made.truncate(0);
+    }
+
+    pub fn len(&self) -> usize {
+        self.base + self.made.len()
+    }
+
+    /// The kind, the operands and the class of an object.
+    fn look(&self, store: &Store, level: u32) -> Made {
+        let at = level as usize;
+        if at < self.base {
+            let node = store.levels[at];
+            Made { kind: node.kind, a: node.a, b: node.b, class: self.classes.of_store(level) }
+        } else {
+            self.made[at - self.base]
+        }
+    }
+
+    /// The content of a level: two levels are `==` in Lean when their classes are one.
+    pub fn class(&self, level: u32) -> u32 {
+        let at = level as usize;
+        if at < self.base { self.classes.of_store(level) } else { self.made[at - self.base].class }
+    }
+
+    /// Lean's `==`.
+    pub fn same(&self, l1: u32, l2: u32) -> bool {
+        self.class(l1) == self.class(l2)
+    }
+
+    fn make(&mut self, kind: u32, a: u32, b: u32, class: u32) -> Result<u32, Stop> {
+        if self.len() >= LIMIT {
+            return Err(Stop::TooMany);
+        }
+        self.made.push(Made { kind, a, b, class });
+        Ok((self.len() - 1) as u32)
+    }
+
+    /// `mk_succ`: always a new object.
+    pub fn succ(&mut self, of: u32) -> Result<u32, Stop> {
+        let class = self.classes.succ(self.class(of))?;
+        self.make(SUCC, of, 0, class)
+    }
+
+    /// `mk_univ_param`, of a name of the store: a new object.
+    pub fn param(&mut self, name: u32) -> Result<u32, Stop> {
+        let class = self.classes.param(name)?;
+        self.make(PARAM, name, 0, class)
+    }
+
+    /// `mk_max`: one of its arguments where Lean returns one, a new object otherwise.
+    pub fn max(&mut self, store: &Store, l1: u32, l2: u32) -> Result<u32, Stop> {
+        let c1 = self.class(l1);
+        let c2 = self.class(l2);
+        let (base1, k1) = self.classes.offset(c1);
+        let (base2, k2) = self.classes.offset(c2);
+        if base1 == 0 && base2 == 0 {
+            return Ok(if k1 >= k2 { l1 } else { l2 });
+        }
+        if c1 == c2 {
+            return Ok(l1);
+        }
+        if c1 == 0 {
+            return Ok(l2);
+        }
+        if c2 == 0 {
+            return Ok(l1);
+        }
+        let n1 = self.look(store, l1);
+        let n2 = self.look(store, l2);
+        if n2.kind == MAX && (self.class(n2.a) == c1 || self.class(n2.b) == c1) {
+            return Ok(l2);
+        }
+        if n1.kind == MAX && (self.class(n1.a) == c2 || self.class(n1.b) == c2) {
+            return Ok(l1);
+        }
+        if base1 == base2 {
+            return Ok(if k1 > k2 { l1 } else { l2 });
+        }
+        let class = self.classes.max_core(c1, c2)?;
+        self.make(MAX, l1, l2, class)
+    }
+
+    /// `mk_imax`.
+    pub fn imax(&mut self, store: &Store, l1: u32, l2: u32) -> Result<u32, Stop> {
+        let c1 = self.class(l1);
+        let c2 = self.class(l2);
+        if self.classes.is_not_zero(c2, 0)? {
+            self.max(store, l1, l2)
+        } else if c2 == 0 {
+            Ok(l2)
+        } else if c1 == 0 || c1 == self.classes.one {
+            Ok(l2)
+        } else if c1 == c2 {
+            Ok(l1)
+        } else {
+            let class = self.classes.imax_core(c1, c2)?;
+            self.make(IMAX, l1, l2, class)
+        }
+    }
+
+    /// `instantiate`: `level` with each of `params`, names of the store, replaced by the object
+    /// at its place in `values`. A part that no parameter reaches is the object it was.
+    pub fn instantiate(&mut self, store: &Store, level: u32, params: &[u32], values: &[u32]) -> Result<u32, Stop> {
+        self.instantiate_at(store, level, params, values, 0)
+    }
+
+    fn instantiate_at(&mut self, store: &Store, level: u32, params: &[u32], values: &[u32], depth: u32) -> Result<u32, Stop> {
+        let node = self.look(store, level);
+        if !self.classes.has_param(node.class) {
+            return Ok(level);
+        }
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        if node.kind == PARAM {
+            let mut k = 0;
+            while k < params.len() && k < values.len() {
+                if params[k] == node.a {
+                    return Ok(values[k]);
+                }
+                k += 1;
+            }
+            Ok(level)
+        } else if node.kind == SUCC {
+            // `update_succ` down a chain of successors, without the stack: if what is under them
+            // comes back as the object it was, so does every successor.
+            let mut under = level;
+            let mut times = 0;
+            loop {
+                let here = self.look(store, under);
+                if here.kind != SUCC {
+                    break;
+                }
+                under = here.a;
+                times += 1;
+            }
+            let new = self.instantiate_at(store, under, params, values, depth + 1)?;
+            if new == under {
+                return Ok(level);
+            }
+            let mut made = new;
+            let mut k = 0;
+            while k < times {
+                made = self.succ(made)?;
+                k += 1;
+            }
+            Ok(made)
+        } else {
+            let left = self.instantiate_at(store, node.a, params, values, depth + 1)?;
+            let right = self.instantiate_at(store, node.b, params, values, depth + 1)?;
+            // `update_max`: by identity, not by content.
+            if left == node.a && right == node.b {
+                Ok(level)
+            } else if node.kind == MAX {
+                self.max(store, left, right)
+            } else {
+                self.imax(store, left, right)
+            }
+        }
+    }
+
+    /// `is_equivalent`.
+    pub fn is_equivalent(&mut self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
+        let c1 = self.class(l1);
+        let c2 = self.class(l2);
+        self.classes.is_equivalent(store, c1, c2)
+    }
+
+    /// `is_geq`.
+    pub fn is_geq(&mut self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
+        let c1 = self.class(l1);
+        let c2 = self.class(l2);
+        self.classes.is_geq(store, c1, c2)
+    }
+
+    pub fn is_zero(&self, level: u32) -> bool {
+        self.class(level) == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Levels;
+    use super::{Classes, Levels};
     use orleans_term::Store;
 
     /// A store with the names `b` and `a`, added in that order, so ids and names disagree.
@@ -610,7 +823,7 @@ mod tests {
     #[test]
     fn makes_max_and_imax_as_lean_does() {
         let (store, a, _) = two_names();
-        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        let Ok(mut levels) = Classes::new(&store) else { panic!() };
         let Ok(one) = levels.succ(0) else { panic!() };
         let Ok(two) = levels.succ(one) else { panic!() };
         let Ok(u) = levels.param(a) else { panic!() };
@@ -628,7 +841,7 @@ mod tests {
     fn orders_parameters_by_name_and_not_by_id() {
         let (store, a, b) = two_names();
         assert!(b < a && store.name_order(a, b) < 0);
-        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        let Ok(mut levels) = Classes::new(&store) else { panic!() };
         let Ok(pa) = levels.param(a) else { panic!() };
         let Ok(pb) = levels.param(b) else { panic!() };
         let Ok(pa1) = levels.succ(pa) else { panic!() };
@@ -651,7 +864,7 @@ mod tests {
     #[test]
     fn normalizes_compares_and_instantiates() {
         let (store, a, b) = two_names();
-        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        let Ok(mut levels) = Classes::new(&store) else { panic!() };
         let before = levels.len();
         let Ok(one) = levels.succ(0) else { panic!() };
         let Ok(u) = levels.param(a) else { panic!() };
@@ -680,5 +893,38 @@ mod tests {
         assert!(levels.len() == before && levels.succ(0) == Ok(one));
         let Ok(again) = levels.param(a) else { panic!() };
         assert!(again == u);
+    }
+
+    /// `X.{a,b} : Sort (imax b (a+1))`, as in tests/oracle/level-identity-*: the levels of the
+    /// file are a, b, a+1, imax b (a+1), max b (a+1) and b again.
+    #[test]
+    fn keeps_a_level_that_gets_its_own_objects_back() {
+        let (mut store, a, b) = two_names();
+        let Ok(la) = store.level_param(a) else { panic!() };
+        let Ok(lb) = store.level_param(b) else { panic!() };
+        let Ok(la1) = store.level_succ(la) else { panic!() };
+        let Ok(imax) = store.level_max(true, lb, la1) else { panic!() };
+        let Ok(max) = store.level_max(false, lb, la1) else { panic!() };
+        let Ok(twin) = store.level_param(b) else { panic!() };
+        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        assert!(lb != twin && levels.same(lb, twin));
+        // With the very objects that it names, the type of X stays imax b (a+1), which Lean 4.37
+        // doesn't find to be max b (a+1): Lean accepts T : Sort (imax ..) and rejects the other.
+        let Ok(kept) = levels.instantiate(&store, imax, &[a, b], &[la, lb]) else { panic!() };
+        assert!(kept == imax);
+        assert!(levels.is_equivalent(&store, kept, imax) == Ok(true));
+        assert!(levels.is_equivalent(&store, kept, max) == Ok(false));
+        // With another object for b it is built again, by mk_imax, as max b (a+1): unsorted, and
+        // equal in content to the file's max, so Lean accepts that one and rejects the imax.
+        let Ok(built) = levels.instantiate(&store, imax, &[a, b], &[la, twin]) else { panic!() };
+        assert!(built != imax && levels.same(built, max));
+        assert!(levels.is_equivalent(&store, built, max) == Ok(true));
+        assert!(levels.is_equivalent(&store, built, imax) == Ok(false));
+        // A level without parameters, and one whose parameters aren't named, are themselves.
+        assert!(levels.instantiate(&store, 0, &[a], &[la]) == Ok(0));
+        assert!(levels.instantiate(&store, la1, &[b], &[lb]) == Ok(la1));
+        let before = store.levels.len();
+        levels.reset();
+        assert!(levels.len() == before);
     }
 }
