@@ -286,6 +286,10 @@ record and a name number above 32 bits.
   the review and one experiment of ours) and keeps its verdicts in
   `expected.tsv`. On Lean.ndjson that checker takes 234 s of CPU on one
   thread and 1.5 GB.
+- **Levels with identity** (`kernel/src/level.rt`): objects over classes of
+  content; the review's case holds in both directions in a unit test.
+- **LeanOx compared** (`reviews/2026-12-25-leanox.md`): its build here differs
+  from Lean 4.37 on 8 of the 19 oracle cases.
 - Reader, after the review: a `let`'s name is resolved, `decl_of` covers every
   name, a mask that can't be exact says so (`INEXACT`), and `Info::has_oracle`
   says whether a file is of the pair Orleans is held against.

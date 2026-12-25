@@ -345,8 +345,12 @@ review's cases are in `tests/oracle` and all reproduce (`expected.tsv`).
    `Name.quickCmp` order (by hash first), and the hash map only feeds them. A constant's
    dependencies are replayed before it, so **which declarations are accepted doesn't depend on
    the order**, only which error comes first. Reproducing Lean's first error needs Lean's
-   `Name.hash`. One case is left to ask Lean: a `Nat` literal in a declaration that doesn't name
-   `Nat`, replayed before `Nat` (string literals have such a rule, `Replay.lean:186–190`).
+   `Name.hash`. A literal is no exception, by argument and not by experiment: a checked `Nat`
+   literal's type is the constant `Nat`, which has to be compared with a type that reaches that
+   constant by naming it, through used constants that are all replayed first; `Nat.succ`,
+   `Nat.zero` and the arithmetic are found by name only when the other side names them. Strings
+   are the one case Lean handles by hand (`String.ofList` and `Char.ofNat` first,
+   `Replay.lean:186–190`), and the port does the same.
 
 5. **K0's cost. Measured.** Lean 4.37.0's own checker on `Lean.ndjson` in the bench container:
    **234 s of CPU on one thread, 1.5 GB**, reading included (one run). slean takes 68 s there
@@ -354,6 +358,12 @@ review's cases are in `tests/oracle` and all reproduce (`expected.tsv`).
    one thread, so K0 is the judge and the fallback for a failing declaration, and can't be the
    kernel that is timed. The release question for K1 (section 7) is therefore the main one for
    the next review.
+
+**LeanOx on the same cases** (`reviews/2026-12-25-leanox.md`): the build on this machine
+differs from Lean 4.37 on eight of the nineteen: it accepts the four level cases Lean rejects
+(levels by content), and refuses a forward reference, a partial definition, a file whose
+`numIndices` is wrong and the redefined `Nat.add` that Lean accepts. Each is a choice this
+design made the other way after the first review, and the cases now show what the choice costs.
 
 Also found while doing this: Lean 4.37's reader takes a line with keys it doesn't know, and
 Orleans declines it (as Lean 4.38's reader refuses it). That is a decline on a file the oracle
