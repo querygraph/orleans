@@ -805,6 +805,10 @@ impl Levels {
     pub fn is_zero(&self, level: u32) -> bool {
         self.class(level) == 0
     }
+
+    pub fn has_param(&self, level: u32) -> bool {
+        self.classes.has_param(self.class(level))
+    }
 }
 
 #[cfg(test)]

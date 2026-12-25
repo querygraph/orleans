@@ -1,0 +1,701 @@
+//! Terms, as `src/kernel/expr.cpp`, `instantiate.cpp`, `abstract.cpp` and `expr_eq_fn.cpp` of
+//! Lean 4.37.0 make and compare them.
+//!
+//! A `Terms` is a table of objects, as `Levels` is: the store's terms under the store's ids, and
+//! after them the ones the kernel makes while it checks one declaration. Nothing is interned: two
+//! terms of one content are two objects, and `equal` is Lean's `==`.
+//!
+//! Lean's traversals (`replace_tpl`) remember the result for a shared object at an offset. Which
+//! objects are shared only changes how much is built and never what it denotes, so here every
+//! object at an offset is remembered.
+//!
+//! Invariant: a term's operands are terms with smaller ids, a `Sort`'s level and a constant's
+//! levels are objects of the `Levels` in use, and a constant's list is in the store's list pool
+//! or in `lists` here, after its count.
+
+use crate::level::{Levels, Stop};
+use orleans_term::expr;
+use orleans_term::Store;
+
+pub const BVAR: u32 = 0;
+pub const SORT: u32 = 1;
+pub const CONST: u32 = 2;
+pub const APP: u32 = 3;
+pub const LAM: u32 = 4;
+pub const PI: u32 = 5;
+pub const LET: u32 = 6;
+pub const PROJ: u32 = 7;
+pub const NAT: u32 = 8;
+pub const BIGNAT: u32 = 9;
+pub const STR: u32 = 10;
+pub const MDATA: u32 = 11;
+/// A free variable. `a`: its number, which no other variable of the checker has.
+pub const FVAR: u32 = 12;
+
+pub const HAS_PARAM: u32 = 1;
+pub const HAS_FVAR: u32 = 2;
+/// A `let` that Lean marked as not dependent.
+pub const NONDEP: u32 = 4;
+/// Two bits of a binder, from here.
+pub const INFO_SHIFT: u32 = 3;
+const CARRIED: u32 = HAS_PARAM | HAS_FVAR;
+
+/// How deep a traversal goes before the file is declined. Lean has no such number.
+const DEPTH: u32 = 20_000;
+const LIMIT: usize = 0xffff_ffff;
+
+/// A term, with the fields of the store's node: see `orleans_term::expr::Kind`.
+#[derive(Clone, Copy, Drop)]
+pub struct Tm {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub bits: u32,
+    /// One more than the largest loose de Bruijn index, or 0.
+    pub loose: u32,
+    pub hash: u32,
+}
+
+impl Tm {
+    pub fn has_param(&self) -> bool {
+        self.bits & HAS_PARAM != 0
+    }
+
+    pub fn has_fvar(&self) -> bool {
+        self.bits & HAS_FVAR != 0
+    }
+
+    pub fn info(&self) -> u32 {
+        (self.bits >> INFO_SHIFT) & 3
+    }
+}
+
+/// From keys to values, emptied in time proportional to what it holds.
+#[derive(Drop)]
+struct Memo {
+    /// Keys plus one, 0 for an empty slot. A power of two long, at most half in use.
+    keys: Vec<u64>,
+    values: Vec<u32>,
+    used: Vec<u32>,
+}
+
+fn spread(key: u64) -> usize {
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h >> 32) ^ h) as usize
+}
+
+impl Memo {
+    fn new() -> Memo {
+        Memo { keys: Vec::zeroed(1 << 10), values: Vec::zeroed(1 << 10), used: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        let mut k = 0;
+        while k < self.used.len() {
+            self.keys[self.used[k] as usize] = 0;
+            k += 1;
+        }
+        self.used.truncate(0);
+    }
+
+    fn get(&self, key: u64) -> Option<u32> {
+        let mask = self.keys.len() - 1;
+        let mut slot = spread(key) & mask;
+        loop {
+            let there = self.keys[slot];
+            if there == 0 {
+                return None;
+            }
+            if there == key + 1 {
+                return Some(self.values[slot]);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn put(&mut self, key: u64, value: u32) {
+        if (self.used.len() + 1) * 2 > self.keys.len() {
+            let size = self.keys.len() * 2;
+            let mut keys: Vec<u64> = Vec::zeroed(size);
+            let mut values: Vec<u32> = Vec::zeroed(size);
+            let mask = size - 1;
+            let mut k = 0;
+            while k < self.used.len() {
+                let old = self.used[k] as usize;
+                let mut slot = spread(self.keys[old] - 1) & mask;
+                while keys[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                keys[slot] = self.keys[old];
+                values[slot] = self.values[old];
+                self.used[k] = slot as u32;
+                k += 1;
+            }
+            self.keys = keys;
+            self.values = values;
+        }
+        let mask = self.keys.len() - 1;
+        let mut slot = spread(key) & mask;
+        while self.keys[slot] != 0 {
+            if self.keys[slot] == key + 1 {
+                self.values[slot] = value;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        self.keys[slot] = key + 1;
+        self.values[slot] = value;
+        self.used.push(slot as u32);
+    }
+}
+
+fn mix(h: u32, x: u32) -> u32 {
+    let m = (h.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9);
+    m ^ (m >> 15)
+}
+
+fn bytes_hash(seed: u32, bytes: &[u8]) -> u32 {
+    let mut h = seed;
+    let mut k = 0;
+    while k < bytes.len() {
+        h = mix(h, bytes[k] as u32);
+        k += 1;
+    }
+    h
+}
+
+/// What a traversal does at a variable.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Op {
+    /// `lift_loose_bvars(e, start, d)`.
+    Lift,
+    /// `instantiate(e, start, n, subst)`.
+    Inst,
+    /// `instantiate_rev(e, n, subst)`.
+    InstRev,
+    /// `abstract(e, n, subst)`.
+    Abstract,
+    /// `instantiate_lparams(e, params, values)`.
+    Params,
+}
+
+#[derive(Drop)]
+pub struct Terms {
+    /// How many terms the store has.
+    base: usize,
+    /// How many words the store's list pool has.
+    list_base: usize,
+    /// The hashes of the store's terms.
+    hashes: Vec<u32>,
+    made: Vec<Tm>,
+    lists: Vec<u32>,
+    memo: Memo,
+    lifts: Memo,
+    equals: Memo,
+    /// How many free variables were made.
+    fvars: u32,
+}
+
+impl Terms {
+    /// Hashes the store's terms: an operand is before the term that has it, so one pass does.
+    pub fn new(store: &Store, levels: &Levels) -> Terms {
+        let mut terms = Terms {
+            base: store.nodes.len(),
+            list_base: store.lists.len(),
+            hashes: Vec::zeroed(store.nodes.len()),
+            made: Vec::new(),
+            lists: Vec::new(),
+            memo: Memo::new(),
+            lifts: Memo::new(),
+            equals: Memo::new(),
+            fvars: 0,
+        };
+        let mut k = 0;
+        while k < store.nodes.len() {
+            let node = store.nodes[k];
+            let h = terms.hash_of(store, levels, node.head & 15, node.a, node.b, node.c);
+            terms.hashes[k] = h;
+            k += 1;
+        }
+        terms
+    }
+
+    /// Takes off every term made since `new` or the last `reset`.
+    pub fn reset(&mut self) {
+        self.made.truncate(0);
+        self.lists.truncate(0);
+        self.fvars = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.base + self.made.len()
+    }
+
+    pub fn look(&self, store: &Store, id: u32) -> Tm {
+        let at = id as usize;
+        if at >= self.base {
+            return self.made[at - self.base];
+        }
+        let node = store.nodes[at];
+        let kind = node.head & 15;
+        let mut bits = if node.head & expr::HAS_PARAM != 0 { HAS_PARAM } else { 0 };
+        if kind == LAM || kind == PI {
+            bits |= ((node.head >> expr::BINDER_SHIFT) & 3) << INFO_SHIFT;
+        }
+        if kind == LET && node.head & expr::NONDEP != 0 {
+            bits |= NONDEP;
+        }
+        Tm { kind, a: node.a, b: node.b, c: node.c, bits, loose: node.head >> expr::LOOSE_SHIFT, hash: self.hashes[at] }
+    }
+
+    /// The levels of a constant, from its `b`.
+    pub fn levels_of<'a>(&'a self, store: &'a Store, at: u32) -> &'a [u32] {
+        let at = at as usize;
+        if at < self.list_base {
+            let n = store.lists[at] as usize;
+            &store.lists[at + 1..at + 1 + n]
+        } else {
+            let at = at - self.list_base;
+            let n = self.lists[at] as usize;
+            &self.lists[at + 1..at + 1 + n]
+        }
+    }
+
+    fn hash_at(&self, id: u32) -> u32 {
+        let at = id as usize;
+        if at < self.base { self.hashes[at] } else { self.made[at - self.base].hash }
+    }
+
+    /// A hash that agrees with `equal`: binders' names and marks aren't in it, and a level is in
+    /// it by its content.
+    fn hash_of(&self, store: &Store, levels: &Levels, kind: u32, a: u32, b: u32, c: u32) -> u32 {
+        let h = mix(0x8422_2325, kind);
+        if kind == BVAR || kind == FVAR {
+            mix(h, a)
+        } else if kind == SORT {
+            mix(h, levels.class(a))
+        } else if kind == CONST {
+            let list = self.levels_of(store, b);
+            let mut h = mix(h, a);
+            let mut k = 0;
+            while k < list.len() {
+                h = mix(h, levels.class(list[k]));
+                k += 1;
+            }
+            h
+        } else if kind == APP || kind == LAM || kind == PI {
+            mix(mix(h, self.hash_at(a)), self.hash_at(b))
+        } else if kind == LET {
+            mix(mix(mix(h, self.hash_at(a)), self.hash_at(b)), self.hash_at(c))
+        } else if kind == PROJ {
+            mix(mix(mix(h, a), b), self.hash_at(c))
+        } else if kind == NAT {
+            mix(mix(h, a), b)
+        } else if kind == BIGNAT || kind == STR {
+            bytes_hash(h, &store.text[a as usize..(a + b) as usize])
+        } else {
+            mix(h, self.hash_at(a))
+        }
+    }
+
+    fn make(&mut self, store: &Store, levels: &Levels, kind: u32, a: u32, b: u32, c: u32, bits: u32, loose: u32) -> Result<u32, Stop> {
+        if self.len() >= LIMIT || loose > expr::MAX_LOOSE {
+            return Err(Stop::TooMany);
+        }
+        let hash = self.hash_of(store, levels, kind, a, b, c);
+        self.made.push(Tm { kind, a, b, c, bits, loose, hash });
+        Ok((self.len() - 1) as u32)
+    }
+
+    pub fn bvar(&mut self, store: &Store, levels: &Levels, index: u32) -> Result<u32, Stop> {
+        if index >= expr::MAX_LOOSE {
+            return Err(Stop::TooMany);
+        }
+        self.make(store, levels, BVAR, index, 0, 0, 0, index + 1)
+    }
+
+    /// A free variable that is no other one.
+    pub fn fresh(&mut self, store: &Store, levels: &Levels) -> Result<u32, Stop> {
+        self.fvars += 1;
+        let number = self.fvars;
+        self.make(store, levels, FVAR, number, 0, 0, HAS_FVAR, 0)
+    }
+
+    pub fn sort(&mut self, store: &Store, levels: &Levels, level: u32) -> Result<u32, Stop> {
+        let bits = if levels.has_param(level) { HAS_PARAM } else { 0 };
+        self.make(store, levels, SORT, level, 0, 0, bits, 0)
+    }
+
+    pub fn constant(&mut self, store: &Store, levels: &Levels, name: u32, list: &[u32]) -> Result<u32, Stop> {
+        let mut bits = 0;
+        let mut at = 0;
+        if list.len() > 0 {
+            if self.list_base + self.lists.len() + list.len() + 1 >= LIMIT {
+                return Err(Stop::TooMany);
+            }
+            let mut k = 0;
+            while k < list.len() {
+                if levels.has_param(list[k]) {
+                    bits = HAS_PARAM;
+                }
+                k += 1;
+            }
+            at = (self.list_base + self.lists.len()) as u32;
+            self.lists.push(list.len() as u32);
+            self.lists.extend_from_slice(list);
+        }
+        self.make(store, levels, CONST, name, at, 0, bits, 0)
+    }
+
+    pub fn app(&mut self, store: &Store, levels: &Levels, function: u32, argument: u32) -> Result<u32, Stop> {
+        let f = self.look(store, function);
+        let x = self.look(store, argument);
+        let loose = if f.loose > x.loose { f.loose } else { x.loose };
+        self.make(store, levels, APP, function, argument, 0, (f.bits | x.bits) & CARRIED, loose)
+    }
+
+    /// `kind` is `LAM` or `PI`.
+    pub fn binder(&mut self, store: &Store, levels: &Levels, kind: u32, info: u32, name: u32, ty: u32, body: u32) -> Result<u32, Stop> {
+        let t = self.look(store, ty);
+        let b = self.look(store, body);
+        let under = if b.loose > 0 { b.loose - 1 } else { 0 };
+        let loose = if t.loose > under { t.loose } else { under };
+        let bits = ((t.bits | b.bits) & CARRIED) | ((info & 3) << INFO_SHIFT);
+        self.make(store, levels, kind, ty, body, name, bits, loose)
+    }
+
+    pub fn let_in(&mut self, store: &Store, levels: &Levels, nondep: bool, ty: u32, value: u32, body: u32) -> Result<u32, Stop> {
+        let t = self.look(store, ty);
+        let v = self.look(store, value);
+        let b = self.look(store, body);
+        let under = if b.loose > 0 { b.loose - 1 } else { 0 };
+        let mut loose = if t.loose > v.loose { t.loose } else { v.loose };
+        if under > loose {
+            loose = under;
+        }
+        let bits = ((t.bits | v.bits | b.bits) & CARRIED) | if nondep { NONDEP } else { 0 };
+        self.make(store, levels, LET, ty, value, body, bits, loose)
+    }
+
+    pub fn proj(&mut self, store: &Store, levels: &Levels, structure: u32, index: u32, of: u32) -> Result<u32, Stop> {
+        let e = self.look(store, of);
+        self.make(store, levels, PROJ, structure, index, of, e.bits & CARRIED, e.loose)
+    }
+
+    fn mdata(&mut self, store: &Store, levels: &Levels, of: u32) -> Result<u32, Stop> {
+        let e = self.look(store, of);
+        self.make(store, levels, MDATA, of, 0, 0, e.bits & CARRIED, e.loose)
+    }
+
+    /// `lift_loose_bvars(e, start, d)`.
+    pub fn lift(&mut self, store: &Store, levels: &mut Levels, e: u32, start: u32, d: u32) -> Result<u32, Stop> {
+        if d == 0 || start >= self.look(store, e).loose {
+            return Ok(e);
+        }
+        self.lifts.clear();
+        self.walk(store, levels, e, 0, Op::Lift, start, d, &[], &[], 0)
+    }
+
+    /// `instantiate(e, start, n, subst)`: the loose variable `start + i` becomes `subst[i]`.
+    pub fn instantiate(&mut self, store: &Store, levels: &mut Levels, e: u32, start: u32, subst: &[u32]) -> Result<u32, Stop> {
+        if start >= self.look(store, e).loose || subst.len() == 0 {
+            return Ok(e);
+        }
+        self.memo.clear();
+        self.walk(store, levels, e, 0, Op::Inst, start, 0, subst, &[], 0)
+    }
+
+    /// `instantiate(e, s)`.
+    pub fn instantiate1(&mut self, store: &Store, levels: &mut Levels, e: u32, s: u32) -> Result<u32, Stop> {
+        self.instantiate(store, levels, e, 0, &[s])
+    }
+
+    /// `instantiate_rev(e, n, subst)`: the loose variable `i` becomes `subst[n - i - 1]`.
+    pub fn instantiate_rev(&mut self, store: &Store, levels: &mut Levels, e: u32, subst: &[u32]) -> Result<u32, Stop> {
+        if self.look(store, e).loose == 0 {
+            return Ok(e);
+        }
+        self.memo.clear();
+        self.walk(store, levels, e, 0, Op::InstRev, 0, 0, subst, &[], 0)
+    }
+
+    /// `abstract(e, n, subst)`: the free variable `subst[i]` becomes the loose variable
+    /// `n - i - 1`. Each of `subst` must be a free variable.
+    pub fn abstract_fvars(&mut self, store: &Store, levels: &mut Levels, e: u32, subst: &[u32]) -> Result<u32, Stop> {
+        if !self.look(store, e).has_fvar() {
+            return Ok(e);
+        }
+        self.memo.clear();
+        self.walk(store, levels, e, 0, Op::Abstract, 0, 0, subst, &[], 0)
+    }
+
+    /// `instantiate_lparams(e, params, values)`, with `level.cpp`'s `instantiate` on each level.
+    pub fn instantiate_lparams(&mut self, store: &Store, levels: &mut Levels, e: u32, params: &[u32], values: &[u32]) -> Result<u32, Stop> {
+        if !self.look(store, e).has_param() {
+            return Ok(e);
+        }
+        self.memo.clear();
+        self.walk(store, levels, e, 0, Op::Params, 0, 0, values, params, 0)
+    }
+
+    /// `replace_tpl` with one of the five functions above.
+    fn walk(
+        &mut self,
+        store: &Store,
+        levels: &mut Levels,
+        e: u32,
+        offset: u32,
+        op: Op,
+        start: u32,
+        d: u32,
+        subst: &[u32],
+        params: &[u32],
+        depth: u32,
+    ) -> Result<u32, Stop> {
+        let t = self.look(store, e);
+        let skip = if op == Op::Lift || op == Op::Inst {
+            start + offset >= t.loose
+        } else if op == Op::InstRev {
+            offset >= t.loose
+        } else if op == Op::Abstract {
+            !t.has_fvar()
+        } else {
+            !t.has_param()
+        };
+        if skip {
+            return Ok(e);
+        }
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let key = ((offset as u64) << 32) | e as u64;
+        let known = if op == Op::Lift { self.lifts.get(key) } else { self.memo.get(key) };
+        if let Some(r) = known {
+            return Ok(r);
+        }
+        let n = subst.len() as u32;
+        let r = if t.kind == BVAR {
+            // Not skipped, so the index is at or above `start + offset`.
+            if op == Op::Lift {
+                if t.a >= expr::MAX_LOOSE - d {
+                    return Err(Stop::TooMany);
+                }
+                self.bvar(store, levels, t.a + d)?
+            } else if op == Op::Inst {
+                let s1 = start + offset;
+                if t.a - s1 < n {
+                    self.lift(store, levels, subst[(t.a - s1) as usize], 0, offset)?
+                } else {
+                    self.bvar(store, levels, t.a - n)?
+                }
+            } else if op == Op::InstRev {
+                if t.a - offset < n {
+                    self.lift(store, levels, subst[(n - (t.a - offset) - 1) as usize], 0, offset)?
+                } else {
+                    self.bvar(store, levels, t.a - n)?
+                }
+            } else {
+                e
+            }
+        } else if t.kind == FVAR {
+            let mut found = e;
+            if op == Op::Abstract {
+                let mut i = subst.len();
+                while i > 0 {
+                    i -= 1;
+                    if self.look(store, subst[i]).a == t.a {
+                        found = self.bvar(store, levels, offset + n - i as u32 - 1)?;
+                        break;
+                    }
+                }
+            }
+            found
+        } else if t.kind == SORT {
+            // Only `Params` gets here: nothing else is inside a sort.
+            let level = levels.instantiate(store, t.a, params, subst)?;
+            if level == t.a { e } else { self.sort(store, levels, level)? }
+        } else if t.kind == CONST {
+            let mut list: Vec<u32> = Vec::new();
+            list.extend_from_slice(self.levels_of(store, t.b));
+            let mut changed = false;
+            let mut k = 0;
+            while k < list.len() {
+                let level = levels.instantiate(store, list[k], params, subst)?;
+                if level != list[k] {
+                    changed = true;
+                    list[k] = level;
+                }
+                k += 1;
+            }
+            if changed { self.constant(store, levels, t.a, &list)? } else { e }
+        } else if t.kind == APP {
+            let f = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
+            let x = self.walk(store, levels, t.b, offset, op, start, d, subst, params, depth + 1)?;
+            if f == t.a && x == t.b { e } else { self.app(store, levels, f, x)? }
+        } else if t.kind == LAM || t.kind == PI {
+            let ty = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
+            let body = self.walk(store, levels, t.b, offset + 1, op, start, d, subst, params, depth + 1)?;
+            if ty == t.a && body == t.b { e } else { self.binder(store, levels, t.kind, t.info(), t.c, ty, body)? }
+        } else if t.kind == LET {
+            let ty = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
+            let value = self.walk(store, levels, t.b, offset, op, start, d, subst, params, depth + 1)?;
+            let body = self.walk(store, levels, t.c, offset + 1, op, start, d, subst, params, depth + 1)?;
+            if ty == t.a && value == t.b && body == t.c {
+                e
+            } else {
+                self.let_in(store, levels, t.bits & NONDEP != 0, ty, value, body)?
+            }
+        } else if t.kind == PROJ {
+            let of = self.walk(store, levels, t.c, offset, op, start, d, subst, params, depth + 1)?;
+            if of == t.c { e } else { self.proj(store, levels, t.a, t.b, of)? }
+        } else if t.kind == MDATA {
+            let of = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
+            if of == t.a { e } else { self.mdata(store, levels, of)? }
+        } else {
+            e
+        };
+        if op == Op::Lift {
+            self.lifts.put(key, r);
+        } else {
+            self.memo.put(key, r);
+        }
+        Ok(r)
+    }
+
+    /// Lean's `==` on terms (`is_equal`): binders' names and marks aren't compared, and levels
+    /// are compared by content.
+    pub fn equal(&mut self, store: &Store, levels: &Levels, x: u32, y: u32) -> Result<bool, Stop> {
+        if x == y {
+            return Ok(true);
+        }
+        if self.hash_at(x) != self.hash_at(y) {
+            return Ok(false);
+        }
+        self.equals.clear();
+        self.equal_at(store, levels, x, y, 0)
+    }
+
+    fn equal_at(&mut self, store: &Store, levels: &Levels, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        if x == y {
+            return Ok(true);
+        }
+        let s = self.look(store, x);
+        let t = self.look(store, y);
+        if s.hash != t.hash || s.kind != t.kind {
+            return Ok(false);
+        }
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let key = if x < y { ((x as u64) << 32) | y as u64 } else { ((y as u64) << 32) | x as u64 };
+        if self.equals.get(key).is_some() {
+            return Ok(true);
+        }
+        let same = if s.kind == BVAR || s.kind == FVAR {
+            s.a == t.a
+        } else if s.kind == SORT {
+            levels.same(s.a, t.a)
+        } else if s.kind == CONST {
+            let mut same = s.a == t.a;
+            if same {
+                let p = self.levels_of(store, s.b);
+                let q = self.levels_of(store, t.b);
+                same = p.len() == q.len();
+                let mut k = 0;
+                while same && k < p.len() {
+                    same = levels.same(p[k], q[k]);
+                    k += 1;
+                }
+            }
+            same
+        } else if s.kind == APP || s.kind == LAM || s.kind == PI {
+            self.equal_at(store, levels, s.b, t.b, depth + 1)? && self.equal_at(store, levels, s.a, t.a, depth + 1)?
+        } else if s.kind == LET {
+            (s.bits & NONDEP) == (t.bits & NONDEP)
+                && self.equal_at(store, levels, s.a, t.a, depth + 1)?
+                && self.equal_at(store, levels, s.b, t.b, depth + 1)?
+                && self.equal_at(store, levels, s.c, t.c, depth + 1)?
+        } else if s.kind == PROJ {
+            s.a == t.a && s.b == t.b && self.equal_at(store, levels, s.c, t.c, depth + 1)?
+        } else if s.kind == NAT {
+            s.a == t.a && s.b == t.b
+        } else if s.kind == BIGNAT || s.kind == STR {
+            s.b == t.b && store.text[s.a as usize..(s.a + s.b) as usize] == store.text[t.a as usize..(t.a + t.b) as usize]
+        } else {
+            self.equal_at(store, levels, s.a, t.a, depth + 1)?
+        };
+        if same {
+            self.equals.put(key, 1);
+        }
+        Ok(same)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Terms, APP, BVAR, LAM};
+    use crate::level::Levels;
+    use orleans_term::Store;
+
+    /// `fun (x : Sort 0) => f x #1`, with `f` a constant and `#1` loose.
+    #[test]
+    fn substitutes_lifts_and_abstracts_as_lean_does() {
+        let mut store = Store::new();
+        let Ok(f_name) = store.name_text(0, b"f") else { panic!() };
+        let Ok(x_name) = store.name_text(0, b"x") else { panic!() };
+        let Ok(prop) = store.sort(0) else { panic!() };
+        let Ok(f) = store.constant(f_name, &[]) else { panic!() };
+        let Ok(v0) = store.bvar(0) else { panic!() };
+        let Ok(v1) = store.bvar(1) else { panic!() };
+        let Ok(fx) = store.app(f, v0) else { panic!() };
+        let Ok(body) = store.app(fx, v1) else { panic!() };
+        let Ok(lam) = store.binder(true, 0, x_name, prop, body) else { panic!() };
+        store.freeze();
+        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        let mut terms = Terms::new(&store, &levels);
+
+        // A closed part is the object it was; the loose variable gets the argument, lifted.
+        let Ok(arg) = terms.app(&store, &levels, f, v0) else { panic!() };
+        let Ok(r) = terms.instantiate1(&store, &mut levels, lam, arg) else { panic!() };
+        let t = terms.look(&store, r);
+        assert!(r != lam && t.kind == LAM && t.a == prop && t.loose == 1);
+        let b = terms.look(&store, t.b);
+        assert!(b.kind == APP && b.a == fx);
+        let lifted = terms.look(&store, b.b);
+        assert!(lifted.kind == APP && lifted.a == f && terms.look(&store, lifted.b).a == 1);
+        assert!(terms.instantiate1(&store, &mut levels, prop, arg) == Ok(prop));
+
+        // Another object of the same content is `==`, and a different one isn't.
+        let Ok(again) = terms.instantiate1(&store, &mut levels, lam, arg) else { panic!() };
+        assert!(again != r && terms.equal(&store, &levels, again, r) == Ok(true));
+        assert!(terms.equal(&store, &levels, r, lam) == Ok(false));
+
+        // A free variable in and out again gives the body back.
+        let Ok(x) = terms.fresh(&store, &levels) else { panic!() };
+        let Ok(y) = terms.fresh(&store, &levels) else { panic!() };
+        let Ok(open) = terms.instantiate_rev(&store, &mut levels, body, &[y, x]) else { panic!() };
+        let o = terms.look(&store, open);
+        assert!(o.loose == 0 && o.has_fvar() && o.b == y);
+        let Ok(closed) = terms.abstract_fvars(&store, &mut levels, open, &[y, x]) else { panic!() };
+        assert!(closed != body && terms.equal(&store, &levels, closed, body) == Ok(true));
+        assert!(terms.equal(&store, &levels, x, y) == Ok(false));
+
+        // Variables above the ones replaced come down.
+        let Ok(v2) = store_free(&mut terms, &store, &levels, 2) else { panic!() };
+        let Ok(down) = terms.instantiate(&store, &mut levels, v2, 0, &[x, y]) else { panic!() };
+        let dn = terms.look(&store, down);
+        assert!(dn.kind == BVAR && dn.a == 0);
+        let Ok(up) = terms.lift(&store, &mut levels, body, 1, 3) else { panic!() };
+        let u = terms.look(&store, up);
+        assert!(u.a == fx && terms.look(&store, u.b).a == 4);
+
+        let before = store.nodes.len();
+        terms.reset();
+        assert!(terms.len() == before);
+    }
+
+    fn store_free(terms: &mut Terms, store: &Store, levels: &Levels, index: u32) -> Result<u32, crate::level::Stop> {
+        terms.bvar(store, levels, index)
+    }
+}

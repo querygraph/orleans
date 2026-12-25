@@ -7,8 +7,9 @@
 //! is gone before the next one, so a verdict depends on the declaration and on the environment
 //! before it, and on nothing that the worker checked earlier.
 //!
-//! So far: universe levels.
+//! So far: universe levels and terms.
 
 pub mod level;
+pub mod term;
 
 pub use level::{Levels, Stop};
