@@ -296,7 +296,8 @@ record and a name number above 32 bits.
   - Oracle cases: Lean's verdict on the 14 without an inductive type, and on
     the other four well-formed ones the answer Lean gives, reported as a
     decline because the block isn't checked yet.
-  - **`Lean.ndjson`: all 172,612 plain declarations pass, in 85.6 s on one
+  - **`Lean.ndjson`: every plain declaration that Lean replays passes (of 172,612; unsafe and
+    partial ones are skipped, as Lean skips them), in 85.6 s on one
     thread and 644 MB** (one run, bench container). Lean's checker takes 234 s
     there for everything, slean 68 s on one thread, Gruszka 14 s.
   - Not built: `add_inductive` (checking a block and making its recursors,

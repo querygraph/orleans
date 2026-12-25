@@ -90,7 +90,7 @@ fn main() {
         }
         Ok((store, _)) if command == "check" => {
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            match replay(&store, env::var("ORLEANS_TRACE").is_ok()) {
+            match replay(&store, env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads) {
                 Ok(Outcome::Accepted) => println!("accepted"),
                 Ok(Outcome::Rejected(decl, why)) => {
                     println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);

@@ -8,7 +8,10 @@
 //! Not built yet: inductive types, constructors, recursors and the quotient. A file that has one
 //! of them among what is replayed is declined.
 
-use crate::check::{Checker, Env};
+use crate::check::{Checker, Env, NEVER, name_text};
+use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use crate::level::Stop;
 use orleans_term::decl::{PARTIAL, UNSAFE};
 use orleans_term::{DeclKind, Store};
@@ -31,10 +34,13 @@ struct Frame {
     /// Where its used constants start and end in `deps`.
     start: usize,
     end: usize,
+    /// How many terms its types and values have.
+    weight: u32,
 }
 
 /// The constants of the terms in `work`, as declarations of the store, each once for `stamp`.
-fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) {
+fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) -> u32 {
+    let mut count = 0u32;
     while work.len() > 0 {
         let e = work[work.len() - 1];
         work.truncate(work.len() - 1);
@@ -42,6 +48,7 @@ fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, dep
             continue;
         }
         seen[e as usize] = stamp;
+        count += 1;
         let node = store.nodes[e as usize];
         let kind = node.head & 15;
         if kind == 2 {
@@ -62,6 +69,7 @@ fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, dep
             work.push(node.a);
         }
     }
+    count
 }
 
 fn is_plain(kind: DeclKind) -> bool {
@@ -117,8 +125,8 @@ fn enter(
         }
         k += 1;
     }
-    used(store, from as u32 + 1, seen, work, deps);
-    stack.push(Frame { decl: from, start, end: deps.len() });
+    let weight = used(store, from as u32 + 1, seen, work, deps);
+    stack.push(Frame { decl: from, start, end: deps.len(), weight });
 }
 
 fn find_eq(store: &Store) -> u32 {
@@ -136,13 +144,25 @@ fn find_eq(store: &Store) -> u32 {
     0
 }
 
-pub fn replay(store: &Store, trace: bool) -> Result<Outcome, Stop> {
-    let mut checker = Checker::new(store)?;
-    checker.trace = trace;
-    let mut env = Env::new(store);
+/// The order of the replay: the first declaration of each record in it, and where each
+/// declaration's record is, with `NEVER` for one that isn't replayed.
+#[derive(Drop)]
+pub struct Plan {
+    pub units: Vec<u32>,
+    /// The places in the order to check them: the `HEAVY` largest records first, the largest
+    /// first, so that the longest check starts at once; then the rest as the replay has them.
+    pub order: Vec<u32>,
+    /// How many of `order` are the heavy ones, taken one at a time.
+    pub heavy: usize,
+    pub env: Env,
+}
+
+pub fn plan(store: &Store) -> Plan {
     let n = store.decls.len();
     // `remaining`.
     let mut todo: Vec<u8> = Vec::zeroed(n);
+    let mut pos: Vec<u32> = Vec::new();
+    pos.resize(n, NEVER);
     let mut d = 0;
     while d < n {
         let decl = store.decls[d];
@@ -157,8 +177,9 @@ pub fn replay(store: &Store, trace: bool) -> Result<Outcome, Stop> {
     let mut work: Vec<u32> = Vec::new();
     let mut deps: Vec<u32> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
-    // Whether a block was taken as the file gives it, unchecked.
-    let mut given = NONE;
+    let mut units: Vec<u32> = Vec::new();
+    let mut weights: Vec<u32> = Vec::new();
+    let mut quot = NEVER;
     let mut root = 0;
     while root < n {
         if todo[root] != 0 {
@@ -179,38 +200,186 @@ pub fn replay(store: &Store, trace: bool) -> Result<Outcome, Stop> {
             if top == 0 {
                 deps.truncate(0);
             }
-            if !is_plain(store.decls[frame.decl].kind) {
-                // Not built: `add_inductive` and `add_quot`. The block goes in as the file has it.
-                let (from, to) = unit(store, frame.decl);
-                let mut k = from;
-                while k < to {
-                    env.added[k] = 1;
-                    if store.decls[k].kind == DeclKind::Quot {
-                        env.quot = true;
-                    }
-                    k += 1;
+            let (from, to) = unit(store, frame.decl);
+            let place = units.len() as u32;
+            let mut k = from;
+            while k < to {
+                pos[k] = place;
+                if store.decls[k].kind == DeclKind::Quot {
+                    quot = place;
                 }
-                if given == NONE {
-                    given = frame.decl;
-                }
-                continue;
+                k += 1;
             }
-            match checker.check_plain(store, &env, frame.decl) {
-                Ok(()) => env.added[frame.decl] = 1,
-                Err(Stop::Reject(why)) => {
-                    // With an unchecked block before it, a rejection isn't Lean's yet either.
-                    if given != NONE {
-                        return Ok(Outcome::Declined(frame.decl, Stop::Reject(why)));
-                    }
-                    return Ok(Outcome::Rejected(frame.decl, why));
-                }
-                Err(stop) => return Ok(Outcome::Declined(frame.decl, stop)),
-            }
+            units.push(from as u32);
+            weights.push(frame.weight);
         }
         root += 1;
     }
+    // By the size's two-power and its next four bits: enough of an order for a schedule.
+    let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
+    let mut bucket_of: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < weights.len() {
+        let w = weights[k] as u64 + 16;
+        let mut log = 0u64;
+        while (w >> (log + 1)) != 0 {
+            log += 1;
+        }
+        let b = (log * 16 + ((w >> (log - 4)) & 15)) as u32;
+        bucket_of.push(b);
+        buckets[b as usize] += 1;
+        k += 1;
+    }
+    let mut cut = buckets.len();
+    let mut heavy = 0usize;
+    while cut > 0 && heavy < HEAVY {
+        cut -= 1;
+        heavy += buckets[cut] as usize;
+    }
+    let mut order: Vec<u32> = Vec::new();
+    let mut b = buckets.len();
+    while b > cut {
+        b -= 1;
+        if buckets[b] != 0 {
+            k = 0;
+            while k < units.len() {
+                if bucket_of[k] as usize == b {
+                    order.push(k as u32);
+                }
+                k += 1;
+            }
+        }
+    }
+    k = 0;
+    while k < units.len() {
+        if (bucket_of[k] as usize) < cut {
+            order.push(k as u32);
+        }
+        k += 1;
+    }
+    Plan { units, order, heavy, env: Env { pos, quot } }
+}
+
+/// What one thread found: the first record, by its place, that isn't accepted, and the first
+/// block that was taken as the file gives it.
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    place: usize,
+    outcome: Outcome,
+    given: usize,
+}
+
+/// How many records a thread takes at a time.
+const CHUNK: usize = 16;
+/// About how many of the largest records go first (LeanOx's number).
+const HEAVY: usize = 512;
+
+fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trace: bool, slow: bool, only: &str) -> Found {
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE };
+    let mut checker = match Checker::new(store) {
+        Ok(checker) => checker,
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE },
+    };
+    checker.trace = trace;
+    loop {
+        let from = next.fetch_add(CHUNK, Ordering::Relaxed);
+        if from >= plan.order.len() + plan.heavy * (CHUNK - 1) {
+            return found;
+        }
+        // The heavy ones go one to a claim: claim `c` below `heavy * CHUNK` is `order[c / CHUNK]`.
+        let (from, to) = if from < plan.heavy * CHUNK {
+            (from / CHUNK, from / CHUNK + 1)
+        } else {
+            let from = from - plan.heavy * (CHUNK - 1);
+            (from, if from + CHUNK < plan.order.len() { from + CHUNK } else { plan.order.len() })
+        };
+        let mut at = from;
+        while at < to {
+            let place = plan.order[at] as usize;
+            at += 1;
+            if place > stop.load(Ordering::Relaxed) {
+                continue;
+            }
+            let d = plan.units[place] as usize;
+            if !is_plain(store.decls[d].kind) {
+                // Not built: `add_inductive` and `add_quot`. The block is as the file has it.
+                if place < found.given {
+                    found.given = place;
+                }
+                continue;
+            }
+            if only.len() > 0 && name_text(store, store.decls[d].name) != only {
+                continue;
+            }
+            checker.limit = place as u32;
+            let started = Instant::now();
+            let outcome = match checker.check_plain(store, &plan.env, d) {
+                Ok(()) => Outcome::Accepted,
+                Err(Stop::Reject(why)) => Outcome::Rejected(d, why),
+                Err(stop) => Outcome::Declined(d, stop),
+            };
+            if slow {
+                let took = started.elapsed().as_millis() as u64;
+                if took >= 500 {
+                    eprintln!("slow: {} ms, {} terms made, {}", took, checker.terms.len() - store.nodes.len(), name_text(store, store.decls[d].name));
+                }
+            }
+            if outcome != Outcome::Accepted {
+                // What comes after the first failure of the replay is never looked at by Lean.
+                if place < found.place {
+                    found.place = place;
+                    found.outcome = outcome;
+                }
+                if place < stop.load(Ordering::Relaxed) {
+                    stop.store(place, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// Replays the file on this many threads. A record is checked in the environment of its place
+/// in the replay, whatever the other threads have done, so the answer is that of one thread.
+pub fn replay(store: &Store, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
+    let plan = plan(store);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicUsize::new(NONE);
+    let mut all: Vec<Found> = Vec::new();
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut k = 0;
+        while k < threads {
+            let (plan, next, stop) = (&plan, &next, &stop);
+            handles.push(scope.spawn(move || work(store, plan, next, stop, trace, slow, only)));
+            k += 1;
+        }
+        for handle in handles {
+            all.push(handle.join());
+        }
+    });
+    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE };
+    let mut given = NONE;
+    let mut k = 0;
+    while k < all.len() {
+        if all[k].place < first.place {
+            first = all[k];
+        }
+        if all[k].given < given {
+            given = all[k].given;
+        }
+        k += 1;
+    }
+    if first.place != NONE {
+        if let Outcome::Rejected(d, why) = first.outcome {
+            // With an unchecked block before it, a rejection isn't Lean's yet either.
+            if given < first.place {
+                return Ok(Outcome::Declined(d, Stop::Reject(why)));
+            }
+        }
+        return Ok(first.outcome);
+    }
     if given != NONE {
-        return Ok(Outcome::Declined(given, Stop::Given));
+        return Ok(Outcome::Declined(plan.units[given] as usize, Stop::Given));
     }
     Ok(Outcome::Accepted)
 }

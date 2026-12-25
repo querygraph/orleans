@@ -58,26 +58,16 @@ const UNKNOWN: u32 = 1;
 const EQUAL: u32 = 2;
 const DIFF: u32 = 3;
 
-/// Which declarations are in the environment.
+/// The environment at every moment of a replay: a declaration is in it from its place on.
 #[derive(Drop)]
 pub struct Env {
-    /// For each declaration of the store, 1 once it was added.
-    pub added: Vec<u8>,
-    /// `is_quot_initialized`.
-    pub quot: bool,
+    /// For each declaration of the store, the place of its record in the replay, or `NEVER`.
+    pub pos: Vec<u32>,
+    /// The place of the quotient: `is_quot_initialized` from there on.
+    pub quot: u32,
 }
 
-impl Env {
-    pub fn new(store: &Store) -> Env {
-        Env { added: Vec::zeroed(store.decls.len()), quot: false }
-    }
-
-    /// `environment::find`.
-    pub fn find(&self, store: &Store, name: u32) -> Option<usize> {
-        let d = store.decl_of[name as usize];
-        if d != 0 && self.added[(d - 1) as usize] != 0 { Some((d - 1) as usize) } else { None }
-    }
-}
+pub const NEVER: u32 = 0xffff_ffff;
 
 #[derive(Clone, Copy, Drop)]
 struct Local {
@@ -278,6 +268,8 @@ pub struct Checker {
     dont_care: u32,
     /// Say on standard error why a declaration is rejected.
     pub trace: bool,
+    /// The place in the replay of the declaration being checked.
+    pub limit: u32,
 }
 
 const INFER: usize = 0;
@@ -346,7 +338,14 @@ impl Checker {
             nat_ops,
             dont_care: NONE,
             trace: false,
+            limit: 0,
         })
+    }
+
+    /// `environment::find`, in the environment that the declaration at `self.limit` is checked in.
+    fn find(&self, s: &Store, env: &Env, name: u32) -> Option<usize> {
+        let d = s.decl_of[name as usize];
+        if d != 0 && env.pos[(d - 1) as usize] < self.limit { Some((d - 1) as usize) } else { None }
     }
 
     /// A new `type_checker`: nothing of the last one is left.
@@ -560,7 +559,7 @@ impl Checker {
 
     fn infer_constant(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
         let t = self.look(s, e);
-        let Some(d) = env.find(s, t.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, t.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         let decl = s.decls[d];
         let count = self.terms.levels_of(s, t.b).len();
         if self.param_count(s, d) != count {
@@ -828,7 +827,7 @@ impl Checker {
         if i.kind != CONST || i.a != t.a {
             return Err(Stop::Reject(reject::INVALID_PROJ));
         }
-        let Some(d) = env.find(s, i.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, i.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if s.decls[d].kind != DeclKind::Induct {
             return Err(Stop::Reject(reject::INVALID_PROJ));
         }
@@ -839,7 +838,7 @@ impl Checker {
             return Err(Stop::Reject(reject::INVALID_PROJ));
         }
         let ctor = induct_ctors(s, d)[0];
-        let Some(c) = env.find(s, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(c) = self.find(s, env, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if self.param_count(s, c) != self.terms.levels_of(s, i.b).len() {
             return Err(Stop::Later);
         }
@@ -968,7 +967,7 @@ impl Checker {
         if mk.kind != CONST {
             return Ok(None);
         }
-        let Some(d) = env.find(s, mk.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, mk.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if s.decls[d].kind != DeclKind::Ctor {
             return Ok(None);
         }
@@ -1036,7 +1035,7 @@ impl Checker {
             return Ok(e);
         }
         // `mk_nullary_cnstr`.
-        let Some(d) = env.find(s, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if s.decls[d].kind != DeclKind::Induct || induct_ctors(s, d).len() == 0 {
             return Ok(e);
         }
@@ -1055,13 +1054,13 @@ impl Checker {
 
     /// `to_cnstr_when_structure`.
     fn to_cnstr_when_structure(&mut self, s: &Store, env: &Env, rec: usize, induct: u32, e: u32) -> Result<u32, Stop> {
-        let Some(d) = env.find(s, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if !is_structure(s, d) {
             return Ok(e);
         }
         let f = self.look(s, self.app_fn(s, e));
         if f.kind == CONST {
-            if let Some(c) = env.find(s, f.a) {
+            if let Some(c) = self.find(s, env, f.a) {
                 if s.decls[c].kind == DeclKind::Ctor {
                     return Ok(e);
                 }
@@ -1077,7 +1076,7 @@ impl Checker {
         // The first type of the block, by the recursor's `all`.
         let more = s.decls[rec].more as usize;
         let first = s.lists[more + 5];
-        let Some(first_d) = env.find(s, first) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(first_d) = self.find(s, env, first) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if self.param_count(s, rec) == self.param_count(s, first_d) {
             return Ok(e);
         }
@@ -1086,7 +1085,7 @@ impl Checker {
             return Ok(e);
         }
         let ctor = induct_ctors(s, d)[0];
-        let Some(c) = env.find(s, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(c) = self.find(s, env, ctor) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         let cm = s.decls[c].more as usize;
         let nparams = s.lists[cm + 2] as usize;
         let nfields = s.lists[cm + 3];
@@ -1111,7 +1110,7 @@ impl Checker {
         if rec_fn.kind != CONST {
             return Ok(None);
         }
-        let Some(d) = env.find(s, rec_fn.a) else { return Ok(None) };
+        let Some(d) = self.find(s, env, rec_fn.a) else { return Ok(None) };
         let decl = s.decls[d];
         if decl.kind != DeclKind::Rec {
             return Ok(None);
@@ -1242,7 +1241,7 @@ impl Checker {
 
     /// `reduce_recursor`.
     fn reduce_recursor(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<Option<u32>, Stop> {
-        if env.quot {
+        if env.quot < self.limit {
             if let Some(r) = self.quot_reduce_rec(s, env, e)? {
                 return Ok(Some(r));
             }
@@ -1325,7 +1324,7 @@ impl Checker {
     fn is_delta(&self, s: &Store, env: &Env, e: u32) -> Option<usize> {
         let f = self.look(s, self.app_fn(s, e));
         if f.kind == CONST {
-            if let Some(d) = env.find(s, f.a) {
+            if let Some(d) = self.find(s, env, f.a) {
                 let kind = s.decls[d].kind;
                 if (kind == DeclKind::Def || kind == DeclKind::Thm)
                     && self.terms.levels_of(s, f.b).len() == self.param_count(s, d)
@@ -1642,7 +1641,7 @@ impl Checker {
         if f.kind != CONST {
             return Ok(false);
         }
-        let Some(d) = env.find(s, f.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, f.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if s.decls[d].kind != DeclKind::Ctor {
             return Ok(false);
         }
@@ -1650,7 +1649,7 @@ impl Checker {
         let induct = s.lists[more];
         let nparams = s.lists[more + 2] as usize;
         let nfields = s.lists[more + 3] as usize;
-        let Some(i) = env.find(s, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(i) = self.find(s, env, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if !is_structure(s, i) {
             return Ok(false);
         }
@@ -1960,11 +1959,11 @@ impl Checker {
         if head.kind != CONST {
             return Ok(false);
         }
-        let Some(d) = env.find(s, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if !is_structure(s, d) {
             return Ok(false);
         }
-        let Some(c) = env.find(s, induct_ctors(s, d)[0]) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(c) = self.find(s, env, induct_ctors(s, d)[0]) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
         if s.lists[s.decls[c].more as usize + 3] != 0 {
             return Ok(false);
         }
@@ -1984,9 +1983,7 @@ impl Checker {
     /// `check_constant_val`: the name is new, the parameters differ, and the type is a type.
     fn check_constant_val(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
         let decl = s.decls[d];
-        if env.find(s, decl.name).is_some() {
-            return Err(Stop::Reject(reject::DECLARED));
-        }
+        // `check_name`: the reader keeps one declaration for a name, so it is new here.
         let at = decl.params as usize;
         let n = s.lists[at] as usize;
         let mut i = 0;
