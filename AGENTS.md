@@ -5,7 +5,8 @@ to beat slean in performance. Shared rules for every repository under `~/src`
 are in `~/src/firstpair/AGENTS.md`; this file adds local facts only.
 
 The goals, the design and the current status are in `GOALS.md`; keep its status
-current at every checkpoint. `PORTS.md` says which slean and Gruszka files each
+current at every checkpoint. `DESIGN.md` is the kernel's design, proposed and under review: don't build what
+it proposes before the review is done. `PORTS.md` says which slean and Gruszka files each
 module follows, and `UPSTREAM.md` what Orleans found in Rox, rat, the den and
 Rattle.
 
