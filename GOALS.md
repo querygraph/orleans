@@ -486,6 +486,19 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
   - Tried, no gain measured: a small table for a traversal's results beside
     the large one (24 M of Init's 24 M traversals start with one of 16k to
     256k slots); the hash of a store's term read only when asked for.
+  - Tried and taken out: **a machine inside K0's `whnf_core`**. After a
+    function meets its arguments, the body is read in an environment of
+    unsubstituted arguments through every further application, `let` and
+    recursor step, and the term substitution would have reached is built
+    once at the end. With both ways run and compared on every call, Init
+    gives terms of one content throughout. It is slower: Init on one thread
+    51 s to 40 s of processor time, and the heavy theorem makes 93 M terms
+    where substitution makes 86 M. Counted first: 156 M of Init's 292 M
+    visited terms are that substitution, so it looked like the place; but
+    nearly all of what is substituted is still there at the end, and one
+    traversal that shares beats one per argument. Reading values back into
+    terms gives the gain away: it is only there when comparison and
+    inference work on the values themselves.
   - **Parallelism is not the gap.** On Mathlib Orleans used 8.4 of the 16
     threads' time (2,000 s in 239 s) and Gruszka 7.4 (222 s in 30 s) on the
     same shared VM; Init scales 33.1 s, 16.9, 5.5, 3.9 on 1, 2, 8, 16
