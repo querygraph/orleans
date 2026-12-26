@@ -1123,6 +1123,10 @@ is not speed on what it accepts but what it does on those 26 and the two
 kinds it gives up on; then mode 3 is the entry's gain on Mathlib. Masks for
 made terms are kept only while K1 runs: kept in K0's phases too, they cost
 K0 a fifth.
+With a bound of 2 M values a declaration in K1 (`VALS_MOST`), a quieter
+pair of runs: mode 3 89.5 s, 1,139 s and 8.5 GB; K0 alone 90.9 s, 1,146 s
+and 12.3 GB. K1 accepts 244 of the 288 in 58 s and loses 68 s on the 27 it
+stops on: still level in time, a third less memory.
 
 ### Next
 

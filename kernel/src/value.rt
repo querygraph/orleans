@@ -162,6 +162,9 @@ struct Trim {
     age: u32,
 }
 
+/// More values than this on one declaration and K1 gives it up: where it has run out of
+/// steps on Mathlib it had made many times more, slowly, and K0 was the faster.
+const VALS_MOST: usize = 2_000_000;
 /// Whether environments are cut down to what a term reads.
 const TRIM: bool = true;
 const TRIM_BITS: usize = 12;
@@ -688,7 +691,7 @@ impl Values {
         let mut env = env;
         loop {
             self.steps += 1;
-            if self.steps > self.limit {
+            if self.steps > self.limit || self.vals.len() > VALS_MOST {
                 return Err(Stop::Later);
             }
             let t = terms.look(store, term);
