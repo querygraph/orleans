@@ -120,10 +120,7 @@ pub struct Values {
     /// Steps of evaluation since somebody set it to 0, and how many there may be.
     pub steps: u64,
     pub limit: u64,
-    arg_of: Memo,
-    env_of: Memo,
-    spine_of: Memo,
-    /// With `LOSSY`: for values, arguments, environments and spines, by their content, the
+    /// For values, arguments, environments and spines, by their content, the
     /// number of the last one made in each of `1 << BITS` places. What is there is looked at
     /// before it is believed, so nothing is ever cleared; a thing pushed out of its place is
     /// made again, which costs sharing and nothing else.
@@ -137,9 +134,17 @@ pub struct Values {
     env_val: Vec<u32>,
     spine_kid: Vec<u32>,
     spine_val: Vec<u32>,
+    /// The lists: an environment's next sibling, a spine's, the next argument on an
+    /// argument's environment, the next value on a value's environment or spine.
+    env_sib: Vec<u32>,
+    spine_sib: Vec<u32>,
+    arg_next: Vec<u32>,
+    val_next: Vec<u32>,
 }
 
-const LOSSY: bool = true;
+/// How many of the things on one environment or spine are in its list.
+const CHAIN: u32 = 8;
+
 const BITS: usize = 16;
 
 fn place(key: u64, which: usize) -> usize {
@@ -169,16 +174,19 @@ impl Values {
             fvars: 0,
             steps: 0,
             limit: 0xffff_ffff_ffff,
-            arg_of: Memo::new(),
-            env_of: Memo::new(),
-            spine_of: Memo::new(),
             last: Vec::zeroed(4 << BITS),
             env_kid: Vec::new(),
             env_arg: Vec::new(),
             env_val: Vec::new(),
             spine_kid: Vec::new(),
             spine_val: Vec::new(),
+            env_sib: Vec::new(),
+            spine_sib: Vec::new(),
+            arg_next: Vec::new(),
+            val_next: Vec::new(),
         };
+        values.env_sib.push(0);
+        values.spine_sib.push(0);
         values.env_kid.push(0);
         values.env_arg.push(0);
         values.env_val.push(0);
@@ -205,6 +213,10 @@ impl Values {
         self.env_val[0] = 0;
         self.spine_kid[0] = 0;
         self.spine_val[0] = 0;
+        self.env_sib.truncate(1);
+        self.spine_sib.truncate(1);
+        self.arg_next.truncate(0);
+        self.val_next.truncate(0);
         self.jumps.truncate(1);
         self.spines.truncate(1);
         self.fvars = 0;
@@ -213,9 +225,6 @@ impl Values {
             self.val_of[k].clear();
             k += 1;
         }
-        self.arg_of.clear();
-        self.env_of.clear();
-        self.spine_of.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -279,25 +288,69 @@ impl Values {
         (self.spines[spine as usize].arg, self.spines[spine as usize].parent)
     }
 
+    fn new_val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        let v = self.vals.len() as u32;
+        self.vals.push(Val { kind, a, b });
+        self.val_next.push(0);
+        v
+    }
+
+    fn new_arg(&mut self, term: u32, env: u32, value: u32) -> u32 {
+        let a = self.args.len() as u32;
+        self.args.push(Arg { term, env, value });
+        self.arg_next.push(0);
+        a
+    }
+
+    fn new_env(&mut self, parent: u32, arg: u32) -> u32 {
+        let e = self.envs.len() as u32;
+        self.envs.push(Link { arg, parent });
+        self.jumps.push(NONE);
+        self.env_kid.push(0);
+        self.env_sib.push(0);
+        self.env_arg.push(0);
+        self.env_val.push(0);
+        e
+    }
+
+    fn new_spine(&mut self, parent: u32, arg: u32) -> u32 {
+        let s = self.spines.len() as u32;
+        self.spines.push(Link { arg, parent });
+        self.spine_kid.push(0);
+        self.spine_sib.push(0);
+        self.spine_val.push(0);
+        s
+    }
+
     pub fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
-        // A function on its environment, a stuck application on its spine: the first one.
-        let on_env = (kind == V_LAM || kind == V_PI) && b != 0;
+        // A function among those on its environment, a stuck application among those on
+        // its spine: the first `CHAIN` of them are in a list from it, the rest in the table.
+        let on_env = kind == V_LAM || kind == V_PI;
         let on_spine = kind == V_NEU && b != 0;
         if on_env || on_spine {
-            let first = if on_env { self.env_val[b as usize] } else { self.spine_val[b as usize] };
-            if first != 0 {
-                let there = self.vals[(first - 1) as usize];
+            let mut at = if on_env { self.env_val[b as usize] } else { self.spine_val[b as usize] };
+            let mut n = 0;
+            while at != 0 {
+                let there = self.vals[(at - 1) as usize];
                 if there.kind == kind && there.a == a {
-                    return first - 1;
+                    return at - 1;
                 }
-            } else {
-                let v = self.vals.len() as u32;
-                self.vals.push(Val { kind, a, b });
-                if on_env { self.env_val[b as usize] = v + 1; } else { self.spine_val[b as usize] = v + 1; }
+                at = self.val_next[(at - 1) as usize];
+                n += 1;
+            }
+            if n < CHAIN {
+                let v = self.new_val(kind, a, b);
+                if on_env {
+                    self.val_next[v as usize] = self.env_val[b as usize];
+                    self.env_val[b as usize] = v + 1;
+                } else {
+                    self.val_next[v as usize] = self.spine_val[b as usize];
+                    self.spine_val[b as usize] = v + 1;
+                }
                 return v;
             }
         }
-        if LOSSY && kind != V_FVAR && kind != V_VAR {
+        if kind != V_FVAR && kind != V_VAR {
             let at = place(key(a, b) ^ ((kind as u64) << 59), 0);
             let v = self.last[at];
             if (v as usize) < self.vals.len() {
@@ -306,8 +359,7 @@ impl Values {
                     return v;
                 }
             }
-            let v = self.vals.len() as u32;
-            self.vals.push(Val { kind, a, b });
+            let v = self.new_val(kind, a, b);
             self.last[at] = v;
             return v;
         }
@@ -315,8 +367,7 @@ impl Values {
         if let Some(v) = self.val_of[kind as usize].get(k) {
             return v;
         }
-        let v = self.vals.len() as u32;
-        self.vals.push(Val { kind, a, b });
+        let v = self.new_val(kind, a, b);
         self.val_of[kind as usize].put(k, v);
         v
     }
@@ -325,156 +376,104 @@ impl Values {
     /// it is one argument whatever the environment.
     pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
         let env = if terms.look(store, term).loose == 0 { 0 } else { env };
-        if env != 0 {
-            let first = self.env_arg[env as usize];
-            if first != 0 {
-                if self.args[(first - 1) as usize].term == term {
-                    return first - 1;
-                }
-            } else {
-                let a = self.args.len() as u32;
-                self.args.push(Arg { term, env, value: 0 });
-                self.env_arg[env as usize] = a + 1;
+        let mut at = self.env_arg[env as usize];
+        let mut n = 0;
+        while at != 0 {
+            if self.args[(at - 1) as usize].term == term {
+                return at - 1;
+            }
+            at = self.arg_next[(at - 1) as usize];
+            n += 1;
+        }
+        if n < CHAIN {
+            let a = self.new_arg(term, env, 0);
+            self.arg_next[a as usize] = self.env_arg[env as usize];
+            self.env_arg[env as usize] = a + 1;
+            return a;
+        }
+        let at = place(key(term, env), 1);
+        let a = self.last[at];
+        if (a as usize) < self.args.len() {
+            let there = self.args[a as usize];
+            if there.term == term && there.env == env {
                 return a;
             }
         }
-        if LOSSY {
-            let at = place(key(term, env), 1);
-            let a = self.last[at];
-            if (a as usize) < self.args.len() {
-                let there = self.args[a as usize];
-                if there.term == term && there.env == env {
-                    return a;
-                }
-            }
-            let a = self.args.len() as u32;
-            self.args.push(Arg { term, env, value: 0 });
-            self.last[at] = a;
-            return a;
-        }
-        let k = key(term, env);
-        if let Some(a) = self.arg_of.get(k) {
-            return a;
-        }
-        let a = self.args.len() as u32;
-        self.args.push(Arg { term, env, value: 0 });
-        self.arg_of.put(k, a);
+        let a = self.new_arg(term, env, 0);
+        self.last[at] = a;
         a
     }
 
     /// An argument that is a value already.
     pub fn arg_of_value(&mut self, v: u32) -> u32 {
-        if LOSSY {
-            let at = place(key(NONE, v), 1);
-            let a = self.last[at];
-            if (a as usize) < self.args.len() {
-                let there = self.args[a as usize];
-                if there.term == NONE && there.value == v + 1 {
-                    return a;
-                }
+        let at = place(key(NONE, v), 1);
+        let a = self.last[at];
+        if (a as usize) < self.args.len() {
+            let there = self.args[a as usize];
+            if there.term == NONE && there.value == v + 1 {
+                return a;
             }
-            let a = self.args.len() as u32;
-            self.args.push(Arg { term: NONE, env: 0, value: v + 1 });
-            self.last[at] = a;
-            return a;
         }
-        let k = key(NONE, v);
-        if let Some(a) = self.arg_of.get(k) {
-            return a;
-        }
-        let a = self.args.len() as u32;
-        self.args.push(Arg { term: NONE, env: 0, value: v + 1 });
-        self.arg_of.put(k, a);
+        let a = self.new_arg(NONE, 0, v + 1);
+        self.last[at] = a;
         a
     }
 
     pub fn env(&mut self, parent: u32, arg: u32) -> u32 {
-        let first = self.env_kid[parent as usize];
-        if first != 0 {
-            if self.envs[first as usize].arg == arg {
-                return first;
+        let mut at = self.env_kid[parent as usize];
+        let mut n = 0;
+        while at != 0 {
+            if self.envs[at as usize].arg == arg {
+                return at;
             }
-        } else {
-            let e = self.envs.len() as u32;
-            self.envs.push(Link { arg, parent });
-            self.jumps.push(NONE);
-            self.env_kid.push(0);
-            self.env_arg.push(0);
-            self.env_val.push(0);
+            at = self.env_sib[at as usize];
+            n += 1;
+        }
+        if n < CHAIN {
+            let e = self.new_env(parent, arg);
+            self.env_sib[e as usize] = self.env_kid[parent as usize];
             self.env_kid[parent as usize] = e;
             return e;
         }
-        if LOSSY {
-            let at = place(key(parent, arg), 2);
-            let e = self.last[at];
-            if e != 0 && (e as usize) < self.envs.len() {
-                let there = self.envs[e as usize];
-                if there.arg == arg && there.parent == parent {
-                    return e;
-                }
+        let at = place(key(parent, arg), 2);
+        let e = self.last[at];
+        if e != 0 && (e as usize) < self.envs.len() {
+            let there = self.envs[e as usize];
+            if there.arg == arg && there.parent == parent {
+                return e;
             }
-            let e = self.envs.len() as u32;
-            self.envs.push(Link { arg, parent });
-            self.jumps.push(NONE);
-            self.env_kid.push(0);
-            self.env_arg.push(0);
-            self.env_val.push(0);
-            self.last[at] = e;
-            return e;
         }
-        let k = key(parent, arg);
-        if let Some(e) = self.env_of.get(k) {
-            return e;
-        }
-        let e = self.envs.len() as u32;
-        self.envs.push(Link { arg, parent });
-        self.jumps.push(NONE);
-        self.env_kid.push(0);
-        self.env_arg.push(0);
-        self.env_val.push(0);
-        self.env_of.put(k, e);
+        let e = self.new_env(parent, arg);
+        self.last[at] = e;
         e
     }
 
     fn spine(&mut self, parent: u32, arg: u32) -> u32 {
-        let first = self.spine_kid[parent as usize];
-        if first != 0 {
-            if self.spines[first as usize].arg == arg {
-                return first;
+        let mut at = self.spine_kid[parent as usize];
+        let mut n = 0;
+        while at != 0 {
+            if self.spines[at as usize].arg == arg {
+                return at;
             }
-        } else if parent != 0 {
-            let s = self.spines.len() as u32;
-            self.spines.push(Link { arg, parent });
-            self.spine_kid.push(0);
-            self.spine_val.push(0);
+            at = self.spine_sib[at as usize];
+            n += 1;
+        }
+        if n < CHAIN {
+            let s = self.new_spine(parent, arg);
+            self.spine_sib[s as usize] = self.spine_kid[parent as usize];
             self.spine_kid[parent as usize] = s;
             return s;
         }
-        if LOSSY {
-            let at = place(key(parent, arg), 3);
-            let s = self.last[at];
-            if s != 0 && (s as usize) < self.spines.len() {
-                let there = self.spines[s as usize];
-                if there.arg == arg && there.parent == parent {
-                    return s;
-                }
+        let at = place(key(parent, arg), 3);
+        let s = self.last[at];
+        if s != 0 && (s as usize) < self.spines.len() {
+            let there = self.spines[s as usize];
+            if there.arg == arg && there.parent == parent {
+                return s;
             }
-            let s = self.spines.len() as u32;
-            self.spines.push(Link { arg, parent });
-            self.spine_kid.push(0);
-            self.spine_val.push(0);
-            self.last[at] = s;
-            return s;
         }
-        let k = key(parent, arg);
-        if let Some(s) = self.spine_of.get(k) {
-            return s;
-        }
-        let s = self.spines.len() as u32;
-        self.spines.push(Link { arg, parent });
-        self.spine_kid.push(0);
-        self.spine_val.push(0);
-        self.spine_of.put(k, s);
+        let s = self.new_spine(parent, arg);
+        self.last[at] = s;
         s
     }
 
