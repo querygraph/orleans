@@ -17,7 +17,8 @@ Rattle.
   (`orleans_export`, the lean4export reader) and `cli/` (`orleans`, the
   program). The kernel will be `kernel/`.
 - References, all under `~/src/lean`: `slean` (upstream `vjeux/slean`, its
-  kernel in `engines/slean-kernel`), `gruszka` (`jasisz/gruszka`), `lean4`
+  kernel in `engines/slean-kernel`), `slean-arena` (the same repository's branch
+  `wip/lean-4.38.0-rc2`, which is what the Arena runs: another kernel, by evaluation), `gruszka` (`jasisz/gruszka`), `lean4`
   (a sparse, blobless clone with `src/kernel` only) and `lean4export`.
   `tools/references.sh pull|status|pin` follows them against
   `references.lock`, and Rattle, rat, Rox and the den with them. Run `pull`

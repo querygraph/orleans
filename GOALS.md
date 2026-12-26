@@ -1035,7 +1035,7 @@ and 4.7 times on Mathlib.** Against `main`'s `slean-kcheck` at `39adbb3`,
 against 6.5 s; `reachability` 10.6 s against 5.0 s. The profile on
 `mathlib` is the substitution kernel's: `walk` 29%, `look` 8%, `make` 7.5%,
 `map_find` 7%, `equal_at` 6%, `hash_of` 5%. `tools/references.sh` follows
-slean's `main` only; the branch is to be added to it.
+the branch too now, as `slean-arena` (a second clone in `~/src/lean`).
 
 ### Next
 
