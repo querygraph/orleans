@@ -1128,6 +1128,26 @@ pair of runs: mode 3 89.5 s, 1,139 s and 8.5 GB; K0 alone 90.9 s, 1,146 s
 and 12.3 GB. K1 accepts 244 of the 288 in 58 s and loses 68 s on the 27 it
 stops on: still level in time, a third less memory.
 
+**What is left of mode 3's loss, and LeanOx, 2026-12-26.** Of the
+declarations that stay slow in mode 3, `fromTildeΓ._proof_9` K1 settles in
+0.95 s against K0's 2.1 s; `Pentagon.secondMap` and
+`commHopfAlgCatEquivCogrpCommAlgCat._proof_13` it gives up on after 3 s
+where K0 takes 1.2 s and 0.8 s, with 650 to 710 thousand types of values
+asked and 0.9 to 1.1 million comparisons: on category theory K1 asks for
+types and compares far more than K0, whose tables by term answer them.
+LeanOx (`~/src/leanox/FASTER.md`, read for this) is the same kind of
+kernel as slean's 4.38 branch and K1, and what it measured agrees with
+what slean's code shows: a worker's values live across declarations in a
+session, 65,536 values the best of the sizes it tried at eight workers
+(32,768 saved memory and lost time on Lean); on eight threads it is ahead
+of slean on Init, Std and Lean, and its cost a step, not the number of
+steps, is what it has left to gain. For K1 that makes the order: values
+and their memos kept across declarations in a session of about 2^16, which
+needs facts tagged by the declaration's universe parameters and a reset
+when a declaration names a constant after it (slean's `check_v`); then the
+types and comparisons above. That is a change to DESIGN.md's K1 and goes
+to review first.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
