@@ -1,14 +1,15 @@
-//! K2, a kernel over the values of `heap.rt`. **Experimental: no verdict rests on it.** It runs
-//! in K1's place when `ORLEANS_K2` is set, under the same rules: Lean 4.38's only, on the type
-//! and the value of one definition or theorem, and it answers "accepted" or nothing. Nothing is
-//! a failure, a limit, or a case it doesn't do, and K0 then checks the declaration from fresh
-//! state.
+//! K2, a kernel over the values of `heap.rt`. For a file of Lean 4.38 it sees each definition,
+//! theorem and opaque constant before K0 does, and **what it accepts is accepted**. It answers
+//! "accepted" or nothing. Nothing is a failure, a limit, or a case it doesn't do, and K0 then
+//! decides from fresh state: only K0 rejects. So a rule here has to be one of Lean's, or to
+//! follow from them, and may give up wherever that isn't plain.
 //!
 //! What differs from K1, and whose idea it is:
 //! - Checking goes over values, not over terms in environments (AITP). A value that was checked
 //!   is found by its number, and stays checked for the session: its level parameters stand for
-//!   every declaration's, its constants are before every later declaration, and its variables
-//!   carry their types.
+//!   every declaration's, and its variables carry their types. A session may go back in the
+//!   replay. Each declaration taken names only what is before it (`Plan::is_sound`), so its
+//!   values are of such constants, whatever a later declaration has added.
 //! - A function is checked against the type it has to have (AITP): down both at once, and a
 //!   domain that is the wanted one as it stands is a type because that one is.
 //! - Whether something can be a proof is read off its head's declared type where that says it

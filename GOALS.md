@@ -194,7 +194,7 @@ A rat workspace. Dependencies point downwards only.
 
 ## Status
 
-Checkpoint of 2026-12-25. Measured facts first, then what is next.
+Checkpoint of 2026-12-26. Measured facts first, then what is next.
 
 ### Done
 
@@ -1190,13 +1190,60 @@ against the expected type, then sessions across declarations and runs of
 neighbours a thread) and waits for the user's review with Astra. Nothing
 of it is built.
 
+**A proof of `False`, in every revision from `cb89076` on, 2026-12-26.** K0's
+one-step `casesOn` took a definition for a `casesOn` if its minor premises
+bind at least the constructor's fields. One that binds the fields alone is
+given the results for the recursive fields too, and the step left them out.
+What it came to has another type, and a projection makes a proof of `False`
+of that: Orleans accepted one. Lean refuses it. `f19ae0f`, which pull request
+606 had pinned, has the step; `c719498`, the entry that is merged, does not.
+Fixed in `3875ce1`; `tests/review2` has the proof and its good twin.
+
+How it got past the 505 tests, the 97 cases, 710 crafted files and Mathlib:
+the crafted file for just this mistake was there, and Orleans refused it for
+gaps in its ids, so its kernel never saw it. The reader refuses 161 of the 710
+whatever the rules, and 284 more by Lean 4.38's, being of the older format; all
+were counted as right because Lean refuses them as well. **A bad file is a
+test of the kernel only if it is shown to reach the kernel.** All of them are
+now also run renumbered and as format 3.2, with Lean 4.38 asked again. Of
+those that Lean's kernel refuses, both of ours refuse 342, the reader 4 for a
+loose variable, and 11 are declined; the 334 that Lean takes and Orleans
+doesn't decline (13) are taken.
+
+**K2 before K0 in the entry, 2026-12-26.** For files of Lean 4.38 K2's
+acceptance is now the verdict, by the user's decision of this day; K0 decides
+what K2 gives up on, and alone rejects. On the Arena's `mathlib`, in the
+shared VM and so to be taken roughly:
+
+- K2 takes 812,102 of 812,805 definitions and theorems; both kernels on
+  everything: 236 s of thread time in K2 against 1,310 s in K0. K0 agrees with
+  each acceptance there, on Lean's own library (219,240) and on Std (118,992).
+- The replay's start: 8 s to 2.2 s (parents counted, names hashed and constants
+  gathered on all threads; the prelude's fingerprints only of what it reaches,
+  4.8 s to 0.05 s). Pages are written before they are read: a page first read
+  is the system's zero page, and its first write interrupts every processor.
+- The reader, on all threads from the first byte: 11.8 s to 3.8 s on 8 threads,
+  13.3 s to 2.4 s on 16. It never refuses a file: on anything unexpected the
+  old reader starts again and says what is wrong.
+- The file's order and runs of up to 1,024 declarations a thread: a sixth
+  fewer steps than single ones in the replay's order. Sessions of 2^18 and
+  2^20 values make fewer values and take longer, 2^15 is no better: 2^16.
+- In all, 8 threads: 28.4 s and 3.9 GB, accepted.
+
+**The mutator is turned on the kernel** (`tools/mutate-kernel.py`): it breaks one
+record of a file that Lean accepts, and asks K2 with K0 behind it, K0 alone,
+and Lean 4.38 itself about what is accepted and a tenth of the rest. First
+runs, 579 small files: 25,933 copies against K0 and 24,361 against Lean too.
+K2 accepted none that K0 refuses, Lean accepts all 1,358 that Orleans did, and
+nothing crashed; 23 that Lean takes and Orleans doesn't are the rule that
+`Nat.add`, `String` and the like have to be Lean's own.
+
 ### Next
 
-1. **Reader**: place terms in parallel, as slean does: ids are places, each
-   decoding thread writes its terms at their ids into a zeroed array, reports
-   the first id, the count and the largest need of each kind, and builds the
-   loose bound and mask for terms whose children are built; the rest (45%
-   in 4 MiB chunks) in file order after.
+1. **K2's steps**: first copies of functions as their names, by a table of shapes
+   (lojok had 16% and 7% fewer steps, Diesis 7.5% and 5%); arguments that decide
+   for inductive heads; declarations in the order of the tree of names (slean, 10%
+   fewer instructions); huge pages, which Rattle's library can't ask for.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
@@ -1207,21 +1254,10 @@ of it is built.
    complete comparison comes with format 3.2); next the checker that follows `type_checker.cpp`, each
    declaration from nothing, fresh variables always. Fast paths come after,
    may only say "equal", and each needs its proof.
-5. **Tools before tricks**: a build that computes every memo hit again; the
-   mutator turned on the kernel; both projects' 710 crafted files and the
-   Arena's tests as `tools/bench.sh arena`.
-6. **K1, proposed in DESIGN.md section 15; a comparison tool until it can be
-   shown to say equal only where Lean does (review 2, section 6).**
-   Gruszka with a session ended at every declaration (`SK_SESSION_DECLS=1`)
-   checks Mathlib in 211 s of processor time, 10% more than with sessions,
-   to K0's 1,500 to 2,000 s: the gap is closures in place of substitution,
-   and nothing tried in K0 closes it. Begun, experimental and called by
-   no checker: `kernel/src/value.rt`, values made once (functions with
-   their environments, arguments evaluated when asked and once, heads with
-   spines), `eval` for applications and `let`s, and `readback`, which a
-   test compares with K0's substitution. Next: level substitutions in
-   closures and unfolding, `whnf_core` over values compared with K0's term
-   by term on Init, then `is_def_eq`.
+5. **Tools before tricks**: a build that computes every memo hit again; both projects'
+   710 crafted files, as they are and as format 3.2, in the repository's own checks.
+6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast; and DESIGN.md
+   section 16, which proposed K1 for the place that K2 has now, written again.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.

@@ -35,3 +35,11 @@ checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under
 LeanOx's evaluator (`~/src/leanox/FASTER.md`); its checks will follow Lean's
 `type_checker.cpp` as K0 does.
 
+`kernel/src/k2.rt` and `kernel/src/heap.rt` (K2, first in line for files of Lean 4.38) follow no
+file line by line either. What each idea is from: checking values and not terms, and a function
+down the type it has to have, AITP; whether something can be a proof read off its head's declared
+type, lojok, slean and AITP; two functions compared down their binders in two frames, slean; a
+session of 2^16 values kept across declarations, LeanOx and slean's 4.38 branch; declarations in
+the file's order and in runs, slean and AITP. Its rules are those of Lean 4.38's
+`type_checker.cpp` and `inductive.h`, or it gives up.
+

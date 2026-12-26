@@ -16,11 +16,18 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
 
 - The export is read by several threads into one flat store of terms, which is
   then frozen and read by every worker without locks.
-- The kernel is a port of Lean's own (`src/kernel` of Lean 4), function by
-  function, working by substitution on terms. `PORTS.md` says which file each
-  module follows.
-- Declarations are checked in parallel, each from an empty state, so the verdict
-  doesn't depend on the number of threads.
+- There are two kernels. For a file of Lean 4.38 each definition and theorem goes to
+  **K2** first (`kernel/src/k2.rt`), which works on values: every term is evaluated to
+  a node that is stored once, and a thread keeps its values from one declaration to
+  the next. K2 accepts a declaration or gives it up; it never rejects one.
+- What K2 gives up goes to **K0** (`kernel/src/check.rt`), a port of Lean's own kernel
+  (`src/kernel` of Lean 4), function by function, working by substitution on terms.
+  `PORTS.md` says which file each module follows. K0 starts each declaration from an
+  empty state, checks inductive types and axioms, and is alone in rejecting. Of
+  Mathlib's 812,805 definitions and theorems it is left with about 700.
+- `ORLEANS_K0=1` leaves everything to K0, as for files of Lean 4.37.
+- Declarations are checked in parallel. The number of threads can change which of the two
+  kernels accepts a declaration.
 - Recursors must be those that Lean generates.
 - With `--lean=format`, the declarations that the kernel computes with natively
   (`Nat.add`, `String` and the like) must be those of Lean's own library, by a
@@ -30,8 +37,8 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
 - `nat/` is the big-number arithmetic. Rattle proves that it has no overflow and
   no index out of bounds; the rest of the program is not proved yet.
 
-A second kernel over closures (`kernel/src/k1.rt`) is an experiment. It is off
-unless asked for and never gives a verdict.
+`kernel/src/k1.rt`, a kernel over closures, is an experiment. It is off unless asked
+for and never gives a verdict.
 
 ## Building
 
