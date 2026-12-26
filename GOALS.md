@@ -962,6 +962,17 @@ threads: 21.0 s to **6.8 s** wall for the same 18.7 s of processor time;
 `init`, cedar and `con-leche` the same as before. The longest of the four
 is the floor now.
 
+**Checked after the direct `casesOn`, 2026-12-26.** The 710 crafted files
+by 4.37's rules against Lean's verdicts in `/tmp/vec/lean.txt`: 288
+accepted, 371 rejected, none wrong. The two that neither Lean nor Orleans
+finishes in a minute (`bad_m48_pad_env`, `bad_m48_pad_env_reads`) take over
+16 GB within half a minute, in every build of the last day: no limit on a
+declaration's memory is an open point. The Arena's pull request (602): its
+maintainer asked for the conflict with `master` to be resolved (Blood had
+been added as a language beside Rattle); merged, and the checks pass again
+on the pinned `c719498`. The entry's revision has not been moved to today's
+faster one: that is for the user to say.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
