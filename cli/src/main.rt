@@ -4,7 +4,7 @@
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 
 use orleans_export::{Failure, What, read_file};
-use orleans_kernel::{Outcome, Stop, replay};
+use orleans_kernel::{Outcome, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store};
 use std::env;
 use std::time::Instant;
@@ -14,6 +14,9 @@ fn reason(what: What) -> &'static str {
         What::Syntax => "it isn't a record of the format",
         What::Number => "a number doesn't fit its field",
         What::Missing => "a key is missing",
+        What::Unknown => "it has a key that the format doesn't have",
+        What::Extra => "it has a key of another kind of record",
+        What::Duplicate => "it has a key twice",
         What::Order => "its id isn't the next one, and ids have to be dense and in order",
         What::Repeated => "it gives an id to a name that has one",
         What::Version => "the file doesn't start by naming a format version that Orleans reads (lean4export 3)",
@@ -63,25 +66,90 @@ fn name_of(store: &Store, id: u32) -> String {
     out
 }
 
+const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for.";
+
+fn usage() -> ! {
+    eprintln!("{}", USAGE);
+    std::process::exit(2)
+}
+
+/// A count of threads: digits, and not zero.
+fn thread_count(text: &str) -> Option<usize> {
+    let mut n: usize = 0;
+    if text.len() == 0 || text.len() > 6 {
+        return None;
+    }
+    for b in text.as_bytes() {
+        if *b < b'0' || *b > b'9' {
+            return None;
+        }
+        n = n * 10 + (*b - b'0') as usize;
+    }
+    if n == 0 { None } else { Some(n) }
+}
+
+/// `LEAN_NAT_MAX_SIZE` as Lean reads it: a count of bytes in decimal, and its default when
+/// the variable is unset. Lean takes its default for what `strtoull` doesn't read whole;
+/// anything but digits is declined here instead, with `None`.
+fn nat_max_size() -> Option<u64> {
+    let Ok(text) = env::var("LEAN_NAT_MAX_SIZE") else { return Some(orleans_kernel::check::NAT_MAX_SIZE) };
+    if text.len() == 0 || text.len() > 18 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for b in text.as_bytes() {
+        if *b < b'0' || *b > b'9' {
+            return None;
+        }
+        n = n * 10 + (*b - b'0') as u64;
+    }
+    Some(n)
+}
+
 fn main() {
     let mut arguments = env::args().skip(1);
-    let (Some(command), Some(path)) = (arguments.next(), arguments.next()) else {
-        eprintln!("usage: orleans stat|check FILE.ndjson [THREADS]");
-        std::process::exit(2);
-    };
-    if command != "stat" && command != "check" {
-        eprintln!("usage: orleans stat|check FILE.ndjson [THREADS]");
-        std::process::exit(2);
+    let Some(command) = arguments.next() else { usage() };
+    if command != "stat" && command != "check" && command != "only" {
+        usage();
     }
-    let threads = match arguments.next() {
-        Some(count) => count.parse().unwrap_or(1),
-        None => match std::thread::available_parallelism() {
+    let only = if command == "only" {
+        match arguments.next() {
+            Some(name) if name.len() > 0 => name,
+            _ => usage(),
+        }
+    } else {
+        String::new()
+    };
+    let Some(path) = arguments.next() else { usage() };
+    // Whose kernel to answer for, if said: 37 or 38.
+    let mut target = 0;
+    let mut threads = 0;
+    for argument in arguments {
+        if argument == "--lean=4.37" {
+            target = 37;
+        } else if argument == "--lean=4.38" {
+            target = 38;
+        } else if threads == 0 {
+            threads = match thread_count(&argument) {
+                Some(count) => count,
+                None => usage(),
+            };
+        } else {
+            usage();
+        }
+    }
+    if threads == 0 {
+        threads = match std::thread::available_parallelism() {
             Ok(count) => count.get(),
             Err(_) => 1,
-        },
+        };
+    }
+    let Some(nat_max) = nat_max_size() else {
+        eprintln!("orleans: declined, LEAN_NAT_MAX_SIZE isn't a count of bytes");
+        std::process::exit(2)
     };
     let start = Instant::now();
-    match read_file(&path, threads) {
+    match read_file(&path, threads, target) {
         Err(Failure::Io) => {
             eprintln!("orleans: can't read {}", path);
             std::process::exit(2);
@@ -95,9 +163,35 @@ fn main() {
             eprintln!("orleans: declined {} at line {}: {}", path, line, reason(what));
             std::process::exit(2);
         }
+        Ok((_, info)) if command != "stat" && target == 0 && !info.has_oracle() => {
+            println!(
+                "declined: format {} from Lean {} is no pair that Orleans answers for (3.1 from 4.37, 3.2 from 4.38); --lean=4.37 or --lean=4.38 says whose kernel to answer for",
+                text(&info.format),
+                text(&info.lean)
+            );
+            std::process::exit(2);
+        }
+        Ok((mut store, info)) if command == "only" => {
+            // A diagnosis: exit code 3 whatever is found, and never the word of a verdict
+            // first on a line.
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only };
+            match replay(&mut store, &run, threads) {
+                Ok((outcome, checked)) => {
+                    let what = match outcome {
+                        Outcome::Accepted => String::from("passed"),
+                        Outcome::Rejected(decl, why) => format!("declaration {} of the file fails, reason {}", decl, why),
+                        Outcome::Declined(decl, _) => format!("declaration {} of the file can't be decided", decl),
+                    };
+                    println!("partial: {} declarations named {} checked, the rest of the file not: {}", checked, only, what);
+                }
+                Err(_) => println!("partial: the file's levels are too many or too deep"),
+            }
+            std::process::exit(3);
+        }
         Ok((mut store, info)) if command == "check" => {
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            match replay(&mut store, info.is_3_2(), env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads) {
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: "" };
+            match replay(&mut store, &run, threads).map(|r| r.0) {
                 Ok(Outcome::Accepted) => println!("accepted"),
                 Ok(Outcome::Rejected(decl, why)) => {
                     println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);

@@ -26,6 +26,12 @@ pub struct Info {
     /// The format's version and Lean's, as the first line gives them.
     pub format: Vec<u8>,
     pub lean: Vec<u8>,
+    /// Whose reader's rules the file was read by, and whose kernel's it is to be checked by:
+    /// Lean 4.38's, or 4.37's. Neither Lean reads the first line, so this is the caller's word
+    /// if it gave one, and otherwise what the first line's format says.
+    pub lean_4_38: bool,
+    /// The caller's word: 0 for none, 37 or 38.
+    pub target: u32,
     pub records: u64,
     pub bytes: u64,
     pub decode_nanos: u64,
@@ -33,8 +39,8 @@ pub struct Info {
 }
 
 impl Info {
-    /// Whether the file is of the pair of format and Lean version that Orleans is held against.
-    /// A file of the format from another Lean is read, and a verdict on it has no oracle.
+    /// Whether the file is of a pair of format and Lean version that Orleans is held against.
+    /// For another pair the caller has to say whose kernel to answer for.
     pub fn has_oracle(&self) -> bool {
         starts(&self.lean, if self.is_3_2() { ORACLE_3_2 } else { ORACLE_3_1 })
     }
@@ -71,6 +77,37 @@ fn sure(what: What) -> bool {
         What::Store(Fault::OpenStored) => true,
         _ => false,
     }
+}
+
+/// Whether the fault is one of a record's keys, which both of Lean's readers refuse: a key
+/// that a record's kind needs and lacks, a line that is no record of the format; and for 3.2,
+/// where alone they are found, a key of another kind or a second copy of one.
+fn of_keys(what: What) -> bool {
+    match what {
+        What::Missing => true,
+        What::Unknown => true,
+        What::Extra => true,
+        What::Duplicate => true,
+        _ => false,
+    }
+}
+
+/// Whether the file's first line says format 3.2. Anything else is read as 3.1 would be, and
+/// refused when its first line is resolved if it isn't that either.
+fn first_line_is_3_2(bytes: &[u8]) -> bool {
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    if end == bytes.len() {
+        return false;
+    }
+    let mut batch = Batch::new();
+    if !decode(&bytes[..end + 1], &mut batch) || batch.records.len() != 1 || batch.records[0].tag != Tag::Meta {
+        return false;
+    }
+    let record = batch.records[0];
+    starts(&batch.text[record.a as usize..(record.a + record.b) as usize], FORMAT_3_2)
 }
 
 fn stored<T>(result: Result<T, Fault>) -> Result<T, What> {
@@ -198,8 +235,9 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
             placed(record, next, id)
         }
         Tag::Bytes => {
-            if !info.is_3_2() {
-                return Err(What::Syntax);
+            if !info.lean_4_38 {
+                // "Unknown export object", to Lean 4.37's reader.
+                return Err(What::Unknown);
             }
             let next = store.nodes.len();
             let id = stored(store.bytes(&text[from..to]))?;
@@ -241,7 +279,7 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
         Tag::Thm => plain(words, record.a as usize, DeclKind::Thm, store),
         Tag::Opaque => plain(words, record.a as usize, DeclKind::Opaque, store),
         Tag::Quot => plain(words, record.a as usize, DeclKind::Quot, store),
-        Tag::Inductive => inductive(words, record.a as usize, store, info.is_3_2()),
+        Tag::Inductive => inductive(words, record.a as usize, store, info.lean_4_38),
         Tag::Meta => {
             if info.format.len() > 0 {
                 return Err(What::Syntax);
@@ -291,6 +329,13 @@ struct Reading {
     line: u64,
 }
 
+/// What a batch's decoder has to know of the file.
+fn set_strict(batches: &mut Vec<Batch>, strict: bool) {
+    for batch in batches.iter_mut() {
+        batch.strict = strict;
+    }
+}
+
 /// Decodes `bytes`, whole lines that end in a newline: each batch takes a run of lines of about
 /// the same length, in order, and a thread of its own.
 fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
@@ -317,8 +362,8 @@ fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
 }
 
 impl Reading {
-    fn new(threads: usize) -> Reading {
-        let info = Info { format: Vec::new(), lean: Vec::new(), records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0 };
+    fn new(threads: usize, target: u32) -> Reading {
+        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0 };
         let mut batches: Vec<Batch> = Vec::new();
         batches.push(Batch::new());
         while batches.len() < threads {
@@ -333,24 +378,29 @@ impl Reading {
     /// measured slower, but on a loaded machine, so the question is open (GOALS.md, status).
     fn take(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         let start = Instant::now();
+        if self.line == 1 {
+            // The first line says which reader's rules the rest is decoded by.
+            self.info.lean_4_38 = if self.info.target == 0 { first_line_is_3_2(bytes) } else { self.info.target == 38 };
+            set_strict(&mut self.batches, self.info.lean_4_38);
+        }
         decode_all(bytes, &mut self.batches);
         self.info.decode_nanos += nanos(start);
         let start = Instant::now();
         for batch in self.batches.iter() {
             // The records before a refused line are sound, and one of them may be refused first.
             let resolved = resolve(batch, &mut self.store, &mut self.info);
-            let strict = self.info.is_3_2();
+            let strict = self.info.lean_4_38;
             if strict && batch.dirty != 0 {
                 return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
             }
             if let Err((at, what)) = resolved {
-                if strict && sure(what) {
+                if strict && sure(what) || of_keys(what) {
                     return Err(Failure::Malformed(self.line + at as u64, what));
                 }
                 return Err(Failure::Refused(self.line + at as u64, what));
             }
             if let Some(what) = batch.refused {
-                if strict && batch.fault {
+                if strict && batch.fault || of_keys(what) {
                     return Err(Failure::Malformed(self.line + batch.line as u64, what));
                 }
                 return Err(Failure::Refused(self.line + batch.line as u64, what));
@@ -374,7 +424,12 @@ impl Reading {
 
 /// Reads an export that is in memory into a new store, decoding on this many threads.
 pub fn read_bytes(bytes: &[u8], threads: usize) -> Result<(Store, Info), Failure> {
-    let mut reading = Reading::new(threads);
+    read_bytes_for(bytes, threads, 0)
+}
+
+/// `read_bytes` for a Lean that the caller names: 37, 38, or 0 for the first line's.
+pub fn read_bytes_for(bytes: &[u8], threads: usize, target: u32) -> Result<(Store, Info), Failure> {
+    let mut reading = Reading::new(threads, target);
     reading.info.bytes = bytes.len() as u64;
     if bytes.len() > 0 && bytes[bytes.len() - 1] == b'\n' {
         reading.take(bytes)?;
@@ -387,10 +442,13 @@ pub fn read_bytes(bytes: &[u8], threads: usize) -> Result<(Store, Info), Failure
     reading.end()
 }
 
-/// Reads an export from a file into a new store, decoding on this many threads.
-pub fn read_file(path: &str, threads: usize) -> Result<(Store, Info), Failure> {
+/// Reads an export from a file into a new store, decoding on this many threads, for the Lean
+/// that the caller names: 37, 38, or 0 for the one that the first line's format goes with.
+pub fn read_file(path: &str, threads: usize, target: u32) -> Result<(Store, Info), Failure> {
     let Ok(mut file) = File::open(path) else { return Err(Failure::Io) };
-    let mut reading = Reading::new(threads);
+    // No thread would read nothing.
+    let threads = if threads == 0 { 1 } else { threads };
+    let mut reading = Reading::new(threads, target);
     let mut buffer: Vec<u8> = Vec::zeroed(reading.batches.len() * SHARE);
     // How much of the buffer is in use.
     let mut filled = 0;

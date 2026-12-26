@@ -34,6 +34,26 @@ mod tests {
         }
     }
 
+    /// What Lean's own reader refuses, which is Lean's rejection of the file.
+    fn malformed(lines: &[u8]) -> Option<(u64, What)> {
+        match read_bytes(&with_meta(lines), 1) {
+            Err(Failure::Malformed(line, what)) => Some((line, what)),
+            _ => None,
+        }
+    }
+
+    const META_3_2: &[u8] = b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.2.0\"},\"format\":{\"version\":\"3.2.0\"},\"lean\":{\"githash\":\"x\",\"version\":\"4.38.0\"}}}\n";
+
+    fn malformed_3_2(lines: &[u8]) -> Option<(u64, What)> {
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META_3_2);
+        all.extend_from_slice(lines);
+        match read_bytes(&all, 1) {
+            Err(Failure::Malformed(line, what)) => Some((line, what)),
+            _ => None,
+        }
+    }
+
     /// `def id.{u} : Sort u -> Sort u := fun x => x`, more or less, in both orders of keys.
     const SMALL: &[u8] = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"id\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u\"}}\n{\"il\":1,\"param\":2}\n{\"ie\":0,\"sort\":1}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":2,\"type\":0},\"ie\":1}\n{\"bvar\":0,\"ie\":2}\n{\"ie\":3,\"lam\":{\"type\":0,\"name\":2,\"body\":2,\"binderInfo\":\"implicit\"}}\n{\"app\":{\"arg\":0,\"fn\":3},\"ie\":4}\n{\"ie\":5,\"natVal\":\"18446744073709551616\"}\n{\"ie\":6,\"strVal\":\"a\\u00e9\\n\"}\n{\"def\":{\"all\":[1],\"hints\":{\"regular\":7},\"levelParams\":[2],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":3}}";
 
@@ -63,7 +83,7 @@ mod tests {
         let bad = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"letE\":{\"body\":0,\"name\":99,\"nondep\":false,\"type\":0,\"value\":0}}\n";
         assert!(refusal(bad, 1) == Some((4, What::Store(Fault::NoName))));
         let nameless = b"{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"letE\":{\"body\":0,\"nondep\":false,\"type\":0,\"value\":0}}\n";
-        assert!(refusal(nameless, 1) == Some((3, What::Missing)));
+        assert!(malformed(nameless) == Some((3, What::Missing)));
     }
 
     #[test]
@@ -102,8 +122,48 @@ mod tests {
         assert!(refusal(b"{\"ie\":0,\"sort\":99999999999}\n", 1) == Some((2, What::Number)));
         // A blank line, a key of a newer format, and the first line again.
         assert!(refusal(b"\n", 1) == Some((2, What::Syntax)));
-        assert!(refusal(b"{\"ie\":0,\"sort\":0}\n{\"app\":{\"arg\":0,\"fn\":0,\"isQ\":true},\"ie\":1}\n", 1) == Some((3, What::Syntax)));
+        let newer = b"{\"ie\":0,\"sort\":0}\n{\"app\":{\"arg\":0,\"fn\":0,\"isQ\":true},\"ie\":1}\n";
+        assert!(read_bytes(&with_meta(newer), 1).is_ok());
+        assert!(malformed_3_2(newer) == Some((3, What::Unknown)));
         assert!(refusal(META, 1) == Some((2, What::Syntax)));
+    }
+
+    /// A record is read by its own kind's keys (ASTRA-REVIEW2.md, section 2).
+    #[test]
+    fn reads_each_kind_of_record_by_its_own_keys() {
+        let head = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n";
+        let with = |last: &[u8]| {
+            let mut all: Vec<u8> = Vec::new();
+            all.extend_from_slice(head);
+            all.extend_from_slice(last);
+            all
+        };
+        // `isUnsafe` isn't a definition's key: Lean 4.37's reader never asks for it, so the
+        // definition stays safe, and 4.38's refuses the record.
+        let marked = with(b"{\"def\":{\"all\":[1],\"hints\":\"abbrev\",\"isUnsafe\":true,\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":0}}\n");
+        let Ok((store, _)) = read_bytes(&with_meta(&marked), 1) else { panic!() };
+        assert!(store.decls.len() == 1 && store.decls[0].flags & orleans_term::decl::UNSAFE == 0);
+        assert!(malformed_3_2(&marked) == Some((4, What::Extra)));
+        // A key that the kind needs, in both formats.
+        let no_all = with(b"{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":0}}\n");
+        assert!(malformed(&no_all) == Some((4, What::Missing)) && malformed_3_2(&no_all) == Some((4, What::Missing)));
+        let no_mark = with(b"{\"axiom\":{\"levelParams\":[],\"name\":1,\"type\":0}}\n");
+        assert!(malformed(&no_mark) == Some((4, What::Missing)) && malformed_3_2(&no_mark) == Some((4, What::Missing)));
+        // An axiom has no value to read, whatever the line says.
+        let valued = with(b"{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0,\"all\":[1]}}\n");
+        let Ok((store, _)) = read_bytes(&with_meta(&valued), 1) else { panic!() };
+        assert!(store.decls[0].kind == DeclKind::Axiom && store.decls[0].flags & orleans_term::decl::UNSAFE == 0);
+        // Metadata has its data, an object, though nothing reads it.
+        let bare = with(b"{\"ie\":1,\"mdata\":{\"expr\":0}}\n");
+        assert!(malformed(&bare) == Some((4, What::Missing)) && malformed_3_2(&bare) == Some((4, What::Missing)));
+        let number = with(b"{\"ie\":1,\"mdata\":{\"data\":4,\"expr\":0}}\n");
+        assert!(malformed(&number) == Some((4, What::Missing)) && malformed_3_2(&number) == Some((4, What::Missing)));
+        // A line that is no record of the format.
+        let other = with(b"{\"ie\":1,\"what\":0}\n");
+        assert!(malformed(&other) == Some((4, What::Unknown)) && malformed_3_2(&other) == Some((4, What::Unknown)));
+        // An opaque constant's `isUnsafe` may be absent in 3.1 only.
+        let opaque = with(b"{\"opaque\":{\"all\":[1],\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}\n");
+        assert!(read_bytes(&with_meta(&opaque), 1).is_ok() && malformed_3_2(&opaque) == Some((4, What::Missing)));
     }
 
     #[test]

@@ -518,6 +518,67 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
 - The 4.37 pair is as it was: `Lean.ndjson` accepted, 17 of 19 oracle cases,
   no wrong verdict on the 553 crafted files of format 3.1.
 
+### Review 2, 2026-12-25
+
+[ASTRA-REVIEW2.md](ASTRA-REVIEW2.md) found K0 accepting what Lean rejects and
+rejecting what Lean accepts. Every finding reproduced; each is fixed, and its
+cases are kept in `tests/review2` (97 files, each asked of Lean 4.37 and of
+4.38: `tools/cases.sh record|check`, which fails on any difference).
+
+- **Numerals**: Lean's size policy in bytes (`nat_bytes`, `check_nat_size`):
+  a scalar is a machine word, a product is measured after it is made, a power
+  is bounded by division, a shift by its estimate, a literal when it is
+  inferred. `LEAN_NAT_MAX_SIZE` is read as Lean reads it; what isn't digits
+  is declined.
+- **Records by kind**: each kind has its keys, as `LeanExport/Parse.lean` of
+  4.37 and `Scan/Scanner.lean` of 4.38 ask for them. A key the kind lacks is
+  Lean's rejection in both; another kind's key is never read (`isUnsafe` on a
+  definition says nothing) and is 4.38's rejection. Metadata needs its data,
+  an object.
+- **The quotient under 4.37**: `leanchecker` takes `Quot.mk`, `Quot.lift` and
+  `Quot.ind` out of the replay by name; the kernel's are there from the one
+  point where `Quot` is added, and the file's four are compared after.
+- **No failure memo** (`Checker::failed` is out): 22 exports that Lean accepts
+  were rejected with it. DESIGN.md, section 7.
+- **Which Lean**: neither Lean reads the first line, so the Lean decides the
+  reader's rules and the kernel's. `check` answers for the pair the first
+  line names (3.1 from 4.37, 3.2 from 4.38) and declines another pair unless
+  `--lean=4.37|4.38` says whose kernel to answer for.
+- **Partial runs**: `orleans only NAME FILE` is a diagnosis, exits 3 and never
+  prints a verdict; `ORLEANS_ONLY` is gone. A thread count of zero or of no
+  digits is a usage error; the least failing place is kept by an atomic
+  minimum.
+- **Equal terms found once** (`Terms::canon`): a made term found structurally
+  equal to an older one stands for it from then on. Not a closure of
+  definitional equality. Init on one thread 28.5 to 27.4 s, a Mathlib theorem
+  19.0 to 16.9 s. The vector is dense; a sparse table is to be compared.
+
+Checked on this build: `rat test` 15 passed; the 97 review cases as both
+Leans, 0 of 194 differ; the Arena as Lean 4.38, 503 of 505 agree, none wrong,
+2 without a verdict (`perf/discarded-argument-chain`, where Lean times out
+too, and `renovation/169_byteArrayNotString`); the 710 crafted files as each
+Lean, 1,420 runs, none wrong, 49 and 26 declined; 17 of 19 oracle cases, 2
+declined as before; `Lean.ndjson`, `Lean438.ndjson`, Init and Std accepted;
+Mathlib accepted in 1:34 on 16 threads, 1,209 s of processor time, 21.5 GB.
+The memo had held Mathlib at 12 GB: memory is the first cost to win back, by
+dropping a proof's terms when its theorem is checked.
+
+**K1 as a rescue inside `is_def_eq`, tried and taken out.** K0 compared with a
+budget of steps, K1 (values: unfolding, projections and recursors on
+constructors, literals) was asked when the budget ran out, then K0 again. A
+Mathlib theorem went from 16 s to 5.6 s; Init gained nothing (K0 needs 0.5 s
+for the pairs K1 took 6.4 s on); all of Mathlib 1,441 s against 1,454 s,
+because the slow theorems are a fifth of the work and the rest is spread
+thin. Review 2 then showed it accepting a theorem Lean rejects. The profile
+of Mathlib is the lesson kept: `walk` 27.5%, structural equality 12.4%, the
+tables' lookups 11.8%, then `look`, `make` and the hash: 70% is the cost of
+terms that are substituted and not shared. The diff is in the session's
+scratch files, not in the tree.
+
+**Scutes**: none published yet. `kernel/src/nat.rt` was written by hand where
+G7 asks for `num-bigint` through Rox; it is to become a package of its own
+and be proved, the first scute from Orleans, and Rox's `adc` is still owed.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
@@ -538,7 +599,8 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
 5. **Tools before tricks**: a build that computes every memo hit again; the
    mutator turned on the kernel; both projects' 710 crafted files and the
    Arena's tests as `tools/bench.sh arena`.
-6. **K1, proposed in DESIGN.md section 15 and waiting for review.**
+6. **K1, proposed in DESIGN.md section 15; a comparison tool until it can be
+   shown to say equal only where Lean does (review 2, section 6).**
    Gruszka with a session ended at every declaration (`SK_SESSION_DECLS=1`)
    checks Mathlib in 211 s of processor time, 10% more than with sessions,
    to K0's 1,500 to 2,000 s: the gap is closures in place of substitution,

@@ -19,4 +19,4 @@ pub mod term;
 pub mod value;
 
 pub use level::{Levels, Stop};
-pub use replay::{Outcome, replay};
+pub use replay::{Outcome, Run, replay};

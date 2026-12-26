@@ -2348,8 +2348,14 @@ impl Checker {
         }
         // The file's `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`. Lean 4.38's replay compares
         // each with the kernel's ("Invalid quotient constant"), and refuses a quotient constant
-        // under another name; 4.37's takes the kernel's whatever the file says.
-        let differs = if self.v438 { Stop::Reject(reject::QUOT_MISMATCH) } else { Stop::Given };
+        // under another name. Lean 4.37's `leanchecker` compares them after the replay
+        // ("Quotient constant mismatch"), each that the file has, whatever kind of record it
+        // is; the replay itself adds the kernel's four for any record of the quotient, and
+        // here only for the one named `Quot`: under another name it is declined.
+        let differs = Stop::Reject(reject::QUOT_MISMATCH);
+        if !self.v438 && (to != from + 1 || s.decls[from].name != known.quot) {
+            return Err(Stop::Given);
+        }
         let names = [known.quot, known.quot_mk, known.quot_lift, known.quot_ind];
         let mut k = from;
         while k < to {
@@ -2377,6 +2383,9 @@ impl Checker {
             }
             let found = (s.decl_of[names[h] as usize] - 1) as usize;
             let decl = s.decls[found];
+            if !self.v438 && (decl.kind != DeclKind::Quot || decl.hint as usize != h) {
+                return Err(differs);
+            }
             if decl.flags & UNSAFE != 0 {
                 if self.v438 {
                     self.missing = true;
@@ -2480,8 +2489,7 @@ impl Checker {
                     eprintln!("the quotient's type, the file's: {}", self.show(s, s.decls[decls[h]].ty, 12));
                     eprintln!("the quotient's type, Lean's: {}", self.show(s, types[h], 12));
                 }
-                // Lean 4.38's replay compares the file's four with the kernel's; 4.37's doesn't.
-                return Err(if self.v438 { Stop::Reject(reject::QUOT_MISMATCH) } else { Stop::Given });
+                return Err(Stop::Reject(reject::QUOT_MISMATCH));
             }
             h += 1;
         }

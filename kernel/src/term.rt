@@ -247,6 +247,10 @@ pub struct Terms {
     memo: Memo,
     lifts: Memo,
     equals: Memo,
+    /// For a made term found equal to an older term, by place among the made: that term's id
+    /// plus one. 0, or no entry, for a term that stands for itself. Found equal once, two
+    /// terms are compared in one step after.
+    canon: Vec<u32>,
     /// How many free variables were made.
     fvars: u32,
 }
@@ -269,6 +273,7 @@ impl Terms {
             memo: Memo::new(),
             lifts: Memo::new(),
             equals: Memo::new(),
+            canon: Vec::new(),
             fvars: 0,
         };
         // The store's large literals: by its list of them, or by looking at every term.
@@ -303,6 +308,7 @@ impl Terms {
     /// Takes off every term made since `new` or the last `reset`.
     pub fn reset(&mut self) {
         self.made.truncate(0);
+        self.canon.truncate(0);
         self.parents.truncate(0);
         self.lists.truncate(0);
         self.pool.truncate(self.pool_base);
@@ -873,7 +879,43 @@ impl Terms {
         }
     }
 
+    /// The oldest term that `e` was found equal to.
+    fn canon_of(&self, e: u32) -> u32 {
+        let mut e = e;
+        loop {
+            let at = e as usize;
+            if at < self.base || at - self.base >= self.canon.len() {
+                return e;
+            }
+            let to = self.canon[at - self.base];
+            if to == 0 {
+                return e;
+            }
+            e = to - 1;
+        }
+    }
+
+    /// Two terms that stand for themselves were found equal: the newer one, if it was made,
+    /// stands for the older from now on.
+    fn canon_join(&mut self, x: u32, y: u32) {
+        let (old, new) = if x < y { (x, y) } else { (y, x) };
+        let at = new as usize;
+        if at < self.base {
+            return;
+        }
+        let place = at - self.base;
+        while self.canon.len() <= place {
+            self.canon.push(0);
+        }
+        self.canon[place] = old + 1;
+    }
+
     fn equal_at(&mut self, store: &Store, levels: &Levels, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        if x == y {
+            return Ok(true);
+        }
+        let x = self.canon_of(x);
+        let y = self.canon_of(y);
         if x == y {
             return Ok(true);
         }
@@ -925,8 +967,11 @@ impl Terms {
         } else {
             self.equal_at(store, levels, s.a, t.a, depth + 1)?
         };
-        if same && shared {
-            self.equals.put(key, 1);
+        if same {
+            if shared {
+                self.equals.put(key, 1);
+            }
+            self.canon_join(x, y);
         }
         Ok(same)
     }

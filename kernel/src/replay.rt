@@ -624,6 +624,21 @@ pub fn plan(store: &Store, threads: usize, v438: bool) -> Plan {
         }
         d += 1;
     }
+    // Lean 4.37's `leanchecker` takes `Quot.mk`, `Quot.lift` and `Quot.ind` out of what it
+    // replays, by name and whatever the records are: none is a root, and naming one replays
+    // nothing. The kernel makes them when the quotient is added (`LeanChecker.lean`).
+    let three = if v438 {
+        [0, 0, 0]
+    } else {
+        [find_decl(store, &[b"Quot", b"mk"]), find_decl(store, &[b"Quot", b"lift"]), find_decl(store, &[b"Quot", b"ind"])]
+    };
+    d = 0;
+    while d < 3 {
+        if three[d] != 0 {
+            todo[(three[d] - 1) as usize] = 0;
+        }
+        d += 1;
+    }
     // Every declaration's place in Lean's order, once: a set is sorted by the places.
     let mut every: Vec<u32> = Vec::new();
     d = 0;
@@ -854,6 +869,14 @@ pub fn plan(store: &Store, threads: usize, v438: bool) -> Plan {
             }
             if kind == DeclKind::Quot && quot == NEVER {
                 quot = place;
+                // The kernel's three are in the environment from here on, and not before.
+                let mut k = 0;
+                while k < 3 {
+                    if three[k] != 0 {
+                        pos[(three[k] - 1) as usize] = place;
+                    }
+                    k += 1;
+                }
             }
             units.push(from as u32);
             bad.push(w.broken[d]);
@@ -867,6 +890,23 @@ pub fn plan(store: &Store, threads: usize, v438: bool) -> Plan {
             orphan = postponed[k] as usize;
         }
         k += 1;
+    }
+    // Lean 4.37's check after the replay: each of `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`
+    // that the file has is in the environment, and is the kernel's. With the quotient added,
+    // `add_quot` compared them; without, the three aren't there, and `Quot` is only if it was
+    // replayed as something else.
+    if !v438 && quot == NEVER {
+        let mut k = 0;
+        while k < 3 {
+            if three[k] != 0 && orphan == NONE {
+                orphan = (three[k] - 1) as usize;
+            }
+            k += 1;
+        }
+        let q = find_decl(store, &[b"Quot"]);
+        if q != 0 && pos[(q - 1) as usize] == NEVER && orphan == NONE {
+            orphan = (q - 1) as usize;
+        }
     }
     // By the size's two-power and its next four bits: enough of an order for a schedule.
     let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
@@ -920,6 +960,22 @@ struct Found {
     place: usize,
     outcome: Outcome,
     given: usize,
+    /// How many records this thread checked.
+    checked: usize,
+}
+
+/// What a replay is asked for, beside the file.
+#[derive(Clone, Copy, Drop)]
+pub struct Run<'a> {
+    /// Lean 4.38's rules, or 4.37's.
+    pub v438: bool,
+    /// `LEAN_NAT_MAX_SIZE`, in bytes.
+    pub nat_max: u64,
+    pub trace: bool,
+    pub slow: bool,
+    /// Not empty: only the declarations of this name are checked, which says nothing of the
+    /// file. The caller must not report the outcome as the file's.
+    pub only: &'a str,
 }
 
 /// How many records a thread takes at a time.
@@ -927,13 +983,15 @@ const CHUNK: usize = 16;
 /// About how many of the largest records go first (LeanOx's number).
 const HEAVY: usize = 512;
 
-fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trace: bool, slow: bool, only: &str) -> Found {
-    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE };
+fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run: &Run) -> Found {
+    let (slow, only) = (run.slow, run.only);
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
     let mut checker = match Checker::new(store) {
         Ok(checker) => checker,
-        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE },
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0 },
     };
-    checker.trace = trace;
+    checker.trace = run.trace;
+    checker.nat_max = run.nat_max;
     checker.rules(plan.v438);
     loop {
         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
@@ -959,6 +1017,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
                 continue;
             }
             checker.limit = place as u32;
+            found.checked += 1;
             let started = Instant::now();
             checker.missing = false;
             let checked = if plan.broken[place] != 0 {
@@ -998,9 +1057,8 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
                     found.place = place;
                     found.outcome = outcome;
                 }
-                if place < stop.load(Ordering::Relaxed) {
-                    stop.store(place, Ordering::Relaxed);
-                }
+                // The least of the places, whatever the other threads store meanwhile.
+                stop.fetch_min(place, Ordering::Relaxed);
             }
         }
     }
@@ -1008,10 +1066,15 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
 
 /// Replays the file on this many threads. A record is checked in the environment of its place
 /// in the replay, whatever the other threads have done, so the answer is that of one thread.
-pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
+///
+/// The second result is how many records were checked: with `Run::only`, the outcome is of
+/// those alone.
+pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
+    let threads = if threads == 0 { 1 } else { threads };
+    let trace = run.trace;
     prepare(store)?;
     let store: &Store = store;
-    let plan = plan(store, threads, v438);
+    let plan = plan(store, threads, run.v438);
     // A thread costs its tables: a small file is done before many have started.
     let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
     if trace && plan.units.len() < 100 {
@@ -1030,14 +1093,15 @@ pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str
         while k < threads {
             let (plan, next, stop) = (&plan, &next, &stop);
             // The kernel recurses as Lean's does, and Lean's frames are smaller.
-            handles.push(scope.spawn_with_stack(STACK, move || work(store, plan, next, stop, trace, slow, only)));
+            handles.push(scope.spawn_with_stack(STACK, move || work(store, plan, next, stop, run)));
             k += 1;
         }
         for handle in handles {
             all.push(handle.join());
         }
     });
-    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE };
+    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
+    let mut checked = 0;
     let mut given = NONE;
     let mut k = 0;
     while k < all.len() {
@@ -1047,6 +1111,7 @@ pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str
         if all[k].given < given {
             given = all[k].given;
         }
+        checked += all[k].checked;
 
         k += 1;
     }
@@ -1055,16 +1120,16 @@ pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str
             // With an unchecked block before it, a rejection isn't Lean's yet either; nor is one
             // in a file that names a constant which only Lean's kernel has.
             if given < first.place || plan.phantom {
-                return Ok(Outcome::Declined(d, Stop::Reject(why)));
+                return Ok((Outcome::Declined(d, Stop::Reject(why)), checked));
             }
         }
-        return Ok(first.outcome);
+        return Ok((first.outcome, checked));
     }
     if given != NONE {
-        return Ok(Outcome::Declined(plan.units[given] as usize, Stop::Given));
+        return Ok((Outcome::Declined(plan.units[given] as usize, Stop::Given), checked));
     }
     if plan.orphan != NONE {
-        return Ok(Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH));
+        return Ok((Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH), checked));
     }
-    Ok(Outcome::Accepted)
+    Ok((Outcome::Accepted, checked))
 }

@@ -23,6 +23,12 @@ pub enum What {
     Repeated,
     /// A format version that this reader doesn't know.
     Version,
+    /// A key that the format doesn't have, where Lean's reader refuses one.
+    Unknown,
+    /// A key of another kind of record, in a file of format 3.2, whose reader refuses it.
+    Extra,
+    /// A key twice in one object, in a file of format 3.2.
+    Duplicate,
     Store(Fault),
 }
 
@@ -98,11 +104,15 @@ pub struct Batch {
     pub fault: bool,
     /// One more than the first line with a string that Lean 4.38's reader refuses, or 0.
     pub dirty: usize,
+    /// The file is of format 3.2, whose reader (Lean 4.38's) takes a record only with its own
+    /// kind's keys, all of them. Format 3.1's (Lean 4.37's) wants them all too and passes over
+    /// any other. `clear` keeps this.
+    pub strict: bool,
 }
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0 }
+        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
     }
 
     pub fn clear(&mut self) {
@@ -161,10 +171,10 @@ const HAS_LARGE_ELIM: usize = 39;
 const HAS_PROJECTIONS: usize = 40;
 const IS_IMPREDICATIVE: usize = 41;
 const IS_K: usize = 42;
-const KEYS: usize = 43;
+/// An `mdata`'s own data: 1 if it is an object, which is all that is read of it.
+const DATA: usize = 43;
+const KEYS: usize = 44;
 const OTHER: usize = KEYS;
-/// A metadata's map, which is passed over.
-const DATA: usize = KEYS + 1;
 
 /// One object's values. A list or a string is its start, shifted left by 32, plus its length.
 #[derive(Drop)]
@@ -182,8 +192,25 @@ impl Fields {
         Fields { v: [0; KEYS], seen: 0 }
     }
 
-    fn has(&self, keys: u64) -> Result<(), What> {
-        if self.seen & keys == keys { Ok(()) } else { Err(What::Missing) }
+    /// A record of the kind that has exactly these keys: they are all there, and under
+    /// `strict` no other is. Then every other key is forgotten, so that what a reader passes
+    /// over is never read here either: `isUnsafe` on a definition says nothing.
+    fn exactly(&mut self, keys: u64, strict: bool) -> Result<(), What> {
+        if self.seen & keys != keys {
+            return Err(What::Missing);
+        }
+        if strict && self.seen & !keys != 0 {
+            return Err(What::Extra);
+        }
+        let mut k = 0;
+        while k < KEYS {
+            if keys & bit(k) == 0 {
+                self.v[k] = 0;
+            }
+            k += 1;
+        }
+        self.seen &= keys;
+        Ok(())
     }
 
     /// A value that has to fit 32 bits. A key that wasn't there reads as 0.
@@ -322,7 +349,7 @@ fn rules(scan: &mut Scan, batch: &mut Batch) -> Result<u64, What> {
         loop {
             let mut rule = Fields::new();
             object(scan, batch, &mut rule)?;
-            rule.has(bit(CTOR) | bit(NFIELDS) | bit(RHS))?;
+            rule.exactly(bit(CTOR) | bit(NFIELDS) | bit(RHS), batch.strict)?;
             found.push(rule.id(CTOR)?);
             found.push(rule.id(NFIELDS)?);
             found.push(rule.id(RHS)?);
@@ -354,6 +381,14 @@ fn value(scan: &mut Scan, batch: &mut Batch, key: usize) -> Result<u64, What> {
     }
     if key == RULES {
         return rules(scan, batch);
+    }
+    if key == DATA {
+        // Read as JSON and dropped; an `mdata` wants an object.
+        let object = scan.peek() == b'{';
+        if !scan.skip() {
+            return Err(What::Syntax);
+        }
+        return Ok(object as u64);
     }
     if key == NONDEP || key == IS_UNSAFE || key == K || key == IS_REC || key == IS_REFLEXIVE || key >= HAS_ETA && key <= IS_K {
         return match scan.boolean() {
@@ -406,14 +441,16 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
         let Some(range) = scan.key() else { return Err(What::Syntax) };
         let key = key_of(scan, range);
         if key == OTHER {
-            return Err(What::Syntax);
-        } else if key == DATA {
+            // Lean 4.38's reader refuses the key; 4.37's never asks for it.
+            if batch.strict {
+                return Err(What::Unknown);
+            }
             if !scan.skip() {
                 return Err(What::Syntax);
             }
         } else {
             if fields.seen & bit(key) != 0 {
-                return Err(What::Syntax);
+                return Err(if batch.strict { What::Duplicate } else { What::Syntax });
             }
             fields.v[key] = value(scan, batch, key)?;
             fields.seen |= bit(key);
@@ -480,18 +517,32 @@ fn flags(fields: &Fields) -> u32 {
 fn plain(scan: &mut Scan, batch: &mut Batch, tag: Tag) -> Result<Record, What> {
     let mut fields = Fields::new();
     object(scan, batch, &mut fields)?;
-    let mut needs = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS);
-    let mut hint = 0;
-    if tag == Tag::Def {
-        needs |= bit(VALUE) | bit(HINTS) | bit(SAFETY);
-        hint = fields.id(HINTS)?;
-    } else if tag == Tag::Thm || tag == Tag::Opaque {
-        needs |= bit(VALUE);
-    } else if tag == Tag::Quot {
-        needs |= bit(KIND);
-        hint = fields.id(KIND)?;
+    // Each kind's keys, as `LeanExport/Parse.lean` of Lean 4.37 asks for them and
+    // `LeanExport/Scan/Scanner.lean` of 4.38 does. An opaque constant's `isUnsafe` is the one
+    // key that 4.37 lets be absent.
+    let mut keys = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS);
+    if tag == Tag::Axiom {
+        keys |= bit(IS_UNSAFE);
+    } else if tag == Tag::Def {
+        keys |= bit(VALUE) | bit(HINTS) | bit(SAFETY) | bit(ALL);
+    } else if tag == Tag::Thm {
+        keys |= bit(VALUE) | bit(ALL);
+    } else if tag == Tag::Opaque {
+        keys |= bit(VALUE) | bit(ALL);
+        if batch.strict || fields.seen & bit(IS_UNSAFE) != 0 {
+            keys |= bit(IS_UNSAFE);
+        }
+    } else {
+        keys |= bit(KIND);
     }
-    fields.has(needs)?;
+    fields.exactly(keys, batch.strict)?;
+    let hint = if tag == Tag::Def {
+        fields.id(HINTS)?
+    } else if tag == Tag::Quot {
+        fields.id(KIND)?
+    } else {
+        0
+    };
     let at = batch.words.len();
     batch.words.push(fields.id(NAME)?);
     batch.words.push(fields.id(TYPE)?);
@@ -517,27 +568,28 @@ fn members(scan: &mut Scan, batch: &mut Batch, part: u32) -> Result<u32, What> {
     loop {
         let mut fields = Fields::new();
         object(scan, batch, &mut fields)?;
-        let common = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS) | bit(NUM_PARAMS);
+        let common = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS) | bit(NUM_PARAMS) | bit(IS_UNSAFE);
+        let mut of_3_2 = 0;
+        if part == 0 {
+            // Format 3.2 gives a type five flags where 3.1 gave `isReflexive`.
+            let mut keys = common | bit(NUM_INDICES) | bit(ALL) | bit(CTORS) | bit(NUM_NESTED) | bit(IS_REC);
+            if batch.strict {
+                keys |= bit(HAS_ETA) | bit(HAS_LARGE_ELIM) | bit(HAS_PROJECTIONS) | bit(IS_IMPREDICATIVE) | bit(IS_K);
+                of_3_2 = orleans_term::decl::OF_3_2;
+            } else {
+                keys |= bit(IS_REFLEXIVE);
+            }
+            fields.exactly(keys, batch.strict)?;
+        } else if part == 1 {
+            fields.exactly(common | bit(INDUCT) | bit(CIDX) | bit(NUM_FIELDS), batch.strict)?;
+        } else {
+            fields.exactly(common | bit(NUM_INDICES) | bit(NUM_MOTIVES) | bit(NUM_MINORS) | bit(ALL) | bit(RULES) | bit(K), batch.strict)?;
+        }
         batch.words.push(fields.id(NAME)?);
         batch.words.push(fields.id(TYPE)?);
-        let mut flags = flags(&fields);
-        if part == 0 {
-            // Format 3.2 gives a type five flags where 3.1 gave `isReflexive`. Which of the two a
-            // file may have is known when its first line is, in `read`.
-            let five = bit(HAS_ETA) | bit(HAS_LARGE_ELIM) | bit(HAS_PROJECTIONS) | bit(IS_IMPREDICATIVE) | bit(IS_K);
-            if fields.seen & five != 0 {
-                fields.has(five | bit(NUM_NESTED) | bit(IS_REC) | bit(IS_UNSAFE))?;
-                if fields.seen & bit(IS_REFLEXIVE) != 0 {
-                    return Err(What::Syntax);
-                }
-                flags |= orleans_term::decl::OF_3_2;
-            }
-        } else if fields.seen >> HAS_ETA != 0 {
-            return Err(What::Syntax);
-        }
+        let flags = flags(&fields) | of_3_2;
         batch.words.push(flags);
         if part == 0 {
-            fields.has(common | bit(NUM_INDICES) | bit(ALL) | bit(CTORS))?;
             batch.words.push(fields.id(NUM_PARAMS)?);
             batch.words.push(fields.id(NUM_INDICES)?);
             batch.words.push(fields.id(NUM_NESTED)?);
@@ -545,14 +597,12 @@ fn members(scan: &mut Scan, batch: &mut Batch, part: u32) -> Result<u32, What> {
             keep(batch, &fields, ALL);
             keep(batch, &fields, CTORS);
         } else if part == 1 {
-            fields.has(common | bit(INDUCT) | bit(CIDX) | bit(NUM_FIELDS))?;
             batch.words.push(fields.id(INDUCT)?);
             batch.words.push(fields.id(CIDX)?);
             batch.words.push(fields.id(NUM_PARAMS)?);
             batch.words.push(fields.id(NUM_FIELDS)?);
             keep(batch, &fields, LEVEL_PARAMS);
         } else {
-            fields.has(common | bit(NUM_INDICES) | bit(NUM_MOTIVES) | bit(NUM_MINORS) | bit(ALL) | bit(RULES) | bit(K))?;
             batch.words.push(fields.id(NUM_PARAMS)?);
             batch.words.push(fields.id(NUM_INDICES)?);
             batch.words.push(fields.id(NUM_MOTIVES)?);
@@ -603,7 +653,12 @@ fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
             3
         };
         if part == 3 {
-            return Err(What::Syntax);
+            if batch.strict {
+                return Err(What::Unknown);
+            }
+            if !scan.skip() {
+                return Err(What::Syntax);
+            }
         } else {
             if seen & (1 << part) != 0 {
                 return Err(What::Syntax);
@@ -759,17 +814,23 @@ fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Rec
     if scan.is(range, b"meta") {
         return meta(scan, batch);
     }
+    let known = scan.is(range, b"app") || scan.is(range, b"forallE") || scan.is(range, b"lam") || scan.is(range, b"const")
+        || scan.is(range, b"str") || scan.is(range, b"num") || scan.is(range, b"letE") || scan.is(range, b"proj") || scan.is(range, b"mdata");
+    if !known {
+        // "Unknown export object", to both readers, whatever its value is.
+        return Err(What::Unknown);
+    }
     let mut fields = Fields::new();
     object(scan, batch, &mut fields)?;
     let record = if scan.is(range, b"app") {
-        fields.has(bit(FN) | bit(ARG))?;
+        fields.exactly(bit(FN) | bit(ARG), batch.strict)?;
         Record { tag: Tag::App, id: 0, a: fields.id(FN)?, b: fields.id(ARG)?, c: 0, d: 0 }
     } else if scan.is(range, b"forallE") || scan.is(range, b"lam") {
-        fields.has(bit(NAME) | bit(TYPE) | bit(BODY) | bit(BINDER))?;
+        fields.exactly(bit(NAME) | bit(TYPE) | bit(BODY) | bit(BINDER), batch.strict)?;
         let tag = if scan.is(range, b"lam") { Tag::Lam } else { Tag::Pi };
         Record { tag, id: 0, a: fields.id(NAME)?, b: fields.id(TYPE)?, c: fields.id(BODY)?, d: fields.id(BINDER)? }
     } else if scan.is(range, b"const") {
-        fields.has(bit(NAME) | bit(US))?;
+        fields.exactly(bit(NAME) | bit(US), batch.strict)?;
         let at = batch.words.len();
         let count = fields.count(US);
         let mut k = 0;
@@ -780,10 +841,10 @@ fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Rec
         }
         Record { tag: Tag::Const, id: 0, a: fields.id(NAME)?, b: offset(at)?, c: count, d: 0 }
     } else if scan.is(range, b"str") {
-        fields.has(bit(PRE) | bit(STR))?;
+        fields.exactly(bit(PRE) | bit(STR), batch.strict)?;
         Record { tag: Tag::NameStr, id: 0, a: fields.id(PRE)?, b: fields.start(STR), c: fields.count(STR), d: 0 }
     } else if scan.is(range, b"num") {
-        fields.has(bit(PRE) | bit(I))?;
+        fields.exactly(bit(PRE) | bit(I), batch.strict)?;
         let number = fields.v[I];
         Record {
             tag: Tag::NameNum,
@@ -795,17 +856,22 @@ fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Rec
         }
     } else if scan.is(range, b"letE") {
         // Lean's reader wants all five, the name too, which the kernel never reads.
-        fields.has(bit(NAME) | bit(TYPE) | bit(VALUE) | bit(BODY) | bit(NONDEP))?;
+        fields.exactly(bit(NAME) | bit(TYPE) | bit(VALUE) | bit(BODY) | bit(NONDEP), batch.strict)?;
         let tag = if fields.id(NONDEP)? == 1 { Tag::LetNondep } else { Tag::Let };
         Record { tag, id: 0, a: fields.id(TYPE)?, b: fields.id(VALUE)?, c: fields.id(BODY)?, d: fields.id(NAME)? }
     } else if scan.is(range, b"proj") {
-        fields.has(bit(TYPE_NAME) | bit(IDX) | bit(STRUCT))?;
+        fields.exactly(bit(TYPE_NAME) | bit(IDX) | bit(STRUCT), batch.strict)?;
         Record { tag: Tag::Proj, id: 0, a: fields.id(TYPE_NAME)?, b: fields.id(IDX)?, c: fields.id(STRUCT)?, d: 0 }
     } else if scan.is(range, b"mdata") {
-        fields.has(bit(EXPR))?;
+        // Both readers want the data too, and want it an object.
+        fields.exactly(bit(EXPR) | bit(DATA), batch.strict)?;
+        if fields.v[DATA] != 1 {
+            return Err(What::Missing);
+        }
         Record { tag: Tag::MData, id: 0, a: fields.id(EXPR)?, b: 0, c: 0, d: 0 }
     } else {
-        return Err(What::Syntax);
+        // "Unknown export object", to both readers.
+        return Err(What::Unknown);
     };
     batch.lists.clear();
     Ok(record)

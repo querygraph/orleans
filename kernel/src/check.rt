@@ -62,8 +62,14 @@ pub mod reject {
 /// what is left of its stack.
 const DEPTH: u32 = 200_000;
 pub const NONE: u32 = 0xffff_ffff;
-/// `LEAN_NAT_MAX_SIZE`'s default, 128 MiB, in limbs.
-const NAT_MAX_LIMBS: usize = 32 * 1024 * 1024;
+/// `LEAN_NAT_MAX_SIZE_DEFAULT`: 128 MiB.
+pub const NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
+
+/// `lean_nat_size_in_bytes` on x86-64 with GMP, of a number of this many 32-bit limbs with
+/// no zero on top: a scalar is one machine word, and a big one GMP's 64-bit limbs.
+fn nat_bytes(limbs: usize) -> u64 {
+    if limbs <= 2 { 8 } else { ((limbs as u64 + 1) / 2) * 8 }
+}
 
 const UNSAFE_MODE: u32 = 0;
 const PARTIAL_MODE: u32 = 1;
@@ -358,19 +364,6 @@ pub struct Checker {
     /// `m_success`, `m_failure`.
     pairs: Vec<Table>,
     pair_hashes: Vec<Vec<u32>>,
-    /// The pairs of terms, each the very term and not one equal to it, that `is_def_eq` found
-    /// not to be equal. Lean keeps no such set (its `m_failure` is for two applications of one
-    /// definition), and asks again: for one theorem of Mathlib, 31 s of asking. The answer for
-    /// a pair is the same each time, since what `is_def_eq` reads besides the two terms is the
-    /// environment, the variables' types, which a variable keeps, and tables that hold
-    /// earlier answers of the same functions, and `m_eager_reduce`, which is kept with the
-    /// pair: 1 for a failure without it, 2 with it. A pair that stopped the check isn't kept,
-    /// and `renew` empties the set, as it must before a term's number is used again.
-    ///
-    /// Those tables go by content, so the argument needs two terms of one content to get one
-    /// answer. Under Lean 4.38's rules they do: levels are compared completely. Under 4.37's
-    /// they do until `Levels::parted`, and from then on the set is neither read nor added to.
-    failed: Memo,
     pub locals: Vec<Local>,
     /// Inside `add_inductive`: what it has declared so far of the block being added.
     pub extra: Extra,
@@ -393,6 +386,8 @@ pub struct Checker {
     pub limit: u32,
     /// Lean 4.38's rules, for a file of format 3.2; Lean 4.37's otherwise. Set by `rules`.
     pub v438: bool,
+    /// `g_nat_max_size`: Lean's `LEAN_NAT_MAX_SIZE`, in bytes.
+    pub nat_max: u64,
     /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
@@ -443,7 +438,6 @@ impl Checker {
             pair_hashes,
             locals: Vec::new(),
             extra: Extra { decls: Vec::new(), words: Vec::new(), names: 0, of: Memo::new() },
-            failed: Memo::new(),
             occ: Memo::new(),
             seen: Memo::new(),
             safety: SAFE_MODE,
@@ -485,6 +479,7 @@ impl Checker {
             trace: false,
             limit: 0,
             v438: false,
+            nat_max: NAT_MAX_SIZE,
             missing: false,
         })
     }
@@ -597,7 +592,6 @@ impl Checker {
             k += 1;
         }
         k = 0;
-        self.failed.clear();
         while k < 2 {
             self.pairs[k].clear();
             self.pair_hashes[k].truncate(0);
@@ -1013,7 +1007,11 @@ impl Checker {
             return Ok(r);
         }
         let r = if is_lit(t.kind) {
-            // `infer_lit`. A file without the name can't be checked against it.
+            // `infer_lit`: a numeral that enters the kernel is within the limit too.
+            if t.kind == NAT || t.kind == BIGNAT {
+                self.check_nat_size(nat_bytes(if t.kind == BIGNAT { t.b as usize } else { 1 }))?;
+            }
+            // A file without the name can't be checked against it.
             let name = if t.kind == STR {
                 self.known.string
             } else if t.kind == BYTES {
@@ -1731,9 +1729,9 @@ impl Checker {
         Ok(Some(self.nat_value(s, w)))
     }
 
-    /// `check_nat_size`, by limbs: Lean counts GMP's bytes, which differ by a few.
-    fn check_nat_size(&self, limbs: usize) -> Result<(), Stop> {
-        if limbs > NAT_MAX_LIMBS { Err(Stop::Reject(reject::NAT_TOO_BIG)) } else { Ok(()) }
+    /// `check_nat_size`: `bytes` is an upper bound on a numeral's size.
+    fn check_nat_size(&self, bytes: u64) -> Result<(), Stop> {
+        if bytes > self.nat_max { Err(Stop::Reject(reject::NAT_TOO_BIG)) } else { Ok(()) }
     }
 
     /// `reduce_nat`.
@@ -1774,7 +1772,7 @@ impl Checker {
             if f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0 {
                 let Some(v) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
                 let v = nat::add(&v, &[1]);
-                self.check_nat_size(v.len())?;
+                self.check_nat_size(nat_bytes(v.len()))?;
                 return Ok(Some(self.terms.nat_limbs(s, &self.levels, &v)?));
             }
             return Ok(None);
@@ -1810,7 +1808,7 @@ impl Checker {
         // of `NAT_OPS`.
         let xt = self.look(s, xw);
         let yt = self.look(s, yw);
-        if xt.kind != BIGNAT && yt.kind != BIGNAT {
+        if xt.kind != BIGNAT && yt.kind != BIGNAT && self.nat_max >= 16 {
             let a = if xt.kind == NAT { ((xt.b as u64) << 32) | xt.a as u64 } else { 0 };
             let b = if yt.kind == NAT { ((yt.b as u64) << 32) | yt.a as u64 } else { 0 };
             if op == 7 || op == 8 {
@@ -1861,15 +1859,20 @@ impl Checker {
             let name = if holds { self.known.bool_true } else { self.known.bool_false };
             return Ok(Some(self.const0(s, name)?));
         }
+        // `reduce_bin_nat_op` with `check_size` for `add`, `sub` and `mul`: the result is
+        // computed, its operands being within the limit, and then measured.
         let v = if op == 0 {
             let v = nat::add(&x, &y);
-            self.check_nat_size(v.len())?;
+            self.check_nat_size(nat_bytes(v.len()))?;
             v
         } else if op == 1 {
-            nat::sub(&x, &y)
+            let v = nat::sub(&x, &y);
+            self.check_nat_size(nat_bytes(v.len()))?;
+            v
         } else if op == 2 {
-            self.check_nat_size(x.len() + y.len())?;
-            nat::mul(&x, &y)
+            let v = nat::mul(&x, &y);
+            self.check_nat_size(nat_bytes(v.len()))?;
+            v
         } else if op == 3 {
             // `get_count_arg`: the exponent fits 32 bits, or Lean refuses.
             let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
@@ -1877,7 +1880,8 @@ impl Checker {
                 return Err(Stop::Reject(reject::NAT_TOO_BIG));
             }
             let above_one = x.len() > 1 || (x.len() == 1 && x[0] > 1);
-            if above_one && k != 0 && x.len() as u64 > NAT_MAX_LIMBS as u64 / k {
+            // `reduce_pow`: by division, and the power itself isn't measured.
+            if above_one && k != 0 && nat_bytes(x.len()) > self.nat_max / k {
                 return Err(Stop::Reject(reject::NAT_TOO_BIG));
             }
             nat::pow(&x, k)
@@ -1899,7 +1903,7 @@ impl Checker {
                 if k > 0xffff_ffff {
                     return Err(Stop::Reject(reject::NAT_TOO_BIG));
                 }
-                self.check_nat_size(x.len() + (k / 32) as usize + 1)?;
+                self.check_nat_size(nat_bytes(x.len()) + k / 8 + 1)?;
                 nat::shl(&x, k)
             }
         } else {
@@ -2528,19 +2532,10 @@ impl Checker {
 
     /// `is_def_eq`.
     pub fn is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
-        let key = if t < u { ((t as u64) << 32) | u as u64 } else { ((u as u64) << 32) | t as u64 };
-        let mode = if self.eager { 2 } else { 1 };
-        let before = match self.failed.get(key) {
-            Some(modes) => modes,
-            None => 0,
-        };
-        if before & mode != 0 && (self.v438 || !self.levels.parted) {
-            return Ok(false);
-        }
+        // No failure is remembered here beyond Lean's own `m_failure`: a comparison that
+        // failed can succeed later in the same declaration, once another has taught the
+        // checker an equality (tests/oracle/history-*.ndjson; ASTRA-REVIEW2.md, section 4).
         let r = self.is_def_eq_core(s, env, t, u)?;
-        if !r && (self.v438 || !self.levels.parted) {
-            self.failed.put(key, before | mode);
-        }
         // `add_equiv`, which adds nothing for a term and itself or for a pair it has: the set
         // has no way to drop a second copy, and a chain of 65,535 `let`s of one type gave it
         // (Nat, Nat) that often, each after all the others.

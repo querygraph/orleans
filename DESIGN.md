@@ -234,29 +234,23 @@ a compiled evaluator for closed terms, derived rules. Never: reused variables, s
 `type_checker`s, failures remembered beyond `m_failure`, budgets and races, transitive closure
 of equalities, an expected type pushed into a lambda.
 
-**One departure, built in K0 on 2026-12-25 and to be reviewed.** "Failures remembered beyond
-`m_failure`" is in the list above, and K0 now remembers every pair that `is_def_eq` found
-unequal (`Checker::failed`). It is narrower than what the list had in mind, Gruszka's set by
-content across declarations:
+**One departure was built in K0 on 2026-12-25 and taken out the same day** (`Checker::failed`:
+every pair that `is_def_eq` found unequal, by the two terms themselves and `m_eager_reduce`,
+for one `type_checker`). Review 2, section 4, refuted it with 22 of 45 exports that Lean 4.37
+accepts and K0 then rejected. What the argument left out: Lean remembers a success for both
+directions, and a comparison that fails can hold later in the same declaration, once another
+comparison has taught the checker an equality that lets a cast compute. An inner pair just
+learnt can change an outer one too, so no key of the two terms alone is enough. The cases are
+`tests/review2` (`tools/cases.sh`). The gain it had bought, a theorem of Mathlib from 31.6 s
+to 1.6 s and Mathlib's memory from 20 GB to 12 GB, is a measurement of the experiment and no
+longer K0's. The list above stands as written.
 
-- The key is the two terms themselves, not their content, with `m_eager_reduce`, and the set
-  lives as long as one `type_checker` (`renew` empties it). A pair that raised isn't kept.
-- The argument: besides the two terms, `is_def_eq` reads the environment, the types that
-  variables keep, and Lean's tables, which hold earlier answers of the same functions by
-  content. If two terms of one content always get one answer, the tables can't change an
-  answer, so asking again gives the same `false`.
-- Two terms of one content get one answer under Lean 4.38's rules, where levels are compared
-  completely. Under 4.37's they can differ once `instantiate` has rebuilt a `max` or `imax`
-  whose operands came back as other objects of the same content (5.1). `Levels::parted`
-  records that, and from then on the set is neither read nor added to.
-- Not proved in Rattle. Evidence: the Arena's 505 tests, the 19 oracle cases, the 710 crafted
-  files and four exports give the verdicts they gave before, except two crafted files that
-  neither Lean nor K0 finished in a minute and K0 now rejects in 0.3 s.
-- Gain: a theorem of Mathlib from 31.6 s to 1.6 s; Mathlib's processor time down by a quarter
-  and its memory from 20 GB to 12 GB.
-
-What would refute it: a pair that fails, and later holds in Lean for the same two objects. A
-reviewer should look for state that `is_def_eq` reads and this list leaves out.
+The same review refuted K1's working rule, "any reduction that is a valid conversion may be
+used to say equal". Lean does not reduce a proof that is a recursor's major premise to weak-head
+form, and rejects a theorem that needs it (`proof.ndjson`); K1 did, and accepted. So K1 may say
+equal only where Lean's own algorithm would, which is a stronger thing to show than soundness,
+and K1 stays a tool for comparison: run whole declarations with each engine from fresh state,
+and publish only K0's verdict.
 
 ## 8. Many cores
 
