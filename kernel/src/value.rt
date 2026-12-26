@@ -1,0 +1,392 @@
+//! K1's values: DESIGN.md sections 7 and 15. **Experimental, and no verdict rests on it**: no
+//! checker calls this module yet.
+//!
+//! A term is never substituted into. `eval` takes a term and an environment to a weak-head
+//! form: a function with the environment it closes over, or a head that can't be reduced here
+//! with its arguments. An argument is a term and its environment until somebody asks for its
+//! value, and is evaluated once. Every environment, argument and value is made once by content,
+//! so two that are equal are the same number.
+//!
+//! What is here reduces applications of functions and `let`s only. Unfolding, projections of
+//! constructors, recursors and literals are the checker's, as in Lean's `whnf_core`, and come
+//! with it. `readback` gives the term a value stands for, which the tests compare with what
+//! K0's substitution gives.
+//!
+//! Invariants, each kept by the one function that makes the thing:
+//! - `envs[0]` is the empty environment; an environment's parent is before it.
+//! - an argument with `term == NONE` has its value from the start.
+//! - a value of kind `NEU` has a head that isn't a `NEU` and a spine that isn't empty.
+
+use crate::level::{Levels, Stop};
+use crate::term::{Memo, Terms, APP, BVAR, CONST, FVAR, LAM, LET, MDATA, PI, PROJ};
+use orleans_term::Store;
+
+const NONE: u32 = 0xffff_ffff;
+
+/// How deep evaluation and reading back go before the declaration is handed to K0.
+const DEPTH: u32 = 100_000;
+
+/// A function: `a` its `LAM` term, `b` its environment.
+pub const V_LAM: u32 = 0;
+/// A function type: `a` its `PI` term, `b` its environment.
+pub const V_PI: u32 = 1;
+/// A term that is a value as it stands (a sort, a literal, a constant, a free variable): `a`.
+pub const V_TERM: u32 = 2;
+/// A variable bound by a binder that `readback` is under: `a` counts binders from outside.
+pub const V_VAR: u32 = 3;
+/// A projection that isn't reduced here: `a` its `PROJ` term, `b` the value projected.
+pub const V_PROJ: u32 = 4;
+/// A head applied: `a` the head, `b` its spine.
+pub const V_NEU: u32 = 5;
+const KINDS: usize = 6;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Val {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+/// An argument: `term` in `env`, and one more than its value once somebody asked.
+#[derive(Clone, Copy, Drop)]
+struct Arg {
+    term: u32,
+    env: u32,
+    value: u32,
+}
+
+/// One more variable over `parent`, or one more argument after `parent`.
+#[derive(Clone, Copy, Drop)]
+struct Link {
+    arg: u32,
+    parent: u32,
+}
+
+#[derive(Drop)]
+pub struct Values {
+    vals: Vec<Val>,
+    args: Vec<Arg>,
+    envs: Vec<Link>,
+    spines: Vec<Link>,
+    /// Each by content: the two words of a thing to its number.
+    val_of: Vec<Memo>,
+    arg_of: Memo,
+    env_of: Memo,
+    spine_of: Memo,
+}
+
+fn key(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+impl Values {
+    pub fn new() -> Values {
+        let mut val_of = Vec::new();
+        let mut k = 0;
+        while k < KINDS {
+            val_of.push(Memo::new());
+            k += 1;
+        }
+        let mut values = Values {
+            vals: Vec::new(),
+            args: Vec::new(),
+            envs: Vec::new(),
+            spines: Vec::new(),
+            val_of,
+            arg_of: Memo::new(),
+            env_of: Memo::new(),
+            spine_of: Memo::new(),
+        };
+        values.envs.push(Link { arg: NONE, parent: 0 });
+        values.spines.push(Link { arg: NONE, parent: 0 });
+        values
+    }
+
+    /// Forgets everything: for the next declaration.
+    pub fn reset(&mut self) {
+        self.vals.truncate(0);
+        self.args.truncate(0);
+        self.envs.truncate(1);
+        self.spines.truncate(1);
+        let mut k = 0;
+        while k < KINDS {
+            self.val_of[k].clear();
+            k += 1;
+        }
+        self.arg_of.clear();
+        self.env_of.clear();
+        self.spine_of.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.vals.len()
+    }
+
+    pub fn look(&self, v: u32) -> Val {
+        self.vals[v as usize]
+    }
+
+    fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        let k = key(a, b);
+        if let Some(v) = self.val_of[kind as usize].get(k) {
+            return v;
+        }
+        let v = self.vals.len() as u32;
+        self.vals.push(Val { kind, a, b });
+        self.val_of[kind as usize].put(k, v);
+        v
+    }
+
+    /// `term` in `env`, not evaluated. A term with no loose variable reads no environment, so
+    /// it is one argument whatever the environment.
+    fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
+        let env = if terms.look(store, term).loose == 0 { 0 } else { env };
+        let k = key(term, env);
+        if let Some(a) = self.arg_of.get(k) {
+            return a;
+        }
+        let a = self.args.len() as u32;
+        self.args.push(Arg { term, env, value: 0 });
+        self.arg_of.put(k, a);
+        a
+    }
+
+    /// An argument that is a value already.
+    fn arg_of_value(&mut self, v: u32) -> u32 {
+        let k = key(NONE, v);
+        if let Some(a) = self.arg_of.get(k) {
+            return a;
+        }
+        let a = self.args.len() as u32;
+        self.args.push(Arg { term: NONE, env: 0, value: v + 1 });
+        self.arg_of.put(k, a);
+        a
+    }
+
+    fn env(&mut self, parent: u32, arg: u32) -> u32 {
+        let k = key(parent, arg);
+        if let Some(e) = self.env_of.get(k) {
+            return e;
+        }
+        let e = self.envs.len() as u32;
+        self.envs.push(Link { arg, parent });
+        self.env_of.put(k, e);
+        e
+    }
+
+    fn spine(&mut self, parent: u32, arg: u32) -> u32 {
+        let k = key(parent, arg);
+        if let Some(s) = self.spine_of.get(k) {
+            return s;
+        }
+        let s = self.spines.len() as u32;
+        self.spines.push(Link { arg, parent });
+        self.spine_of.put(k, s);
+        s
+    }
+
+    /// The value of an argument, computed the first time.
+    pub fn force(&mut self, store: &Store, terms: &Terms, arg: u32, depth: u32) -> Result<u32, Stop> {
+        let a = self.args[arg as usize];
+        if a.value != 0 {
+            return Ok(a.value - 1);
+        }
+        let v = self.eval(store, terms, a.term, a.env, depth + 1)?;
+        self.args[arg as usize].value = v + 1;
+        Ok(v)
+    }
+
+    /// A value applied to an argument.
+    pub fn apply(&mut self, store: &Store, terms: &Terms, f: u32, arg: u32, depth: u32) -> Result<u32, Stop> {
+        let fv = self.vals[f as usize];
+        if fv.kind == V_LAM {
+            let body = terms.look(store, fv.a).b;
+            let env = self.env(fv.b, arg);
+            self.eval(store, terms, body, env, depth + 1)
+        } else if fv.kind == V_NEU {
+            let spine = self.spine(fv.b, arg);
+            Ok(self.val(V_NEU, fv.a, spine))
+        } else {
+            let spine = self.spine(0, arg);
+            Ok(self.val(V_NEU, f, spine))
+        }
+    }
+
+    /// The weak-head form of `term` in `env`, by applications of functions and `let`s.
+    pub fn eval(&mut self, store: &Store, terms: &Terms, term: u32, env: u32, depth: u32) -> Result<u32, Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let mut term = term;
+        let mut env = env;
+        loop {
+            let t = terms.look(store, term);
+            if t.kind == BVAR {
+                let mut e = env;
+                let mut i = t.a;
+                while i > 0 && e != 0 {
+                    e = self.envs[e as usize].parent;
+                    i -= 1;
+                }
+                if e == 0 {
+                    // A variable that no binder in sight binds: not a term K1 is given.
+                    return Err(Stop::Later);
+                }
+                let arg = self.envs[e as usize].arg;
+                return self.force(store, terms, arg, depth);
+            } else if t.kind == LAM {
+                let env = if t.loose == 0 { 0 } else { env };
+                return Ok(self.val(V_LAM, term, env));
+            } else if t.kind == PI {
+                let env = if t.loose == 0 { 0 } else { env };
+                return Ok(self.val(V_PI, term, env));
+            } else if t.kind == APP {
+                // The function first, then its arguments from the innermost out.
+                let mut spine: Vec<u32> = Vec::new();
+                let mut head = term;
+                loop {
+                    let h = terms.look(store, head);
+                    if h.kind != APP {
+                        break;
+                    }
+                    spine.push(h.b);
+                    head = h.a;
+                }
+                let mut f = self.eval(store, terms, head, env, depth + 1)?;
+                let mut k = spine.len();
+                while k > 0 {
+                    k -= 1;
+                    let arg = self.arg(store, terms, spine[k], env);
+                    f = self.apply(store, terms, f, arg, depth)?;
+                }
+                return Ok(f);
+            } else if t.kind == LET {
+                let arg = self.arg(store, terms, t.b, env);
+                env = self.env(env, arg);
+                term = t.c;
+            } else if t.kind == MDATA {
+                term = t.a;
+            } else if t.kind == PROJ {
+                let of = self.eval(store, terms, t.c, env, depth + 1)?;
+                return Ok(self.val(V_PROJ, term, of));
+            } else {
+                return Ok(self.val(V_TERM, term, 0));
+            }
+        }
+    }
+
+    /// The value of a binder's body, with the binder's variable as itself: `under` binders are
+    /// around it.
+    fn open(&mut self, store: &Store, terms: &Terms, v: u32, under: u32, depth: u32) -> Result<u32, Stop> {
+        let f = self.vals[v as usize];
+        let var = self.val(V_VAR, under, 0);
+        let arg = self.arg_of_value(var);
+        let env = self.env(f.b, arg);
+        let body = terms.look(store, f.a).b;
+        self.eval(store, terms, body, env, depth + 1)
+    }
+
+    /// The term a value stands for, with every function applied that can be, under `under`
+    /// binders: K0's terms, made in `terms`.
+    pub fn readback(&mut self, store: &Store, terms: &mut Terms, levels: &Levels, v: u32, under: u32, depth: u32) -> Result<u32, Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let val = self.vals[v as usize];
+        if val.kind == V_LAM || val.kind == V_PI {
+            let t = terms.look(store, val.a);
+            let ty_value = self.eval(store, terms, t.a, val.b, depth + 1)?;
+            let ty = self.readback(store, terms, levels, ty_value, under, depth + 1)?;
+            let body_value = self.open(store, terms, v, under, depth)?;
+            let body = self.readback(store, terms, levels, body_value, under + 1, depth + 1)?;
+            terms.binder(store, levels, t.kind, t.info(), t.c, ty, body)
+        } else if val.kind == V_TERM {
+            Ok(val.a)
+        } else if val.kind == V_VAR {
+            terms.bvar(store, levels, under - val.a - 1)
+        } else if val.kind == V_PROJ {
+            let t = terms.look(store, val.a);
+            let of = self.readback(store, terms, levels, val.b, under, depth + 1)?;
+            terms.proj(store, levels, t.a, t.b, of)
+        } else {
+            let mut args: Vec<u32> = Vec::new();
+            let mut s = val.b;
+            while s != 0 {
+                args.push(self.spines[s as usize].arg);
+                s = self.spines[s as usize].parent;
+            }
+            let mut e = self.readback(store, terms, levels, val.a, under, depth + 1)?;
+            let mut k = args.len();
+            while k > 0 {
+                k -= 1;
+                let value = self.force(store, terms, args[k], depth)?;
+                let x = self.readback(store, terms, levels, value, under, depth + 1)?;
+                e = terms.app(store, levels, e, x)?;
+            }
+            Ok(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Values, V_LAM, V_NEU};
+    use crate::level::Levels;
+    use crate::term::Terms;
+    use orleans_term::Store;
+
+    #[test]
+    fn evaluates_to_what_substitution_gives() {
+        let mut store = Store::new();
+        let Ok(f_name) = store.name_text(0, b"f") else { panic!() };
+        let Ok(a_name) = store.name_text(0, b"a") else { panic!() };
+        let Ok(x_name) = store.name_text(0, b"x") else { panic!() };
+        let Ok(prop) = store.sort(0) else { panic!() };
+        let Ok(f) = store.constant(f_name, &[]) else { panic!() };
+        let Ok(a) = store.constant(a_name, &[]) else { panic!() };
+        let Ok(v0) = store.bvar(0) else { panic!() };
+        let Ok(v1) = store.bvar(1) else { panic!() };
+        // fun x y => f y x
+        let Ok(fy) = store.app(f, v0) else { panic!() };
+        let Ok(fyx) = store.app(fy, v1) else { panic!() };
+        let Ok(inner) = store.binder(true, 0, x_name, prop, fyx) else { panic!() };
+        let Ok(outer) = store.binder(true, 0, x_name, prop, inner) else { panic!() };
+        // (fun x y => f y x) a, and that applied to (f a)
+        let Ok(one) = store.app(outer, a) else { panic!() };
+        let Ok(fa) = store.app(f, a) else { panic!() };
+        let Ok(two) = store.app(one, fa) else { panic!() };
+        // let x := a; fun y => f y x
+        let Ok(bound) = store.let_in(false, x_name, prop, a, inner) else { panic!() };
+        store.freeze();
+        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        let mut terms = Terms::new(&store, &levels);
+        let mut values = Values::new();
+
+        // One argument: a function is left, and reading it back gives `fun y => f y a`.
+        let Ok(v) = values.eval(&store, &terms, one, 0, 0) else { panic!() };
+        assert!(values.look(v).kind == V_LAM);
+        let Ok(back) = values.readback(&store, &mut terms, &levels, v, 0, 0) else { panic!() };
+        let Ok(by_k0) = terms.instantiate1(&store, &mut levels, inner, a) else { panic!() };
+        assert!(terms.equal(&store, &levels, back, by_k0) == Ok(true));
+
+        // Both arguments: `f (f a) a`, a head with its two arguments.
+        let Ok(w) = values.eval(&store, &terms, two, 0, 0) else { panic!() };
+        assert!(values.look(w).kind == V_NEU);
+        let Ok(back2) = values.readback(&store, &mut terms, &levels, w, 0, 0) else { panic!() };
+        let Ok(ffa) = terms.app(&store, &levels, f, fa) else { panic!() };
+        let Ok(want) = terms.app(&store, &levels, ffa, a) else { panic!() };
+        assert!(terms.equal(&store, &levels, back2, want) == Ok(true));
+
+        // A `let` is its body with the value, and the same computation is the same value.
+        let Ok(l) = values.eval(&store, &terms, bound, 0, 0) else { panic!() };
+        let Ok(back3) = values.readback(&store, &mut terms, &levels, l, 0, 0) else { panic!() };
+        assert!(terms.equal(&store, &levels, back3, by_k0) == Ok(true));
+        assert!(l == v);
+        let Ok(again) = values.eval(&store, &terms, two, 0, 0) else { panic!() };
+        assert!(again == w);
+
+        let made = values.len();
+        values.reset();
+        assert!(values.len() == 0 && made > 0);
+    }
+}

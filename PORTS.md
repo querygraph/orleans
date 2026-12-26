@@ -25,3 +25,9 @@ stands under `v438`. The export format is `~/src/lean/lean4export`, 3.1.0 and 3.
 Reviews of the references are in `reviews/`, one file a review, named by its date. The Arena's
 checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under
 `~/src/lean/arena` and are not followed commit by commit.
+
+`kernel/src/value.rt` (K1, experimental) follows no file line by line. Its shape is Gruszka's
+`docs/architecture.md`, "Values" (closures, delayed arguments, neutrals, all made once), and
+LeanOx's evaluator (`~/src/leanox/FASTER.md`); its checks will follow Lean's
+`type_checker.cpp` as K0 does.
+

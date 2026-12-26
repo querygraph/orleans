@@ -529,7 +529,13 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
    Gruszka with a session ended at every declaration (`SK_SESSION_DECLS=1`)
    checks Mathlib in 211 s of processor time, 10% more than with sessions,
    to K0's 1,500 to 2,000 s: the gap is closures in place of substitution,
-   and nothing tried in K0 closes it.
+   and nothing tried in K0 closes it. Begun, experimental and called by
+   no checker: `kernel/src/value.rt`, values made once (functions with
+   their environments, arguments evaluated when asked and once, heads with
+   spines), `eval` for applications and `let`s, and `readback`, which a
+   test compares with K0's substitution. Next: level substitutions in
+   closures and unfolding, `whnf_core` over values compared with K0's term
+   by term on Init, then `is_def_eq`.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
