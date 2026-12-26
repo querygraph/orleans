@@ -391,6 +391,8 @@ pub struct Checker {
     /// K1: a definition's body as a value by the constant's term, and a recursor's rule by
     /// the rule and the recursor's levels; for one declaration.
     pub k1_bodies: crate::term::Memo,
+    /// Pairs of closed terms of the file found equal, kept across declarations (`KEEP_EQUAL`).
+    kept_equal: crate::term::Memo,
     pub k1_rules: crate::term::Memo,
     /// For a definition by its number: 1 if it isn't a `casesOn` by its value, 2 if it is.
     pub k1_cases: crate::value::Side,
@@ -477,6 +479,9 @@ const NAT_WAIT_DEPTH: u32 = 4;
 const NAT_ADD_OP: u32 = 0;
 /// How many unfoldings `unfold_alike` tries.
 const PROJ_APP_STEPS: u32 = 8;
+/// Whether equal pairs of the file's closed terms are remembered from one declaration to the next.
+const KEEP_EQUAL: bool = true;
+const KEPT_EQUAL_MOST: usize = 1 << 20;
 /// Whether the same projection applied on both sides is compared by its structures first.
 const PROJ_APP_LAZY: bool = true;
 const INFER: usize = 0;
@@ -527,6 +532,7 @@ impl Checker {
             k1_vtypes: crate::value::Side::new(),
             k1_cores: crate::value::Side::new(),
             k1_bodies: crate::term::Memo::new(),
+            kept_equal: crate::term::Memo::new(),
             k1_rules: crate::term::Memo::new(),
             k1_cases: crate::value::Side::new(),
             core_asked: 0,
@@ -2833,12 +2839,31 @@ impl Checker {
 
     /// `is_def_eq_core`.
     fn is_def_eq_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        // Two closed terms of the file found equal are equal in every declaration: the answer
+        // reads nothing but the two and the constants they name, and a term of the file is
+        // the same number in each. Kept by the pair across declarations, one table a thread.
+        let kept = KEEP_EQUAL
+            && t != u
+            && (t as usize) < s.nodes.len()
+            && (u as usize) < s.nodes.len()
+            && self.look(s, t).loose == 0
+            && self.look(s, u).loose == 0;
+        let pair = if t < u { ((t as u64) << 32) | u as u64 } else { ((u as u64) << 32) | t as u64 };
+        if kept && self.kept_equal.get(pair).is_some() {
+            return Ok(true);
+        }
         self.down()?;
         let r = self.is_def_eq_core_at(s, env, t, u)?;
         if self.trace && !r {
             eprintln!("differ at depth {}:\n    {}\n    {}", self.depth, self.show(s, t, 7), self.show(s, u, 7));
         }
         self.depth -= 1;
+        if kept && r {
+            if self.kept_equal.len() >= KEPT_EQUAL_MOST {
+                self.kept_equal.clear();
+            }
+            self.kept_equal.put(pair, 1);
+        }
         Ok(r)
     }
 

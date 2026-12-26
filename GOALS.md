@@ -1090,6 +1090,21 @@ it was the interning of spines, values, environments and arguments.
 - Next in that order: memos that outlive a declaration; lambdas against
   the expected type; bodies and rules kept as values; exact interning.
 
+**K1 first on the Arena's `mathlib`, and equal pairs kept in K0,
+2026-12-26.** 16 threads: K0 alone 92.4 s and 1,170 s of processor time;
+K1 first 116 s and 1,506 s. K1 accepts 781,712 of 812,805 values in 529 s;
+the 12,170 it runs out of steps on cost it 143 s and then K0 448 s, which
+is 38% of all K0 does: the long tail is where Mathlib's time is. K1 is
+level with K0, so K1 first only adds what it gives up on. What slean has
+beyond this is memory across declarations. Its cheapest form in K0
+(`KEEP_EQUAL`): two closed terms of the file found equal stay equal for the
+thread's later declarations, by their numbers. `Lean438.ndjson`, 8 threads:
+67.0 s of processor time to 63.3 s; `mathlib` the same with and without
+(1,239 s and 1,230 s, a quiet pair of runs), both Mathlib files accepted,
+the suites as before. Closed pairs are few in Mathlib, where terms are
+under binders and so are made, not the file's: the memory that would count
+is of made terms, which is K1's values kept across declarations.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
