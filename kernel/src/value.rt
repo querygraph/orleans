@@ -1,5 +1,5 @@
-//! K1's values: DESIGN.md sections 7 and 15. **Experimental, and no verdict rests on it**: no
-//! checker calls this module yet.
+//! K1's values: DESIGN.md sections 7, 15 and 16. **Experimental, and no verdict rests on it**:
+//! `k1.rt` is what calls this module.
 //!
 //! A term is never substituted into. `eval` takes a term and an environment to a weak-head
 //! form: a function with the environment it closes over, or a head that can't be reduced here
@@ -113,6 +113,12 @@ pub struct Values {
     /// until then, 0 if there are fewer.
     jumps: Vec<u32>,
     spines: Vec<Link>,
+    /// How many arguments each spine has.
+    spine_len: Vec<u32>,
+    /// For a constant by its name, which parameters are proofs: of the file, never cleared.
+    proof_params: Side,
+    /// The proof that stands for all after a head and a spine.
+    proof_of: Memo,
     /// Each by content: the two words of a thing to its number.
     val_of: Vec<Memo>,
     /// How many free variables were made.
@@ -166,6 +172,8 @@ pub struct Values {
     env_of: Memo,
     spine_of: Memo,
     arg_of: Memo,
+    /// For each value, the argument that is it.
+    arg_of_val: Side,
     /// The first `PROJ` term met for each structure and field.
     proj_of: Memo,
 }
@@ -183,6 +191,12 @@ struct Trim {
 /// More values than this on one declaration and K1 gives it up: where it has run out of
 /// steps on Mathlib it had made many times more, slowly, and K0 was the faster.
 const VALS_MOST: usize = 4_000_000;
+/// Whether one proof stands for all in its place: see `proofs_left`.
+const ONE_PROOF: bool = true;
+/// Whether an argument on a stuck application is known by its value: see `settle`; and how
+/// deep evaluation may be when it is made so.
+const SETTLE: bool = true;
+const SETTLE_DEPTH: u32 = 2_000;
 /// Whether environments are cut down to what a term reads.
 const TRIM: bool = true;
 const TRIM_BITS: usize = 12;
@@ -218,6 +232,80 @@ fn key(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
+/// The level parameters aside, which of the first 31 parameters of the constant `name` are
+/// proofs, by the type it is declared with: those whose type ends in a constant or an earlier
+/// parameter that is declared to give a `Prop` at that many arguments. What isn't seen to be
+/// one isn't said to be.
+fn proof_params(store: &Store, terms: &Terms, levels: &Levels, name: u32) -> u32 {
+    if name as usize >= store.decl_of.len() || store.decl_of[name as usize] == 0 {
+        return 0;
+    }
+    let mut t = store.decls[(store.decl_of[name as usize] - 1) as usize].ty;
+    let mut around: Vec<u32> = Vec::new();
+    let mut mask = 0;
+    while around.len() < 31 {
+        let pi = terms.look(store, t);
+        if pi.kind != PI {
+            break;
+        }
+        if is_proposition(store, terms, levels, pi.a, &around) {
+            mask |= 1u32 << (around.len() as u32);
+        }
+        around.push(pi.a);
+        t = pi.b;
+    }
+    mask
+}
+
+fn is_proposition(store: &Store, terms: &Terms, levels: &Levels, ty: u32, around: &[u32]) -> bool {
+    let mut inner: Vec<u32> = Vec::new();
+    let mut t = ty;
+    loop {
+        let n = terms.look(store, t);
+        if n.kind == PI {
+            inner.push(n.a);
+            t = n.b;
+        } else if n.kind == MDATA {
+            t = n.a;
+        } else {
+            break;
+        }
+    }
+    let mut args = 0;
+    let mut head = terms.look(store, t);
+    while head.kind == APP {
+        args += 1;
+        head = terms.look(store, head.a);
+    }
+    let mut of = if head.kind == CONST {
+        if head.a as usize >= store.decl_of.len() || store.decl_of[head.a as usize] == 0 {
+            return false;
+        }
+        store.decls[(store.decl_of[head.a as usize] - 1) as usize].ty
+    } else if head.kind == BVAR {
+        let i = head.a as usize;
+        if i < inner.len() {
+            inner[inner.len() - 1 - i]
+        } else if i - inner.len() < around.len() {
+            around[around.len() - 1 - (i - inner.len())]
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    while args > 0 {
+        let pi = terms.look(store, of);
+        if pi.kind != PI {
+            return false;
+        }
+        of = pi.b;
+        args -= 1;
+    }
+    let sort = terms.look(store, of);
+    sort.kind == SORT && levels.class(sort.a) == 0
+}
+
 impl Values {
     pub fn new() -> Values {
         let mut val_of = Vec::new();
@@ -232,6 +320,9 @@ impl Values {
             envs: Vec::new(),
             jumps: Vec::new(),
             spines: Vec::new(),
+            spine_len: Vec::new(),
+            proof_params: Side::new(),
+            proof_of: Memo::new(),
             val_of,
             fvars: 0,
             steps: 0,
@@ -264,6 +355,7 @@ impl Values {
             spine_of: Memo::new(),
             arg_of: Memo::new(),
             proj_of: Memo::new(),
+            arg_of_val: Side::new(),
         };
         values.env_sib.push(0);
         values.spine_sib.push(0);
@@ -271,6 +363,7 @@ impl Values {
         values.env_arg.push(0);
         values.env_val.push(0);
         values.spine_kid.push(0);
+        values.spine_len.push(0);
         values.spine_val.push(0);
         values.envs.push(Link { arg: NONE, parent: 0 });
         values.env_len.push(0);
@@ -306,6 +399,8 @@ impl Values {
         self.env_arg.truncate(1);
         self.env_val.truncate(1);
         self.spine_kid.truncate(1);
+        self.spine_len.truncate(1);
+        self.proof_of.clear();
         self.spine_val.truncate(1);
         self.env_kid[0] = 0;
         self.env_arg[0] = 0;
@@ -326,6 +421,7 @@ impl Values {
         self.spine_of.clear();
         self.arg_of.clear();
         self.proj_of.clear();
+        self.arg_of_val.clear();
         let mut k = 0;
         while k < KINDS {
             self.val_of[k].clear();
@@ -347,11 +443,10 @@ impl Values {
         self.val(V_FVAR, self.fvars, ty)
     }
 
-    /// The variable of the binder opened `level` binders deep, of the type `ty`: one variable
-    /// for each such pair. Two binders open at one time are at different depths, and a value
-    /// with a variable in it is never met outside the binder that the variable was opened for.
-    pub fn var_at(&mut self, level: u32, ty: u32) -> u32 {
-        self.val(V_FVAR, level + 1, ty)
+    /// The variable of the type `ty` with `number` others of that type open around it: one for
+    /// each such pair. A value with a variable in it is never met outside its binder.
+    pub fn var_at(&mut self, number: u32, ty: u32) -> u32 {
+        self.val(V_FVAR, number + 1, ty)
     }
 
     /// The environment `i` variables out of `env`, or 0 if there are fewer: the variable `i`
@@ -508,6 +603,8 @@ impl Values {
     fn new_spine(&mut self, parent: u32, arg: u32) -> u32 {
         let s = self.spines.len() as u32;
         self.spines.push(Link { arg, parent });
+        let len = self.spine_len[parent as usize] + 1;
+        self.spine_len.push(len);
         self.spine_kid.push(0);
         self.spine_sib.push(0);
         self.spine_val.push(0);
@@ -689,27 +786,13 @@ impl Values {
         r
     }
 
-    /// An argument that is a value already.
+    /// An argument that is a value already: one for each value.
     pub fn arg_of_value(&mut self, v: u32) -> u32 {
-        let k = key(NONE, v);
-        if self.arg_of.len() < EXACT {
-            if let Some(a) = self.arg_of.get(k) {
-                return a;
-            }
-            let a = self.new_arg(NONE, 0, v + 1);
-            self.arg_of.put(k, a);
+        if let Some(a) = self.arg_of_val.get(v) {
             return a;
         }
-        let at = place(k, 1);
-        let a = self.last[at];
-        if (a as usize) < self.args.len() {
-            let there = self.args[a as usize];
-            if there.term == NONE && there.value == v + 1 {
-                return a;
-            }
-        }
         let a = self.new_arg(NONE, 0, v + 1);
-        self.last[at] = a;
+        self.arg_of_val.put(v, a);
         a
     }
 
@@ -790,6 +873,48 @@ impl Values {
         s
     }
 
+    /// The argument that stands for `arg` on a stuck application: the one that is its value,
+    /// where finding that takes no reduction. An argument is otherwise known by the term and
+    /// the environment it was written in, and one instance reached by two ways would be two
+    /// arguments, two applications of everything to them, and a miss in every memo.
+    /// What would have to be reduced first stays delayed until somebody asks for it.
+    fn settle(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, arg: u32, depth: u32) -> Result<u32, Stop> {
+        if !SETTLE {
+            return Ok(arg);
+        }
+        let a = self.args[arg as usize];
+        if a.term == NONE {
+            return Ok(arg);
+        }
+        if a.value != 0 {
+            return Ok(self.arg_of_value(a.value - 1));
+        }
+        if depth > SETTLE_DEPTH || !self.is_settled(store, terms, a.term, a.env) {
+            return Ok(arg);
+        }
+        let v = self.force(store, terms, levels, arg, depth + 1)?;
+        Ok(self.arg_of_value(v))
+    }
+
+    /// Whether the weak-head form of `term` in `env` is seen without applying a function.
+    fn is_settled(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> bool {
+        let mut t = terms.look(store, term);
+        while t.kind == APP || t.kind == MDATA {
+            t = terms.look(store, t.a);
+        }
+        if t.kind == BVAR {
+            let e = self.nth(env, t.a);
+            if e == 0 {
+                return false;
+            }
+            let to = self.args[self.envs[e as usize].arg as usize];
+            return to.value != 0 && self.vals[(to.value - 1) as usize].kind != V_LAM;
+        }
+        // Applied or not: a constant, a sort, a literal; a function or its type only as it
+        // stands, since one that is applied is to be reduced.
+        t.kind == CONST || t.kind == SORT || t.kind == NAT || terms.look(store, term).kind == t.kind && (t.kind == LAM || t.kind == PI)
+    }
+
     /// A projection that isn't reduced here. The `PROJ` term only names the structure and the
     /// field, so the first one met stands for all: the same field of the same value is one
     /// value, wherever in the file it was written.
@@ -828,13 +953,60 @@ impl Values {
             let body = terms.look(store, fv.a).b;
             let env = self.env(fv.b, arg);
             self.eval(store, terms, levels, body, env, depth + 1)
-        } else if fv.kind == V_NEU {
-            let spine = self.spine(fv.b, arg);
-            Ok(self.val(V_NEU, fv.a, spine))
         } else {
-            let spine = self.spine(0, arg);
-            Ok(self.val(V_NEU, f, spine))
+            let (h, sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
+            let arg = if self.proofs_left(store, terms, levels, h, sp) & 1 != 0 { self.proof_for(h, sp, arg) } else { self.settle(store, terms, levels, arg, depth)? };
+            let spine = self.spine(sp, arg);
+            Ok(self.val(V_NEU, h, spine))
         }
+    }
+
+    /// Which of the arguments after the spine `sp` of the head `h` are proofs: bit 0 for the
+    /// next one. Only for a constant, by the type it is declared with.
+    ///
+    /// **One proof for all.** The type of a constant's argument is fixed by the constant, its
+    /// levels and the arguments before it, so two proofs in one place after the same head and
+    /// the same arguments are proofs of one proposition, and equal by proof irrelevance. The
+    /// first one met stands for all of them, and applications that differ in proofs alone are
+    /// one value, with one memo. Nothing in K1 reads which proof it is: a recursor never
+    /// reduces by what a proof is (`k1_iota`), and K by its type alone.
+    fn proofs_left(&mut self, store: &Store, terms: &Terms, levels: &Levels, h: u32, sp: u32) -> u32 {
+        if !ONE_PROOF {
+            return 0;
+        }
+        let head = self.vals[h as usize];
+        if head.kind != V_TERM {
+            return 0;
+        }
+        let c = terms.look(store, head.a);
+        if c.kind != CONST {
+            return 0;
+        }
+        let mask = match self.proof_params.get(c.a) {
+            Some(mask) => mask,
+            None => {
+                let mask = proof_params(store, terms, levels, c.a);
+                self.proof_params.put(c.a, mask);
+                mask
+            }
+        };
+        if mask == 0 {
+            return 0;
+        }
+        let n = self.spine_len[sp as usize];
+        if n >= 31 { 0 } else { mask >> n }
+    }
+
+    /// The proof that stands after `sp` on `h`, if one was met, else `NONE`.
+    fn proof_at(&self, h: u32, sp: u32) -> u32 {
+        match self.proof_of.get(key(h, sp)) {
+            Some(arg) => arg,
+            None => NONE,
+        }
+    }
+
+    fn proof_for(&mut self, h: u32, sp: u32, arg: u32) -> u32 {
+        first(&mut self.proof_of, key(h, sp), arg)
     }
 
     /// A value applied to arguments, the first first.
@@ -858,8 +1030,11 @@ impl Values {
                 f = self.eval(store, terms, levels, body, inner, depth + 1)?;
             } else {
                 let (h, mut sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
+                let mut proofs = self.proofs_left(store, terms, levels, h, sp);
                 while i < args.len() {
-                    sp = self.spine(sp, args[i]);
+                    let arg = if proofs & 1 != 0 { self.proof_for(h, sp, args[i]) } else { self.settle(store, terms, levels, args[i], depth)? };
+                    proofs >>= 1;
+                    sp = self.spine(sp, arg);
                     i += 1;
                 }
                 f = self.val(V_NEU, h, sp);
@@ -930,9 +1105,23 @@ impl Values {
                     } else {
                         // A head that doesn't reduce here takes the rest at once: one value.
                         let (h, mut sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
+                        let mut proofs = self.proofs_left(store, terms, levels, h, sp);
                         while k > 0 {
                             k -= 1;
-                            let arg = self.arg(store, terms, spine[k], env);
+                            let arg = if proofs & 1 != 0 { self.proof_at(h, sp) } else { NONE };
+                            let arg = if arg != NONE {
+                                arg
+                            } else {
+                                let arg = self.arg(store, terms, spine[k], env);
+                                if proofs & 1 != 0 {
+                                    // A proof stays as it is written: nobody asks for its value.
+                                    self.proof_of.put(key(h, sp), arg);
+                                    arg
+                                } else {
+                                    self.settle(store, terms, levels, arg, depth)?
+                                }
+                            };
+                            proofs >>= 1;
                             sp = self.spine(sp, arg);
                         }
                         f = self.val(V_NEU, h, sp);

@@ -36,6 +36,8 @@ const CASES_DIRECT: bool = true;
 
 /// How many steps K1 takes on one declaration before it leaves it to K0.
 const FUEL: u64 = 20_000;
+/// How many it takes on the arguments of an abbreviation before it unfolds both sides.
+const PROBE: u64 = 256;
 /// How deep K1's functions call themselves.
 const DEPTH: u32 = 20_000;
 
@@ -49,7 +51,7 @@ impl Checker {
     pub fn k1_decl(&mut self, s: &Store, env: &Env, d: usize) -> bool {
         self.k1_fuel = if self.k1_budget != 0 { self.k1_budget } else { FUEL };
         self.k1_reason = 0;
-        self.k1_open = 0;
+        self.k1_open.truncate(0);
         self.values.steps = 0;
         self.values.limit = self.k1_fuel * 8;
         match self.k1_decl_core(s, env, d) {
@@ -98,6 +100,28 @@ impl Checker {
         }
         self.k1_fuel -= 1;
         Ok(())
+    }
+
+    /// The variable of a binder of the type `ty`, opened inside those open now: named by its
+    /// type and how many open ones have that type. Two that are open together are never one,
+    /// and what is under a binder is the same value however deep the binder stands, so what
+    /// was found of it once isn't looked for again. (lojok's `enter`.)
+    fn k1_enter(&mut self, ty: u32) -> u32 {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.k1_open.len() {
+            if self.k1_open[i] == ty {
+                n += 1;
+            }
+            i += 1;
+        }
+        self.k1_open.push(ty);
+        self.values.var_at(n, ty)
+    }
+
+    fn k1_leave(&mut self) {
+        let n = self.k1_open.len();
+        self.k1_open.truncate(n - 1);
     }
 
     /// The level of a type's sort: the value is a sort, or reduces to one.
@@ -191,14 +215,13 @@ impl Checker {
             let st = self.k1_infer(s, env, lam.a, val.b, false, depth + 1)?;
             let u = self.k1_sort_of(s, env, st, depth)?;
             let dom = self.values.eval(s, &mut self.terms, &mut self.levels, lam.a, val.b, depth + 1)?;
-            let var = self.values.var_at(self.k1_open, dom);
-            self.k1_open += 1;
+            let var = self.k1_enter(dom);
             let arg = self.values.arg_of_value(var);
             let inner = self.values.env(val.b, arg);
             let body_type = self.k1_infer(s, env, lam.b, inner, false, depth + 1)?;
             let bs = self.k1_val_type(s, env, body_type, depth + 1)?;
             let w = self.k1_sort_of(s, env, bs, depth)?;
-            self.k1_open -= 1;
+            self.k1_leave();
             let level = self.levels.imax(s, u, w)?;
             let sort = self.terms.sort(s, &self.levels, level)?;
             self.values.leaf_value(s, &mut self.terms, &mut self.levels, sort)?
@@ -243,7 +266,7 @@ impl Checker {
             if check {
                 let mut cur = term;
                 let mut cur_e = e;
-                let outside = self.k1_open;
+                let outside = self.k1_open.len();
                 loop {
                     let lt = self.look(s, cur);
                     if lt.kind != LAM {
@@ -252,21 +275,20 @@ impl Checker {
                     let st = self.k1_infer(s, env, lt.a, cur_e, true, depth + 1)?;
                     self.k1_sort_of(s, env, st, depth)?;
                     let dom = self.values.eval(s, &mut self.terms, &mut self.levels, lt.a, cur_e, depth + 1)?;
-                    let var = self.values.var_at(self.k1_open, dom);
-                    self.k1_open += 1;
+                    let var = self.k1_enter(dom);
                     let arg = self.values.arg_of_value(var);
                     cur_e = self.values.env(cur_e, arg);
                     cur = lt.b;
                 }
                 self.k1_infer(s, env, cur, cur_e, true, depth + 1)?;
-                self.k1_open = outside;
+                self.k1_open.truncate(outside);
             }
             self.values.val(V_TLAM, term, e)
         } else if t.kind == PI {
             let mut us: Vec<u32> = Vec::new();
             let mut cur = term;
             let mut cur_e = e;
-            let outside = self.k1_open;
+            let outside = self.k1_open.len();
             loop {
                 let pt = self.look(s, cur);
                 if pt.kind != PI {
@@ -275,15 +297,14 @@ impl Checker {
                 let st = self.k1_infer(s, env, pt.a, cur_e, check, depth + 1)?;
                 us.push(self.k1_sort_of(s, env, st, depth)?);
                 let dom = self.values.eval(s, &mut self.terms, &mut self.levels, pt.a, cur_e, depth + 1)?;
-                let var = self.values.var_at(self.k1_open, dom);
-                self.k1_open += 1;
+                let var = self.k1_enter(dom);
                 let arg = self.values.arg_of_value(var);
                 cur_e = self.values.env(cur_e, arg);
                 cur = pt.b;
             }
             let st = self.k1_infer(s, env, cur, cur_e, check, depth + 1)?;
             let mut r = self.k1_sort_of(s, env, st, depth)?;
-            self.k1_open = outside;
+            self.k1_open.truncate(outside);
             let mut i = us.len();
             while i > 0 {
                 i -= 1;
@@ -466,31 +487,44 @@ impl Checker {
         if head.kind == V_TERM && self.look(s, head.a).kind == CONST { Some(head.a) } else { None }
     }
 
-    /// A value's arguments, the first first.
-    /// A value in a few words, for a trace.
-    fn k1_show(&self, s: &Store, v: u32) -> String {
+    /// A value in a few words, for a trace: `deep` levels of its arguments.
+    fn k1_show(&self, s: &Store, v: u32, deep: u32) -> String {
         let val = self.values.look(v);
         if val.kind == V_TERM {
             let t = self.look(s, val.a);
             if t.kind == NAT {
-                return format!("literal {}", t.a);
+                return format!("{}", t.a);
             }
             if t.kind == CONST {
-                return format!("constant {}", crate::check::name_text(s, t.a));
+                return crate::check::name_text(s, t.a);
             }
-            return format!("term of kind {}", t.kind);
+            return format!("term-{}", t.kind);
         }
         if val.kind == V_NEU {
-            let head = self.values.look(val.a);
-            let inner = if head.kind == V_NEU { String::from("?") } else { self.k1_show(s, val.a) };
-            return format!("({} applied to {})", inner, self.k1_args(v).len());
+            let mut text = self.k1_show(s, val.a, deep);
+            let args = self.k1_args(v);
+            if deep == 0 {
+                return format!("({} ..{})", text, args.len());
+            }
+            let mut i = 0;
+            while i < args.len() {
+                let a = self.values.arg_at(args[i]);
+                let one = if a.value != 0 { format!("{}@{}", self.k1_show(s, a.value - 1, deep - 1), a.value - 1) } else { format!("?{}", self.look(s, a.term).kind) };
+                text = format!("{} {}", text, one);
+                i += 1;
+            }
+            return format!("({})", text);
         }
         if val.kind == V_FVAR {
-            return format!("variable {}", val.a);
+            return format!("x{}:{}", val.a, val.b);
         }
-        format!("value of kind {}", val.kind)
+        if val.kind == V_PROJ {
+            return format!("{}.{}", self.k1_show(s, val.b, deep), self.look(s, val.a).b);
+        }
+        format!("{}#{}", if val.kind == V_LAM { "fun" } else if val.kind == V_PI { "pi" } else { "typeof" }, v)
     }
 
+    /// A value's arguments, the first first.
     fn k1_args(&self, v: u32) -> Vec<u32> {
         let mut args: Vec<u32> = Vec::new();
         let val = self.values.look(v);
@@ -735,7 +769,7 @@ impl Checker {
         let ctor_name = self.look(s, mc).a;
         if self.trace {
             let before = self.values.force(s, &mut self.terms, &mut self.levels, args[major_idx], depth + 1)?;
-            eprintln!("k1 iota {}: the major premise {} is {}", crate::check::name_text(s, rec_fn.a), self.k1_show(s, before), self.k1_show(s, major));
+            eprintln!("k1 iota {}: the major premise {} is {}", crate::check::name_text(s, rec_fn.a), self.k1_show(s, before, 3), self.k1_show(s, major, 3));
         }
         let rules = more + 5 + self.word(s, more + 4) as usize;
         let count = self.word(s, rules) as usize;
@@ -1164,7 +1198,7 @@ impl Checker {
         }
         let r = self.k1_same_at(s, env, a, b, depth)?;
         if !r && self.trace {
-            eprintln!("k1 unequal at depth {}: {} and {}", depth, self.k1_show(s, a), self.k1_show(s, b));
+            eprintln!("k1 unequal at depth {}: {} and {}", depth, self.k1_show(s, a, 3), self.k1_show(s, b, 3));
         }
         if r {
             self.k1_equal.put(pair, 1);
@@ -1229,7 +1263,8 @@ impl Checker {
                     }
                 }
             }
-            if !skip && self.k1_alike(s, env, x, y, depth)? {
+            let alike = if skip { self.k1_probe(s, env, x, y, PROBE, depth)? } else { self.k1_alike(s, env, x, y, depth)? };
+            if alike {
                 return Ok(true);
             }
             let ux = match cx {
@@ -1247,14 +1282,14 @@ impl Checker {
                     return Ok(true);
                 }
                 if self.trace {
-                    eprintln!("k1 not found equal at depth {}: {} and {}", depth, self.k1_show(s, x), self.k1_show(s, y));
+                    eprintln!("k1 not found equal at depth {}: {} and {}", depth, self.k1_show(s, x, 3), self.k1_show(s, y, 3));
                 }
                 return Ok(false);
             }
             if self.trace {
                 let nx = match cx { Some(c) => crate::check::name_text(s, self.look(s, c).a), None => String::from("-") };
                 let ny = match cy { Some(c) => crate::check::name_text(s, self.look(s, c).a), None => String::from("-") };
-                eprintln!("k1 same at depth {}: {} {} and {} {}", depth, nx, self.k1_args(x).len(), ny, self.k1_args(y).len());
+                eprintln!("k1 same at depth {} of {}={}: {} {} and {} {}: {} = {}", depth, x, y, nx, self.k1_args(x).len(), ny, self.k1_args(y).len(), self.k1_show(s, x, 3), self.k1_show(s, y, 3));
             }
             let mut left = ux;
             let mut right = uy;
@@ -1282,6 +1317,39 @@ impl Checker {
                     Some(next) => y = next,
                     None => return Ok(false),
                 }
+            }
+        }
+    }
+
+    /// `k1_alike` within `most` steps: running out says nothing, and the caller unfolds. The
+    /// branches of a matcher that isn't stuck may be long to compare and needn't be; the
+    /// functions given to an instance's definition are nearly always the same ones, and
+    /// unfolding instead was hundreds of times slower. (slean's `probe_early`.)
+    fn k1_probe(&mut self, s: &Store, env: &Env, x: u32, y: u32, most: u64, depth: u32) -> Result<bool, Stop> {
+        let before = self.k1_fuel;
+        let limit = self.values.limit;
+        if before <= most {
+            return self.k1_alike(s, env, x, y, depth);
+        }
+        let open = self.k1_open.len();
+        self.k1_fuel = most;
+        let evals = self.values.steps + most * 8;
+        self.values.limit = if evals < limit { evals } else { limit };
+        let r = self.k1_alike(s, env, x, y, depth);
+        let used = most - self.k1_fuel;
+        self.k1_fuel = before - used;
+        self.values.limit = limit;
+        match r {
+            Ok(yes) => Ok(yes),
+            Err(stop) => {
+                // Only the probe's own limits are forgiven: steps of either kind.
+                let out = self.k1_reason == 1 && used == most || self.k1_reason == 0 && self.values.steps > evals;
+                if !out {
+                    return Err(stop);
+                }
+                self.k1_reason = 0;
+                self.k1_open.truncate(open);
+                Ok(false)
             }
         }
     }
@@ -1368,8 +1436,7 @@ impl Checker {
             if !self.k1_same(s, env, dx, dy, depth + 1)? {
                 return Ok(false);
             }
-            let var = self.values.var_at(self.k1_open, dx);
-            self.k1_open += 1;
+            let var = self.k1_enter(dx);
             let arg = self.values.arg_of_value(var);
             let (bx, by) = if fx {
                 (self.k1_cod(s, env, x, arg, depth)?, self.k1_cod(s, env, y, arg, depth)?)
@@ -1377,7 +1444,7 @@ impl Checker {
                 (self.values.apply(s, &mut self.terms, &mut self.levels, x, arg, depth + 1)?, self.values.apply(s, &mut self.terms, &mut self.levels, y, arg, depth + 1)?)
             };
             let r = self.k1_same(s, env, bx, by, depth + 1)?;
-            self.k1_open -= 1;
+            self.k1_leave();
             return Ok(r);
         }
         if (vx.kind == V_LAM) != (vy.kind == V_LAM) {
@@ -1398,13 +1465,12 @@ impl Checker {
             if !self.k1_same(s, env, dom, other_dom, depth + 1)? {
                 return Ok(false);
             }
-            let var = self.values.var_at(self.k1_open, dom);
-            self.k1_open += 1;
+            let var = self.k1_enter(dom);
             let arg = self.values.arg_of_value(var);
             let bf = self.values.apply(s, &mut self.terms, &mut self.levels, f, arg, depth + 1)?;
             let bo = self.values.apply(s, &mut self.terms, &mut self.levels, other, arg, depth + 1)?;
             let r = self.k1_same(s, env, bf, bo, depth + 1)?;
-            self.k1_open -= 1;
+            self.k1_leave();
             return Ok(r);
         }
         if vx.kind == V_NEU && vy.kind == V_NEU {

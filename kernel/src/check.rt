@@ -414,11 +414,13 @@ pub struct Checker {
     /// The steps K1 may take on a declaration, if not its own number.
     pub k1_budget: u64,
     /// How many binders K1 has open: the next one's variable is this deep.
-    pub k1_open: u32,
+    pub k1_open: Vec<u32>,
     /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.
     pub k1_reason: u32,
     /// K1's microseconds on the last value.
     pub k1_last: u64,
+    /// Whether to name the declarations K1 was long on and gave up.
+    pub k1_tell: bool,
     pub k1_why: Vec<u64>,
     /// 0: K0 alone. 1: K1 first, and K0 for what K1 doesn't accept. 2: both for every
     /// declaration, and K0's answer is the one given.
@@ -555,9 +557,10 @@ impl Checker {
             k1_unequal: Memo::new(),
             k1_fuel: 0,
             k1_budget: 0,
-            k1_open: 0,
+            k1_open: Vec::new(),
             k1_reason: 0,
             k1_last: 0,
+            k1_tell: false,
             k1_why: Vec::zeroed(64),
             k1: 0,
             k1_tried: 0,
@@ -3145,7 +3148,7 @@ impl Checker {
             let w = (self.k1_reason & 15) as usize;
             let k0_took = started.elapsed().as_micros() as u64;
             self.k1_why[32 + w] += k0_took;
-            if self.trace && self.k1_last > 20_000 {
+            if self.k1_tell && self.k1_last > 100_000 {
                 eprintln!("k1 gave up, reason {}: K1 {} ms, K0 {} ms, {}", w, self.k1_last / 1000, k0_took / 1000, name_text(s, decl.name));
             }
         }

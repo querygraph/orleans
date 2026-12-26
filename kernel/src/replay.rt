@@ -1002,6 +1002,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
     checker.k1 = run.k1;
     checker.terms.want_masks = run.k1 != 0;
     checker.k1_budget = run.k1_fuel;
+    checker.k1_tell = run.slow;
     checker.rules(plan.v438);
     loop {
         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
@@ -1011,7 +1012,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
                     "k1: {} of {} values accepted; K1 {} ms on those and {} ms on the others; K0 {} ms on those; {} that K0 doesn't accept",
                     checker.k1_accepted, checker.k1_tried, checker.k1_won / 1000, checker.k1_lost / 1000, checker.k1_k0 / 1000, checker.k1_wrong
                 );
-eprintln!("k1 steps: val_type {}, infer {}, whnf_core {}, unfold of a projection {}, unfold {}, same {}, iota {}; steps of evaluation {}",
+                eprintln!("k1 steps: val_type {}, infer {}, whnf_core {}, unfold of a projection {}, unfold {}, same {}, iota {}; steps of evaluation {}",
                     checker.k1_why[48], checker.k1_why[49], checker.k1_why[50], checker.k1_why[51], checker.k1_why[52], checker.k1_why[53], checker.k1_why[54], checker.k1_why[55]);
                 let mut w = 0;
                 while w < 16 {
@@ -1020,7 +1021,7 @@ eprintln!("k1 steps: val_type {}, infer {}, whnf_core {}, unfold of a projection
                     }
                     w += 1;
                 }
-                                eprintln!("k1: on those, {} values in {} steps of evaluation; K0 made {} terms", checker.k1_vals, checker.k1_evals, checker.k1_terms);
+                eprintln!("k1: on those, {} values in {} steps of evaluation; K0 made {} terms", checker.k1_vals, checker.k1_evals, checker.k1_terms);
             }
             return found;
         }
