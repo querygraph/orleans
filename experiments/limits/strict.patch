@@ -1,0 +1,33 @@
+--- a/kernel/src/check.rt
++++ b/kernel/src/check.rt
+@@ -657,7 +657,7 @@
+ /// Whether `whnf` takes a `casesOn` at a constructor in one step.
+ const CASES_DIRECT: bool = true;
+ /// Whether `Nat`'s arithmetic on arguments not yet literals waits for the other side's unfolding.
+-const NAT_WAITS: bool = true;
++const NAT_WAITS: bool = false;
+ /// How many comparisons of arithmetic by its arguments may be inside one another.
+ const NAT_WAIT_DEPTH: u32 = 4;
+ /// Where `add` is in `NAT_OPS`.
+--- a/kernel/src/k2.rt
++++ b/kernel/src/k2.rt
+@@ -1758,13 +1758,14 @@
+             let uy = self.heap.look(hy);
+             let left = ux.tag() == T_CONST && ux.core & CLASS == C_DEF;
+             let right = uy.tag() == T_CONST && uy.core & CLASS == C_DEF;
+-            // One head: its arguments first. Lean unfolds an abbreviation on both sides without
+-            // looking at them, and so never compares the branches of a matcher that aren't
+-            // taken: where an argument is a function, a few steps are all it gets.
++            // Let native operations encounter Lean's numeral limits before
++            // trying congruence. Only regular definitions get Lean's shortcut.
+             if rx.n == ry.n && rx.n > 0 {
+                 if hx == hy {
+-                    let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
+-                    let yes = if short { self.probe(s, env, rx, ry, PROBE, depth)? } else { self.same_args(s, env, rx, ry, depth)? };
++                    let native = ux.tag() == T_CONST && ux.core >> OP_SHIFT != 0
++                        && (self.eager || (vx.top() == 0 && vy.top() == 0));
++                    let regular = !left || s.decls[ux.a as usize].hint >= 2;
++                    let yes = regular && !native && self.same_args(s, env, rx, ry, depth)?;
+                     if yes {
+                         return Ok(true);
+                     }

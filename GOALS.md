@@ -1255,6 +1255,18 @@ on the Arena Mathlib input. Scheduling and the two cache experiments remain
 the packed build. Five builds matched 331 verdicts each. A full Arena run
 is still outstanding. These are local results, with no Arena entry change.
 
+**Ordeal review 5, 2026-12-26.** [The session audit](ASTRA-REVIEW5.md)
+reproduced a stale open-expression cache hit with a forced frame-counter
+rollover and fixed it here. A successful type subcheck persisted across
+a forced K2 handover. Parameter swaps, missing parameters and the wrong
+body behaved as expected. Default Orleans accepted eight of the [17 new numeral
+cases](experiments/limits/) that Lean rejected on evaluation limits. K0 also accepted one of those. The branch retains these known
+differences. Four separate diagnostic patches corrected five to eight of
+them with 703 to 987 handovers on Mathlib. No false proposition was shown
+accepted. The two new unit probes ran in a standalone Rattle test driver.
+The rollover build matched 331 previous outcomes and retained the same
+eight differences. The full Arena corpus has not been rerun on that build.
+
 ### Next
 
 1. **K2's steps**: first copies of functions as their names, by a table of shapes

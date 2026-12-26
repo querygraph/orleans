@@ -1,0 +1,26 @@
+--- a/kernel/src/check.rt
++++ b/kernel/src/check.rt
+@@ -657,7 +657,7 @@
+ /// Whether `whnf` takes a `casesOn` at a constructor in one step.
+ const CASES_DIRECT: bool = true;
+ /// Whether `Nat`'s arithmetic on arguments not yet literals waits for the other side's unfolding.
+-const NAT_WAITS: bool = true;
++const NAT_WAITS: bool = false;
+ /// How many comparisons of arithmetic by its arguments may be inside one another.
+ const NAT_WAIT_DEPTH: u32 = 4;
+ /// Where `add` is in `NAT_OPS`.
+--- a/kernel/src/k2.rt
++++ b/kernel/src/k2.rt
+@@ -1763,8 +1763,11 @@
+             // taken: where an argument is a function, a few steps are all it gets.
+             if rx.n == ry.n && rx.n > 0 {
+                 if hx == hy {
++                    let op = ux.core >> OP_SHIFT;
++                    let native = ux.tag() == T_CONST && (op == 4 || op == 13)
++                        && (self.eager || (vx.top() == 0 && vy.top() == 0));
+                     let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
+-                    let yes = if short { self.probe(s, env, rx, ry, PROBE, depth)? } else { self.same_args(s, env, rx, ry, depth)? };
++                    let yes = if native { false } else if short { self.probe(s, env, rx, ry, PROBE, depth)? } else { self.same_args(s, env, rx, ry, depth)? };
+                     if yes {
+                         return Ok(true);
+                     }

@@ -589,7 +589,7 @@ pub struct Checker {
     pub k1_checked: Memo,
     /// The place of the last declaration K1 had.
     pub k1_place: u32,
-    /// K2 (`k2.rt`), experimental too, and whether it runs in K1's place.
+    /// K2 (`k2.rt`) and whether it runs in K1's place. K2 acceptance is final in 4.38 mode.
     pub k2: crate::k2::K2,
     pub k2_on: bool,
     /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.

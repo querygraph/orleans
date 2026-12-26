@@ -2,13 +2,11 @@
 
 //! The kernel: what Lean's `src/kernel` decides, over a frozen store.
 //!
-//! The contract is Lean's verdict (GOALS.md, G3): each module names the file and the version of
-//! Lean that it follows, function by function. What a worker makes while it checks a declaration
-//! is gone before the next one, so a verdict depends on the declaration and on the environment
-//! before it, and on nothing that the worker checked earlier.
-//!
-//! So far: universe levels, terms, the type checker (`check`), inductive types that aren't
-//! nested and the quotient (`inductive`), driven by `replay`.
+//! The contract is Lean's verdict (GOALS.md, G3). Replay fixes visibility
+//! before workers check declarations. In Lean 4.38 mode a worker can retain
+//! K2 values and completed checks across declarations, including a handover.
+//! K0 handles declarations K2 leaves undecided and the Lean 4.37 path.
+//! A verdict must be independent of the worker's previous assignments.
 
 pub mod check;
 pub mod heap;

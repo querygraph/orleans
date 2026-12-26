@@ -806,11 +806,21 @@ impl Heap {
         self.env.truncate(f.base);
     }
 
+    /// Open cells outlive a session and are keyed by frame, not session.
+    /// Invalidate them before any frame number can be assigned twice.
+    fn next_frame(&mut self) {
+        if self.ctx == 0xffff_ffff {
+            self.opens = cells(OPEN_BITS);
+            self.ctx = 0;
+        }
+        self.ctx += 1;
+    }
+
     /// A term's value in a frame.
     pub fn eval_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
         self.top = f.top;
         self.sub = f.sub;
-        self.ctx += 1;
+        self.next_frame();
         self.eval(s, env, term, 0)
     }
 
@@ -830,7 +840,7 @@ impl Heap {
     pub fn is_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32, v: u32) -> Result<bool, Stop> {
         self.top = f.top;
         self.sub = f.sub;
-        self.ctx += 1;
+        self.next_frame();
         self.room = ROOM;
         self.is(s, env, term, v)
     }
@@ -1229,5 +1239,95 @@ impl Heap {
         let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].b)?;
         self.close(frame);
         Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, Heap, T_APP};
+    use crate::check::{Env, NEVER};
+    use crate::level::Levels;
+    use orleans_term::{Store, expr};
+
+    #[test]
+    fn open_cache_does_not_reuse_a_frame_after_counter_rollover() {
+        let mut s = Store::new();
+        let Ok(f) = s.bvar(1) else { panic!() };
+        let Ok(x) = s.bvar(0) else { panic!() };
+        let Ok(app) = s.app(f, x) else { panic!() };
+        s.nodes[app as usize].head |= expr::SHARED;
+        s.freeze();
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut heap = Heap::new(levels, Vec::new());
+        let env = Env { pos: Vec::new(), quot: NEVER, rec_of: Vec::new(), aux: Vec::new() };
+        let frame = Frame { base: 0, top: 2, sub: 0 };
+        // Evaluation is structural. Only the identity of the arguments matters.
+        heap.next_declaration(1, 100);
+        let a = heap.small(1);
+        let b = heap.small(2);
+        heap.env.push(a);
+        heap.env.push(b);
+        let Ok(old) = heap.eval_in(&s, &env, &frame, app) else { panic!() };
+        assert!(heap.look(old).tag() == T_APP);
+
+        heap.reset();
+        heap.next_declaration(2, 100);
+        let c = heap.small(3);
+        let d = heap.small(4);
+        let reused = heap.small(5);
+        assert!(old == reused);
+        heap.env.push(c);
+        heap.env.push(d);
+        // Simulate intervening frames that did not touch the cached slot.
+        heap.ctx = 0xffff_ffff;
+        let Ok(matches) = heap.is_in(&s, &env, &frame, x, d) else { panic!() };
+        assert!(matches);
+        let Ok(new) = heap.eval_in(&s, &env, &frame, app) else { panic!() };
+        assert!(heap.look(new).tag() == T_APP);
+        assert!(new != reused);
+    }
+
+    #[test]
+    fn parameter_scope_survives_a_handover_and_reordering() {
+        use crate::check::{Checker, prepare};
+        use orleans_term::DeclKind;
+
+        let mut s = Store::new();
+        let Ok(u) = s.name_text(0, b"u") else { panic!() };
+        let Ok(v) = s.name_text(0, b"v") else { panic!() };
+        let Ok(p) = s.level_param(u) else { panic!() };
+        let Ok(q) = s.level_param(v) else { panic!() };
+        let Ok(up) = s.level_succ(p) else { panic!() };
+        let Ok(ty) = s.sort(up) else { panic!() };
+        let Ok(body) = s.sort(p) else { panic!() };
+        let Ok(other) = s.sort(q) else { panic!() };
+        // Sort (succ u) := Sort u, with two orders of the same parameters.
+        // Then change the body to Sort v, then remove u from scope.
+        let mut k = 0u32;
+        while k < 4 {
+            let Ok(name) = s.name_number(0, k as u64) else { panic!() };
+            let names = if k == 0 { [u, v] } else { [v, u] };
+            let n = if k == 3 { 1 } else { 2 };
+            let value = if k == 2 { other } else { body };
+            let Ok(()) = s.plain(DeclKind::Def, 0, 2, name, &names[..n], ty, value, &[name], k) else { panic!() };
+            k += 1;
+        }
+        s.freeze();
+        prepare(&mut s, 1);
+        let Ok(mut c) = Checker::new(&s) else { panic!() };
+        let env = Env { pos: Vec::new(), quot: NEVER, rec_of: Vec::new(), aux: Vec::new() };
+        c.k2.sound = true;
+        c.k2.heap.levels.complete = true;
+        // Exhaust the budget after a successful type subcheck. A fully checked
+        // value under [u,v] must still be distinguished from one under [v,u].
+        assert!(!c.k2.decl(&s, &env, 0, 1, 2));
+        assert!(c.k2.reason == 1);
+        let Ok(sub) = c.k2.heap.own_params(&s, s.decls[0].params) else { panic!() };
+        let Ok(t) = c.k2.heap.eval_closed(&s, &env, ty, sub) else { panic!() };
+        assert!(c.k2.heap.look(t).bits & super::OK != 0);
+        assert!(c.k2.decl(&s, &env, 1, 2, 0));
+        assert!(!c.k2.decl(&s, &env, 2, 3, 0));
+        assert!(!c.k2.decl(&s, &env, 3, 4, 0));
+        assert!(c.k2.decl(&s, &env, 0, 1, 0));
     }
 }
