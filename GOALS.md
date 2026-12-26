@@ -606,6 +606,25 @@ that run (141 s, 1,547 s of processor time) was taken while other containers
 loaded the VM, when `Lean.ndjson` took 90 s of processor time with either
 build against 71 s on a quiet VM: time it again before quoting it.
 
+**Can the Arena build Orleans? Tried on 2026-12-25.** An entry is a public
+repository, a revision and a `build` command that the Arena runs in a
+checkout, with a network (other entries fetch rustup there). `rat build`
+needs Docker; the compiler doesn't. `tools/arena-build.sh` gives the Rattle
+compiler the command line that `rat build --release` gives it. In a plain
+Debian container, with the compiler (one static executable of 112 MB) and
+Rattle's library sources (9 MB) copied out of rat's container, it built
+Orleans in 2 s, and that program gives Lean's verdicts on the 97 review
+cases and checks `Lean438.ndjson` at the speed of rat's build. What is
+missing is a place to fetch the compiler from: a release of the Rattle
+toolchain at a public address. Then the entry is
+
+    build: curl the toolchain, then tools/arena-build.sh
+    run: ./orleans check "$IN" 8 --lean=4.38
+
+and what else is owed before sending it: the commits pushed, and the large
+tests run (`mathlib` exported by Lean 4.38, `cslib`, `cedar`, `con-leche`,
+`navier-stokes-euler`, `reachability`).
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
