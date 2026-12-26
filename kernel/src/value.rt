@@ -70,6 +70,40 @@ struct Link {
     parent: u32,
 }
 
+/// For each value by its number, one word: what was found of it once. No hashing, and a
+/// value's word is beside its neighbours'.
+#[derive(Drop)]
+pub struct Side {
+    at: Vec<u32>,
+}
+
+impl Side {
+    pub fn new() -> Side {
+        Side { at: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        if self.at.len() > (1 << 22) {
+            self.at = Vec::new();
+        } else {
+            self.at.truncate(0);
+        }
+    }
+
+    pub fn get(&self, v: u32) -> Option<u32> {
+        let i = v as usize;
+        if i < self.at.len() && self.at[i] != 0 { Some(self.at[i] - 1) } else { None }
+    }
+
+    pub fn put(&mut self, v: u32, w: u32) {
+        let i = v as usize;
+        while self.at.len() <= i {
+            self.at.push(0);
+        }
+        self.at[i] = w + 1;
+    }
+}
+
 #[derive(Drop)]
 pub struct Values {
     vals: Vec<Val>,
@@ -89,6 +123,19 @@ pub struct Values {
     arg_of: Memo,
     env_of: Memo,
     spine_of: Memo,
+    /// With `LOSSY`: for values, arguments, environments and spines, by their content, the
+    /// number of the last one made in each of `1 << BITS` places. What is there is looked at
+    /// before it is believed, so nothing is ever cleared; a thing pushed out of its place is
+    /// made again, which costs sharing and nothing else.
+    last: Vec<u32>,
+}
+
+const LOSSY: bool = true;
+const BITS: usize = 16;
+
+fn place(key: u64, which: usize) -> usize {
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (which << BITS) | ((h >> (64 - BITS)) as usize)
 }
 
 fn key(a: u32, b: u32) -> u64 {
@@ -116,6 +163,7 @@ impl Values {
             arg_of: Memo::new(),
             env_of: Memo::new(),
             spine_of: Memo::new(),
+            last: Vec::zeroed(4 << BITS),
         };
         values.envs.push(Link { arg: NONE, parent: 0 });
         values.jumps.push(0);
@@ -203,6 +251,20 @@ impl Values {
     }
 
     pub fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        if LOSSY && kind != V_FVAR && kind != V_VAR {
+            let at = place(key(a, b) ^ ((kind as u64) << 59), 0);
+            let v = self.last[at];
+            if (v as usize) < self.vals.len() {
+                let there = self.vals[v as usize];
+                if there.kind == kind && there.a == a && there.b == b {
+                    return v;
+                }
+            }
+            let v = self.vals.len() as u32;
+            self.vals.push(Val { kind, a, b });
+            self.last[at] = v;
+            return v;
+        }
         let k = key(a, b);
         if let Some(v) = self.val_of[kind as usize].get(k) {
             return v;
@@ -217,6 +279,20 @@ impl Values {
     /// it is one argument whatever the environment.
     pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
         let env = if terms.look(store, term).loose == 0 { 0 } else { env };
+        if LOSSY {
+            let at = place(key(term, env), 1);
+            let a = self.last[at];
+            if (a as usize) < self.args.len() {
+                let there = self.args[a as usize];
+                if there.term == term && there.env == env {
+                    return a;
+                }
+            }
+            let a = self.args.len() as u32;
+            self.args.push(Arg { term, env, value: 0 });
+            self.last[at] = a;
+            return a;
+        }
         let k = key(term, env);
         if let Some(a) = self.arg_of.get(k) {
             return a;
@@ -229,6 +305,20 @@ impl Values {
 
     /// An argument that is a value already.
     pub fn arg_of_value(&mut self, v: u32) -> u32 {
+        if LOSSY {
+            let at = place(key(NONE, v), 1);
+            let a = self.last[at];
+            if (a as usize) < self.args.len() {
+                let there = self.args[a as usize];
+                if there.term == NONE && there.value == v + 1 {
+                    return a;
+                }
+            }
+            let a = self.args.len() as u32;
+            self.args.push(Arg { term: NONE, env: 0, value: v + 1 });
+            self.last[at] = a;
+            return a;
+        }
         let k = key(NONE, v);
         if let Some(a) = self.arg_of.get(k) {
             return a;
@@ -240,6 +330,21 @@ impl Values {
     }
 
     pub fn env(&mut self, parent: u32, arg: u32) -> u32 {
+        if LOSSY {
+            let at = place(key(parent, arg), 2);
+            let e = self.last[at];
+            if e != 0 && (e as usize) < self.envs.len() {
+                let there = self.envs[e as usize];
+                if there.arg == arg && there.parent == parent {
+                    return e;
+                }
+            }
+            let e = self.envs.len() as u32;
+            self.envs.push(Link { arg, parent });
+            self.jumps.push(NONE);
+            self.last[at] = e;
+            return e;
+        }
         let k = key(parent, arg);
         if let Some(e) = self.env_of.get(k) {
             return e;
@@ -252,6 +357,20 @@ impl Values {
     }
 
     fn spine(&mut self, parent: u32, arg: u32) -> u32 {
+        if LOSSY {
+            let at = place(key(parent, arg), 3);
+            let s = self.last[at];
+            if s != 0 && (s as usize) < self.spines.len() {
+                let there = self.spines[s as usize];
+                if there.arg == arg && there.parent == parent {
+                    return s;
+                }
+            }
+            let s = self.spines.len() as u32;
+            self.spines.push(Link { arg, parent });
+            self.last[at] = s;
+            return s;
+        }
         let k = key(parent, arg);
         if let Some(s) = self.spine_of.get(k) {
             return s;

@@ -28,7 +28,7 @@ use crate::check::{Checker, Env};
 use crate::level::Stop;
 use crate::term::{APP, BIGNAT, BVAR, CONST, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use crate::value::{V_FVAR, V_LAM, V_NEU, V_PI, V_PROJ, V_TERM, V_TLAM};
-use orleans_term::decl::{HAS_LARGE_ELIM, HAS_PROJECTIONS};
+use orleans_term::decl::{HAS_LARGE_ELIM, HAS_PROJECTIONS, K};
 use orleans_term::{DeclKind, Store};
 
 const NONE: u32 = 0xffff_ffff;
@@ -148,7 +148,7 @@ impl Checker {
 
     /// The type of a value, without checks.
     fn k1_val_type(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
-        if let Some(t) = self.k1_vtypes.get(key(v, 0)) {
+        if let Some(t) = self.k1_vtypes.get(v) {
             return Ok(t);
         }
         self.k1_why[48 + 0] += 1;
@@ -196,7 +196,7 @@ impl Checker {
         } else {
             return Err(self.k1_fail(4));
         };
-        self.k1_vtypes.put(key(v, 0), r);
+        self.k1_vtypes.put(v, r);
         Ok(r)
     }
 
@@ -362,7 +362,7 @@ impl Checker {
         }
         let nparams = self.word(s, self.decl(s, d).more as usize) as usize;
         let args = self.k1_args(w);
-        if self.decl(s, d).flags & HAS_PROJECTIONS == 0 || args.len() != nparams || self.ctor_count(s, d) != 1 {
+        if (self.v438 && self.decl(s, d).flags & HAS_PROJECTIONS == 0) || args.len() != nparams || self.ctor_count(s, d) != 1 {
             return Err(self.k1_fail(11));
         }
         let ctor = self.ctor_at(s, d, 0);
@@ -455,7 +455,7 @@ impl Checker {
         if first.kind != V_NEU && first.kind != V_PROJ {
             return Ok(v);
         }
-        if let Some(w) = self.k1_cores.get(key(v, 0)) {
+        if let Some(w) = self.k1_cores.get(v) {
             return Ok(w);
         }
         let mut w = v;
@@ -489,13 +489,13 @@ impl Checker {
                 break;
             }
         }
-        self.k1_cores.put(key(v, 0), w);
+        self.k1_cores.put(v, w);
         Ok(w)
     }
 
     /// `whnf` on a value: `whnf_core`, the operations on numbers and unfolding, by turns.
     fn k1_whnf(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
-        if let Some(w) = self.k1_full.get(key(v, 0)) {
+        if let Some(w) = self.k1_full.get(v) {
             return Ok(w);
         }
         let mut w = v;
@@ -506,7 +506,7 @@ impl Checker {
                 None => break,
             }
         }
-        self.k1_full.put(key(v, 0), w);
+        self.k1_full.put(v, w);
         Ok(w)
     }
 
@@ -538,6 +538,24 @@ impl Checker {
     fn k1_iota(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<Option<u32>, Stop> {
         let Some(c) = self.k1_head_const(s, v) else { return Ok(None) };
         let rec_fn = self.look(s, c);
+        // `quot_reduce_rec`: `Quot.lift` and `Quot.ind` at a `Quot.mk`.
+        if env.quot < self.limit && (rec_fn.a == self.known.quot_lift || rec_fn.a == self.known.quot_ind) {
+            let mk_pos = if rec_fn.a == self.known.quot_lift { 5 } else { 4 };
+            let args = self.k1_args(v);
+            if args.len() <= mk_pos {
+                return Ok(None);
+            }
+            let major = self.values.force(s, &self.terms, args[mk_pos], depth + 1)?;
+            let mk = self.k1_whnf(s, env, major, depth + 1)?;
+            let Some(mc) = self.k1_head_const(s, mk) else { return Ok(None) };
+            let mk_args = self.k1_args(mk);
+            if self.look(s, mc).a != self.known.quot_mk || mk_args.len() != 3 {
+                return Ok(None);
+            }
+            let f = self.values.force(s, &self.terms, args[3], depth + 1)?;
+            let r = self.k1_apply(s, f, &mk_args[2..3], depth)?;
+            return Ok(Some(self.k1_apply(s, r, &args[mk_pos + 1..], depth)?));
+        }
         let Some(d) = self.find(s, env, rec_fn.a) else { return Ok(None) };
         let decl = self.decl(s, d);
         if decl.kind != DeclKind::Rec {
@@ -548,12 +566,15 @@ impl Checker {
         let first = nparams + self.word(s, more + 2) as usize + self.word(s, more + 3) as usize;
         let major_idx = first + self.word(s, more + 1) as usize;
         let induct = self.major_induct(s, d, major_idx);
-        if self.word(s, more + 5 + self.word(s, more + 4) as usize) == 0 {
-            return Ok(None);
-        }
-        let Some(i) = self.find(s, env, induct) else { return Ok(None) };
-        if self.decl(s, i).kind != DeclKind::Induct || self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
-            return Ok(None);
+        // Lean 4.38's rule, as in K0: a type without large elimination never reduces.
+        if self.v438 {
+            if self.word(s, more + 5 + self.word(s, more + 4) as usize) == 0 {
+                return Ok(None);
+            }
+            let Some(i) = self.find(s, env, induct) else { return Ok(None) };
+            if self.decl(s, i).kind != DeclKind::Induct || self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
+                return Ok(None);
+            }
         }
         let args = self.k1_args(v);
         if major_idx >= args.len() {
@@ -561,12 +582,56 @@ impl Checker {
         }
         // The premise's type first, from the argument as it stands: nothing of it is
         // evaluated until it is known not to be a proof.
-        let major_type = self.k1_arg_type(s, env, args[major_idx], depth + 1)?;
-        if self.k1_is_prop(s, env, major_type, depth + 1)? {
+        // A type declared in a sort that is never `Prop` has no proofs: the premise's type
+        // needn't be inferred to know that.
+        let mut never_prop = false;
+        if decl.flags & K == 0 {
+            if let Some(i) = self.find(s, env, induct) {
+                if self.decl(s, i).kind == DeclKind::Induct {
+                    let mut t = self.decl(s, i).ty;
+                    while self.look(s, t).kind == PI {
+                        t = self.look(s, t).b;
+                    }
+                    let sort = self.look(s, t);
+                    if sort.kind == SORT {
+                        never_prop = self.levels.is_not_zero(sort.a)?;
+                    }
+                }
+            }
+        }
+        let major_type = if never_prop { NONE } else { self.k1_arg_type(s, env, args[major_idx], depth + 1)? };
+        // `to_cnstr_when_K`: the premise of a recursor with K is its type's one constructor,
+        // if that has the premise's type.
+        let mut by_k = NONE;
+        if decl.flags & K != 0 {
+            let app_type = self.k1_whnf(s, env, major_type, depth + 1)?;
+            if let Some(hc) = self.k1_head_const(s, app_type) {
+                let head = self.look(s, hc);
+                if head.a == induct {
+                    if let Some(i) = self.find(s, env, induct) {
+                        if self.decl(s, i).kind == DeclKind::Induct && self.ctor_count(s, i) > 0 {
+                            let ctor = self.ctor_at(s, i, 0);
+                            let mut list: Vec<u32> = Vec::new();
+                            list.extend_from_slice(self.terms.levels_of(s, head.b));
+                            let c = self.terms.constant(s, &self.levels, ctor, &list)?;
+                            let cv = self.values.eval(s, &self.terms, c, 0, depth + 1)?;
+                            let type_args = self.k1_args(app_type);
+                            let keep = if nparams < type_args.len() { nparams } else { type_args.len() };
+                            let new_app = self.k1_apply(s, cv, &type_args[..keep], depth)?;
+                            let new_type = self.k1_val_type(s, env, new_app, depth + 1)?;
+                            if self.k1_same(s, env, app_type, new_type, depth + 1)? {
+                                by_k = new_app;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if by_k == NONE && !never_prop && self.k1_is_prop(s, env, major_type, depth + 1)? {
             return Ok(None);
         }
-        let major = self.values.force(s, &self.terms, args[major_idx], depth + 1)?;
-        let mut major = self.k1_whnf(s, env, major, depth + 1)?;
+        let major = if by_k != NONE { by_k } else { self.values.force(s, &self.terms, args[major_idx], depth + 1)? };
+        let mut major = if by_k != NONE { major } else { self.k1_whnf(s, env, major, depth + 1)? };
         let mv = self.values.look(major);
         if mv.kind == V_TERM {
             let kind = self.look(s, mv.a).kind;

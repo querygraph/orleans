@@ -861,6 +861,24 @@ nodes K0 does (69 M values to 131 M terms) and takes 1.75 times as long:
 what a node costs, four table lookups for each, is what is left to take
 out.
 
+**K1 on `reachability`'s proofs, 2026-12-26.** The Arena's `reachability`
+is four `decide` proofs, 3 to 11 s each in K0 (17 M to 47 M terms). K1
+gave up on them at once; it lacked the quotient rule (`Quot.lift` and
+`Quot.ind` at a `Quot.mk`) and K (`Eq.rec` at a premise that isn't
+`Eq.refl` as it stands), and applied two of Lean 4.38's rules to older
+files. With those, with no inference of the premise's type where the type
+is declared in a sort that is never `Prop` (960k inferences to 300), and
+with what is known of a value kept by its number and not in a table (the
+tables were 25% of the time), K1 accepts `grid_reachable._proof_1` in about
+four times K0's time: 23 M values to K0's 17 M terms. With nothing shared
+it doesn't end. So on a long computation K1 as built does more than K0,
+not less. On `init`, side by side: 65,227 of 67,867 accepted (65,072
+before), K1 1.55 times K0's time on those (1.79 before), none that K0
+doesn't accept. Sharing is now by tables of 65,536 places where a new thing
+takes the place of an old one, nothing cleared between declarations.
+`ORLEANS_K1_ANY` lets `only` try K1 on a file older than 4.38, in a build
+where `check_plain` lets it.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
