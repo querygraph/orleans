@@ -116,12 +116,23 @@ fn spread(key: u64) -> usize {
     ((h >> 32) ^ h) as usize
 }
 
+/// A table with more slots than this starts small again when it is cleared.
+const SMALL_AGAIN: usize = 1 << 16;
+
 impl Memo {
     pub fn new() -> Memo {
         Memo { keys: Vec::zeroed(1 << 10), values: Vec::zeroed(1 << 10), used: Vec::new() }
     }
 
     pub fn clear(&mut self) {
+        if self.keys.len() > SMALL_AGAIN {
+            // A table that one large job grew is spread over more memory than the caches
+            // hold, and every later lookup in it, of however small a job, misses them.
+            self.keys = Vec::zeroed(1 << 10);
+            self.values = Vec::zeroed(1 << 10);
+            self.used = Vec::new();
+            return;
+        }
         let mut k = 0;
         while k < self.used.len() {
             self.keys[self.used[k] as usize] = 0;

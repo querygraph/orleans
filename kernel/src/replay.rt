@@ -976,6 +976,9 @@ pub struct Run<'a> {
     /// Not empty: only the declarations of this name are checked, which says nothing of the
     /// file. The caller must not report the outcome as the file's.
     pub only: &'a str,
+    /// K1, an experiment: 0 off, 1 its answer taken, 2 beside K0. The caller must not report
+    /// the outcome of a run with K1 as the file's verdict.
+    pub k1: u32,
 }
 
 /// How many records a thread takes at a time.
@@ -992,10 +995,18 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
     };
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
+    checker.k1 = run.k1;
     checker.rules(plan.v438);
     loop {
         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
         if from >= plan.order.len() + plan.heavy * (CHUNK - 1) {
+            if run.k1 != 0 {
+                eprintln!(
+                    "k1: {} of {} values accepted; K1 {} ms on those and {} ms on the others; K0 {} ms on those; {} that K0 doesn't accept",
+                    checker.k1_accepted, checker.k1_tried, checker.k1_won / 1000, checker.k1_lost / 1000, checker.k1_k0 / 1000, checker.k1_wrong
+                );
+                eprintln!("k1: on those, {} values in {} steps of evaluation; K0 made {} terms", checker.k1_vals, checker.k1_evals, checker.k1_terms);
+            }
             return found;
         }
         // The heavy ones go one to a claim: claim `c` below `heavy * CHUNK` is `order[c / CHUNK]`.

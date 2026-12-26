@@ -662,6 +662,46 @@ format 3.1, 4.38's for any of 3.2) is what an Arena entry runs, and what
 `tools/arena/orleans.sh` now runs. Still to build: `mathlib` by 4.38,
 `cslib`, `con-leche`, `navier-stokes-euler`, `reachability`.
 
+**K1 as a checker of whole values, built 2026-12-25** (`kernel/src/k1.rt`,
+experimental, off unless `ORLEANS_K1` is 1 or 2; the program then exits 3
+and says its answer is an experiment's). For a definition or theorem under
+4.38's rules, after K0 has checked the type, K1 infers the value's type over
+`value.rt`'s values and compares it with the declared one; what it doesn't
+accept K0 checks from nothing. Inference has the three things read from
+Gruszka: a mode without checks, results kept by term and environment, and a
+function's type as the function itself. A recursor whose major premise is a
+proof is left alone, as is one without large elimination.
+
+Mode 2 runs both on every declaration, one thread:
+
+| | values tried | K1 accepts | K0 disagrees | K1 on those | K0 on those | K1 on the rest |
+|---|---|---|---|---|---|---|
+| Arena `init` | 67,867 | 58,144 (86%) | 0 | 29.4 s | 16.3 s | 27.4 s |
+| `Lean438.ndjson` | 220,080 | 178,818 (81%) | 0 | 50.2 s | 31.6 s | 40.7 s |
+
+and on the Arena's 505 tests, 2 threads: no declaration that K1 accepts and
+K0 doesn't. So the first K1 that is right on everything it accepts is 1.6 to
+1.8 times slower than K0 on it. Counted: on `init`, 88 M values in 130 M
+steps of evaluation against 97 M terms made by K0; on Lean, 150 M against
+191 M. K1 makes about as many things as K0 and each costs more (four
+lookups by content for an application's argument). Its budget is 20,000
+steps a declaration: with 4 M, the ones it can't do took 29 s of the
+prelude's 35.
+
+What this says for the next step: the gain isn't in ordinary declarations by
+this design, it has to come from making fewer values. Candidates, each to be
+counted before it is kept: variables reused for a binder opened again, so
+that inference under a binder is found in the table (Gruszka's, and it needs
+an argument for why it is sound); an argument made only when a body reads
+it; no lookup by content for a value that is only passed on; and the heavy
+theorems of Mathlib, where K0 makes 86 M terms for one, measured apart: they
+need an export of Mathlib by 4.38.
+
+**A memo table that grew starts small again when cleared** (`SMALL_AGAIN`):
+K1's time on `init` went from 43.8 s to 24.7 s with it, since every lookup
+of a small declaration in a table grown by a large one missed the caches.
+K0 alone: no difference outside the noise (40.2 s and 39.4 s, two runs each).
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

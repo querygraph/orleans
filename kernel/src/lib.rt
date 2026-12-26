@@ -12,6 +12,7 @@
 
 pub mod check;
 pub mod inductive;
+pub mod k1;
 pub mod level;
 pub mod replay;
 pub mod term;

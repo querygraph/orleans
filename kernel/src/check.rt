@@ -12,6 +12,7 @@
 
 use crate::level::{Levels, Stop};
 use orleans_nat as nat;
+use crate::value::Values;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};
@@ -368,6 +369,33 @@ pub struct Checker {
     /// `m_success`, `m_failure`.
     pairs: Vec<Table>,
     pair_hashes: Vec<Vec<u32>>,
+    /// K1 (`k1.rt`), experimental: its values for one declaration; what it inferred for a term
+    /// in an environment, without checks and with; each value's type and weak-head forms; the
+    /// pairs it found equal and the pairs it didn't; the steps it may still take.
+    pub values: Values,
+    pub k1_types: Vec<Memo>,
+    pub k1_vtypes: Memo,
+    pub k1_cores: Memo,
+    pub k1_full: Memo,
+    pub k1_equal: Memo,
+    pub k1_unequal: Memo,
+    pub k1_fuel: u64,
+    /// 0: K0 alone. 1: K1 first, and K0 for what K1 doesn't accept. 2: both for every
+    /// declaration, and K0's answer is the one given.
+    pub k1: u32,
+    /// How many values K1 tried and accepted; its microseconds on those it accepted and on
+    /// the others; K0's microseconds on those K1 accepted (mode 2); and how many of those K0
+    /// didn't accept.
+    pub k1_tried: u64,
+    pub k1_accepted: u64,
+    pub k1_won: u64,
+    pub k1_lost: u64,
+    pub k1_k0: u64,
+    pub k1_wrong: u64,
+    /// Counts for the experiment: values K1 made and steps of evaluation on what it accepted, and terms K0 made on the same.
+    pub k1_vals: u64,
+    pub k1_evals: u64,
+    pub k1_terms: u64,
     pub locals: Vec<Local>,
     /// Inside `add_inductive`: what it has declared so far of the block being added.
     pub extra: Extra,
@@ -382,7 +410,7 @@ pub struct Checker {
     eager: bool,
     depth: u32,
     pub known: Known,
-    nat_ops: Vec<u32>,
+    pub nat_ops: Vec<u32>,
     dont_care: u32,
     /// Say on standard error why a declaration is rejected.
     pub trace: bool,
@@ -395,6 +423,13 @@ pub struct Checker {
     /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
+}
+
+fn two_memos() -> Vec<Memo> {
+    let mut v = Vec::new();
+    v.push(Memo::new());
+    v.push(Memo::new());
+    v
 }
 
 const INFER: usize = 0;
@@ -440,6 +475,24 @@ impl Checker {
             map_hashes,
             pairs,
             pair_hashes,
+            values: Values::new(),
+            k1_types: two_memos(),
+            k1_vtypes: Memo::new(),
+            k1_cores: Memo::new(),
+            k1_full: Memo::new(),
+            k1_equal: Memo::new(),
+            k1_unequal: Memo::new(),
+            k1_fuel: 0,
+            k1: 0,
+            k1_tried: 0,
+            k1_accepted: 0,
+            k1_won: 0,
+            k1_lost: 0,
+            k1_k0: 0,
+            k1_wrong: 0,
+            k1_vals: 0,
+            k1_evals: 0,
+            k1_terms: 0,
             locals: Vec::new(),
             extra: Extra { decls: Vec::new(), words: Vec::new(), names: 0, of: Memo::new() },
             occ: Memo::new(),
@@ -589,6 +642,16 @@ impl Checker {
             self.terms.reset();
         }
         self.renew();
+        if self.k1 != 0 {
+            self.values.reset();
+            self.k1_types[0].clear();
+            self.k1_types[1].clear();
+            self.k1_vtypes.clear();
+            self.k1_cores.clear();
+            self.k1_full.clear();
+            self.k1_equal.clear();
+            self.k1_unequal.clear();
+        }
         self.locals.truncate(0);
         self.safety = safety;
         self.params.truncate(0);
@@ -795,7 +858,7 @@ impl Checker {
     }
 
     /// `instantiate_type_lparams` and `instantiate_value_lparams`.
-    fn instantiate_decl(&mut self, s: &Store, d: usize, body: u32, levels_at: u32) -> Result<u32, Stop> {
+    pub fn instantiate_decl(&mut self, s: &Store, d: usize, body: u32, levels_at: u32) -> Result<u32, Stop> {
         let mut values: Vec<u32> = Vec::new();
         values.extend_from_slice(self.terms.levels_of(s, levels_at));
         if values.len() == 0 || !self.look(s, body).has_param() {
@@ -898,7 +961,7 @@ impl Checker {
     }
 
     /// `is_eager_reduce`: `eagerReduce _ _`.
-    fn is_eager_reduce(&self, s: &Store, e: u32) -> bool {
+    pub fn is_eager_reduce(&self, s: &Store, e: u32) -> bool {
         let t = self.look(s, e);
         if t.kind != APP {
             return false;
@@ -1174,7 +1237,7 @@ impl Checker {
     }
 
     /// `nat_lit_to_constructor`.
-    fn nat_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+    pub fn nat_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
         let v = self.nat_value(s, e);
         if v.len() == 0 {
             return self.const0(s, self.known.nat_zero);
@@ -1334,7 +1397,7 @@ impl Checker {
     }
 
     /// `recursor_val::get_major_induct`: the head of the major premise's type.
-    fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
+    pub fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
         let mut t = self.decl(s, d).ty;
         let mut k = 0;
         while k < major_idx {
@@ -1702,7 +1765,7 @@ impl Checker {
     }
 
     /// `unfold_definition_core`.
-    fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+    pub fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
         let t = self.look(s, e);
         if t.kind != CONST {
             return Ok(None);
@@ -1755,7 +1818,7 @@ impl Checker {
     }
 
     /// `reduce_nat`.
-    fn reduce_nat(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+    pub fn reduce_nat(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
         let t = self.look(s, e);
         if t.kind != APP {
             return Ok(None);
@@ -2602,6 +2665,46 @@ impl Checker {
             // An unsafe definition may name itself, and a partial one comes in `add_mutual`.
             return Err(Stop::Later);
         }
+        let mut k1_yes = false;
+        if self.k1 != 0 && self.v438 {
+            // K1 on the value, after K0 on the type; then K0 on all of it from nothing, unless
+            // K1's answer is to be taken.
+            self.begin(SAFE_MODE);
+            self.check_constant_val(s, env, d)?;
+            if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
+                return Err(Stop::Reject(reject::NOT_PROP));
+            }
+            let started = std::time::Instant::now();
+            k1_yes = self.k1_value(s, env, decl.value, decl.ty);
+            let took = started.elapsed().as_micros() as u64;
+            self.k1_tried += 1;
+            if k1_yes {
+                self.k1_accepted += 1;
+                self.k1_won += took;
+                self.k1_vals += self.values.len() as u64;
+                self.k1_evals += self.values.steps;
+                if self.k1 == 1 {
+                    return Ok(());
+                }
+            } else {
+                self.k1_lost += took;
+            }
+        }
+        let started = std::time::Instant::now();
+        let r = self.check_plain_k0(s, env, d);
+        if k1_yes {
+            self.k1_k0 += started.elapsed().as_micros() as u64;
+            self.k1_terms += self.terms.made_count() as u64;
+            if r.is_err() {
+                self.k1_wrong += 1;
+                eprintln!("k1: accepted what K0 doesn't: {}", name_text(s, decl.name));
+            }
+        }
+        r
+    }
+
+    fn check_plain_k0(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+        let decl = self.decl(s, d);
         self.begin(SAFE_MODE);
         self.check_constant_val(s, env, d)?;
         if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
