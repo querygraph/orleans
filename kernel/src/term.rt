@@ -271,8 +271,11 @@ impl Terms {
             equals: Memo::new(),
             fvars: 0,
         };
-        let mut k = 0;
-        while k < store.nodes.len() {
+        // The store's large literals: by its list of them, or by looking at every term.
+        let mut at = 0;
+        let count = if store.bigs_known { store.bigs.len() } else { store.nodes.len() };
+        while at < count {
+            let k = if store.bigs_known { store.bigs[at] as usize } else { at };
             let node = store.nodes[k];
             if node.head & 15 == BIGNAT {
                 let limbs = nat::from_decimal(&store.text[node.a as usize..(node.a + node.b) as usize]);
@@ -281,11 +284,11 @@ impl Terms {
                 terms.big_len.push(limbs.len() as u32);
                 terms.pool.extend_from_slice(&limbs);
             }
-            k += 1;
+            at += 1;
         }
         if store.hashes.len() != store.nodes.len() {
             terms.hashes = Vec::zeroed(store.nodes.len());
-            k = 0;
+            let mut k = 0;
             while k < store.nodes.len() {
                 let t = terms.look(store, k as u32);
                 let h = terms.hash_of(store, levels, t.kind, t.a, t.b, t.c);

@@ -217,10 +217,14 @@ pub fn prepare(store: &mut Store) -> Result<(), Stop> {
     let n = store.nodes.len();
     let mut shared: Vec<u8> = Vec::zeroed(n);
     let mut parents: Vec<u8> = Vec::zeroed(n);
+    let mut bigs: Vec<u32> = Vec::new();
     let mut k = 0;
     while k < n {
         let node = store.nodes[k];
         let kind = node.head & 15;
+        if kind == BIGNAT {
+            bigs.push(k as u32);
+        }
         let (a, b, c) = if kind == APP || kind == LAM || kind == PI {
             (node.a, node.b, NONE)
         } else if kind == LET {
@@ -251,6 +255,8 @@ pub fn prepare(store: &mut Store) -> Result<(), Stop> {
         k += 1;
     }
     store.shared = shared;
+    store.bigs = bigs;
+    store.bigs_known = true;
     Ok(())
 }
 

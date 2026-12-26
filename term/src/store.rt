@@ -44,6 +44,10 @@ pub struct Store {
     /// operand.
     pub hashes: Vec<u32>,
     pub shared: Vec<u8>,
+    /// The terms that are literals of 2^64 and more, once `bigs_known`: found in one pass, so
+    /// that each thread needn't look through every term for them.
+    pub bigs: Vec<u32>,
+    pub bigs_known: bool,
 }
 
 const LIMIT: usize = 0xffff_ffff;
@@ -85,6 +89,8 @@ impl Store {
             blocks: 0,
             hashes: Vec::new(),
             shared: Vec::new(),
+            bigs: Vec::new(),
+            bigs_known: false,
         }
     }
 
