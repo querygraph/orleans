@@ -1022,16 +1022,22 @@ pub struct Levels {
     made: Vec<Made>,
     /// Lean 4.38's comparison of levels, which is complete, in place of 4.37's.
     pub complete: bool,
+    /// Since the last `reset`, `instantiate` built a `max` or an `imax` again whose operands
+    /// came back as other objects of the same content: where they come back as the very
+    /// objects, Lean keeps the level, and the two results can differ in content. From then on
+    /// two terms of one content may not behave as one, which Lean 4.37 can tell.
+    pub parted: bool,
 }
 
 impl Levels {
     pub fn new(store: &Store) -> Result<Levels, Stop> {
-        Ok(Levels { classes: Classes::new(store)?, base: store.levels.len(), made: Vec::new(), complete: false })
+        Ok(Levels { classes: Classes::new(store)?, base: store.levels.len(), made: Vec::new(), complete: false, parted: false })
     }
 
     /// Takes off every level made since `new` or the last `reset`.
     pub fn reset(&mut self) {
         self.classes.reset();
+        self.parted = false;
         self.made.truncate(0);
     }
 
@@ -1184,8 +1190,12 @@ impl Levels {
             let right = self.instantiate_at(store, node.b, params, values, depth + 1)?;
             // `update_max`: by identity, not by content.
             if left == node.a && right == node.b {
-                Ok(level)
-            } else if node.kind == MAX {
+                return Ok(level);
+            }
+            if self.class(left) == self.class(node.a) && self.class(right) == self.class(node.b) {
+                self.parted = true;
+            }
+            if node.kind == MAX {
                 self.max(store, left, right)
             } else {
                 self.imax(store, left, right)

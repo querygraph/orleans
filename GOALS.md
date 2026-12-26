@@ -466,7 +466,10 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
   - **Failed comparisons are remembered** (`Checker::failed`): Lean keeps a
     failure only for two applications of one definition and asks the rest
     again. By the very two terms, with `m_eager_reduce`, emptied by `renew`;
-    a pair that stopped the check isn't kept. That slice: 31.6 s to 1.9 s on
+    a pair that stopped the check isn't kept. **DESIGN.md section 7 listed
+    this under "never"**: the argument, its guard for 4.37's levels
+    (`Levels::parted`) and what would refute it are written there for the
+    next review. That slice: 31.6 s to 1.9 s on
     16 threads. Mathlib: 1,492 s of processor time and 12.1 GB, 4:09 on the
     loaded VM. Two of the 710 files that neither Lean nor Orleans finished
     in a minute are now rejected in 0.3 s (`bad_m48_pad_env`,

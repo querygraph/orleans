@@ -234,6 +234,30 @@ a compiled evaluator for closed terms, derived rules. Never: reused variables, s
 `type_checker`s, failures remembered beyond `m_failure`, budgets and races, transitive closure
 of equalities, an expected type pushed into a lambda.
 
+**One departure, built in K0 on 2026-12-25 and to be reviewed.** "Failures remembered beyond
+`m_failure`" is in the list above, and K0 now remembers every pair that `is_def_eq` found
+unequal (`Checker::failed`). It is narrower than what the list had in mind, Gruszka's set by
+content across declarations:
+
+- The key is the two terms themselves, not their content, with `m_eager_reduce`, and the set
+  lives as long as one `type_checker` (`renew` empties it). A pair that raised isn't kept.
+- The argument: besides the two terms, `is_def_eq` reads the environment, the types that
+  variables keep, and Lean's tables, which hold earlier answers of the same functions by
+  content. If two terms of one content always get one answer, the tables can't change an
+  answer, so asking again gives the same `false`.
+- Two terms of one content get one answer under Lean 4.38's rules, where levels are compared
+  completely. Under 4.37's they can differ once `instantiate` has rebuilt a `max` or `imax`
+  whose operands came back as other objects of the same content (5.1). `Levels::parted`
+  records that, and from then on the set is neither read nor added to.
+- Not proved in Rattle. Evidence: the Arena's 505 tests, the 19 oracle cases, the 710 crafted
+  files and four exports give the verdicts they gave before, except two crafted files that
+  neither Lean nor K0 finished in a minute and K0 now rejects in 0.3 s.
+- Gain: a theorem of Mathlib from 31.6 s to 1.6 s; Mathlib's processor time down by a quarter
+  and its memory from 20 GB to 12 GB.
+
+What would refute it: a pair that fails, and later holds in Lean for the same two objects. A
+reviewer should look for state that `is_def_eq` reads and this list leaves out.
+
 ## 8. Many cores
 
 The serial replay of section 3 defines the result; the parallel checker must give the same.
