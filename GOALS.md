@@ -486,6 +486,19 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
   - Tried, no gain measured: a small table for a traversal's results beside
     the large one (24 M of Init's 24 M traversals start with one of 16k to
     256k slots); the hash of a store's term read only when asked for.
+  - **Parallelism is not the gap.** On Mathlib Orleans used 8.4 of the 16
+    threads' time (2,000 s in 239 s) and Gruszka 7.4 (222 s in 30 s) on the
+    same shared VM; Init scales 33.1 s, 16.9, 5.5, 3.9 on 1, 2, 8, 16
+    threads. On Std, 1.9 s of a 6.5 s run is reading and planning (Gruszka's
+    whole run is 2.1 s), which will matter once the kernel is fast.
+  - **LeanOx** (`~/src/leanox/FASTER.md`) is the same story from our own
+    side: it is an evaluator over closures with interned values, checks
+    Init in 4.8 s on one thread and 0.6 s on eight (a native arm64 Mac, not
+    comparable to the VM), within 1.4 times of slean's evaluator, and found
+    what is left to be the cost of each read, not the work. Its lessons for
+    K1: lazy arguments and few environments first; one cache entry holding
+    a term's inference with the environment it was made in; counting
+    cache misses by instruction before building anything more.
   - Init on one thread: 290 M terms visited by `walk` (202 M by
     `instantiate` in 16.8 M calls), 239 M terms made, 150 M looked for in the
     traversal's table and 29 M found.
