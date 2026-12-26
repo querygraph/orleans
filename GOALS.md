@@ -838,6 +838,29 @@ twenty and more times slower where a proof is a long computation
   ends at once; which rule of Lean ends it is not found yet. Proofs are now
   compared by proof irrelevance before their arguments, as Lean orders it.
 
+**K1's long loop on `omega` certificates, and sharing, 2026-12-26.** K1
+compared the arguments of two applications of one definition before
+unfolding them, whatever the definition; for two `Int.casesOn` that is the
+branches not taken, compared under their binders (`2047 - (x+1)` against
+`2048 - (x+1)`, 2,052 unfoldings of `Nat.sub`). Lean does it only for a
+definition with a regular hint. `Char.utf8Size_eq_three_iff._proof_1_5`:
+260k values and 190 ms before, 4.8k values and 3 ms with Lean's rule (K0:
+11.8k terms, 2 ms). On all of `init`, one thread, runs side by side on a
+loaded machine:
+
+| K1 | accepted of 67,867 | unfoldings | K1, s | K0 on the same, s |
+|---|---|---|---|---|
+| arguments first, always | 65,071 | 11.7 M | 73.8 | 41.9 |
+| Lean's rule for every abbreviation | 64,715 | 18.3 M | 91.0 | 45.9 |
+| Lean's rule where an argument is a function (kept) | 65,072 | 11.8 M | 72.4 | 41.1 |
+| the first, nothing shared | 61,755 | 32.1 M | 49.9 | 25.1 |
+| the first, values not shared | 64,384 | 18.5 M | 81.7 | 44.7 |
+
+Sharing stays: without it K1 unfolds three times as much. K1 makes half the
+nodes K0 does (69 M values to 131 M terms) and takes 1.75 times as long:
+what a node costs, four table lookups for each, is what is left to take
+out.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

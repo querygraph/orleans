@@ -577,6 +577,10 @@ impl Checker {
         }
         let Some(mc) = self.k1_head_const(s, major) else { return Ok(None) };
         let ctor_name = self.look(s, mc).a;
+        if self.trace {
+            let before = self.values.force(s, &self.terms, args[major_idx], depth + 1)?;
+            eprintln!("k1 iota {}: the major premise {} is {}", crate::check::name_text(s, rec_fn.a), self.k1_show(s, before), self.k1_show(s, major));
+        }
         let rules = more + 5 + self.word(s, more + 4) as usize;
         let count = self.word(s, rules) as usize;
         let mut found = 0xffff_ffff_usize;
@@ -767,12 +771,46 @@ impl Checker {
                     return Ok(true);
                 }
             }
-            if self.k1_alike(s, env, x, y, depth)? {
-                return Ok(true);
-            }
             // Unfold: the one that can be, and of two the one that Lean's hints choose.
             let cx = self.k1_head_const(s, x);
             let cy = self.k1_head_const(s, y);
+            // Lean compares the arguments of two applications of one definition before it
+            // unfolds them only when the definition's hint is regular: an abbreviation, a
+            // `casesOn` or a matcher among them, it unfolds on both sides at once, and so
+            // never compares the branches that aren't taken. K1 follows it where an argument
+            // is a function; elsewhere the arguments first is 6.6 M fewer unfoldings in Init.
+            let mut skip = false;
+            if let (Some(c1), Some(c2)) = (cx, cy) {
+                let n1 = self.look(s, c1).a;
+                if n1 == self.look(s, c2).a && self.values.look(x).kind == V_NEU && self.values.look(y).kind == V_NEU {
+                    if let Some(d) = self.find(s, env, n1) {
+                        skip = self.decl(s, d).kind == DeclKind::Def && self.decl(s, d).hint == orleans_term::decl::HINT_ABBREV;
+                        if skip {
+                            // Only where an argument is a function as it stands: the branches
+                            // of a `casesOn` or a matcher.
+                            skip = false;
+                            let args = self.k1_args(x);
+                            let mut i = 0;
+                            while i < args.len() {
+                                let a = self.values.arg_at(args[i]);
+                                let lam = if a.value != 0 {
+                                    self.values.look(a.value - 1).kind == V_LAM
+                                } else {
+                                    self.look(s, a.term).kind == LAM
+                                };
+                                if lam {
+                                    skip = true;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if !skip && self.k1_alike(s, env, x, y, depth)? {
+                return Ok(true);
+            }
             let ux = match cx {
                 Some(c) => self.unfold_definition_core(s, env, c)?.is_some(),
                 None => false,

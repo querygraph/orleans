@@ -2466,6 +2466,11 @@ impl Checker {
     fn lazy_delta_reduction_step(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
         let d_t = self.is_delta(s, env, *t_n);
         let d_u = self.is_delta(s, env, *u_n);
+        if self.trace && self.k1 != 0 {
+            let nt = match d_t { Some(d) => name_text(s, s.decls[d].name), None => String::from("-") };
+            let nu = match d_u { Some(d) => name_text(s, s.decls[d].name), None => String::from("-") };
+            eprintln!("k0 same: {} and {}", nt, nu);
+        }
         match (d_t, d_u) {
             (None, None) => return Ok(UNKNOWN),
             (Some(_), None) => match self.try_unfold_proj_app(s, env, *u_n)? {
