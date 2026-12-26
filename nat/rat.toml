@@ -3,5 +3,6 @@ name = "orleans_nat"
 version = "0.1.0"
 description = "Natural numbers of any size as 32-bit limbs: Karatsuba multiplication, Knuth division, powers, shifts, bit operations, gcd"
 license = "Apache-2.0"
+repository = "https://github.com/querygraph/orleans"
 
 [dependencies]

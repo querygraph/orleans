@@ -549,6 +549,28 @@ variables reused, budgets) stays out.
 
 ## 16. K1 as the first kernel (2026-12-26): a proposal, not built
 
+**Status, 2026-12-26, afternoon.** Not built as written. The experiments after review 3 led to
+another kernel, K2 (`kernel/src/k2.rt`, `heap.rt`), which checks values and not terms with
+environments. It has the place that this section proposes for K1, for files of Lean 4.38: its
+acceptance is the verdict, by the user's decision of that afternoon, which goes against review 3's
+"keep K0 responsible for verdicts". K0 decides what K2 gives up on, and alone rejects. K1 stays an
+experiment. What 16.6 asks for, applied to K2:
+
+- Point 12, done: both kernels on every declaration of the 506 tests, the 97 cases (99 now), the
+  oracle, the crafted files (also as format 3.2, without which K2 saw few of them), `init`, `std`,
+  `Lean438` and `mathlib`. K0 agrees with each acceptance. Not done: every one of them with 1, 8
+  and 16 threads, and with sessions ended at every declaration and never.
+- Found by Astra on files made for it: K2 accepts some true equalities that Lean 4.38 and K0 refuse,
+  because Lean computes a number past one of its limits where K2 compares the arguments first.
+  `2 ^ 33554432 = 2 ^ (33554431 + 1)` is one. Where a power's exponent is past 32 bits, K0 accepts
+  one such case too (`NAT_WAITS`). No false statement is accepted. To follow Lean's order exactly
+  costs `mathlib` 275 more declarations for K0, and isn't planned.
+- Point 13, done in part: small files for cycles, undeclared parameters and parameters in another
+  order (`tests/review2`, `*_session_*`), and the mutator on files that one session checks whole.
+  Not done: a session ended in the middle of a mutual block.
+- Point 14, not done: neither of section 7's two conditions is met. The rules of `k2.rt` were read
+  against Lean's once by their author, and nothing of K2 is proved.
+
 Sections 7 and 15 stand. K1 was built as section 15 has it, under 4.38's rules only, and it is
 still an experiment: the Arena's entry is K0. This section says what K1 measures today, why it
 isn't yet the faster kernel, and what is proposed. Each numbered point is a question for the
