@@ -993,6 +993,46 @@ impl Checker {
         Ok(Some(self.k1_apply(s, r, &args[major_at + 1 + m..], depth)?))
     }
 
+    /// `try_eta_struct_core` where the constructor has all its arguments: `u` is a structure's
+    /// constructor at its fields, `t` has its type, and each projection of `t` is the field.
+    fn k1_eta_struct(&mut self, s: &Store, env: &Env, t: u32, u: u32, depth: u32) -> Result<bool, Stop> {
+        let Some(c) = self.k1_head_const(s, u) else { return Ok(false) };
+        let Some(d) = self.find(s, env, self.look(s, c).a) else { return Ok(false) };
+        if self.decl(s, d).kind != DeclKind::Ctor {
+            return Ok(false);
+        }
+        let more = self.decl(s, d).more as usize;
+        let induct = self.word(s, more);
+        let nparams = self.word(s, more + 2) as usize;
+        let nfields = self.word(s, more + 3) as usize;
+        let Some(i) = self.find(s, env, induct) else { return Ok(false) };
+        if !self.is_structure(s, i) {
+            return Ok(false);
+        }
+        let u_args = self.k1_args(u);
+        if u_args.len() != nparams + nfields {
+            return Ok(false);
+        }
+        self.k1_step(depth)?;
+        let t_type = self.k1_val_type(s, env, t, depth + 1)?;
+        let u_type = self.k1_val_type(s, env, u, depth + 1)?;
+        if !self.k1_same(s, env, t_type, u_type, depth + 1)? {
+            return Ok(false);
+        }
+        let mut k = 0;
+        while k < nfields {
+            // The projection's term names the structure and the field; what it is of is `t`.
+            let pt = self.terms.proj(s, &self.levels, induct, k as u32, c)?;
+            let pv = self.values.val(V_PROJ, pt, t);
+            let field = self.values.force(s, &self.terms, u_args[nparams + k], depth + 1)?;
+            if !self.k1_same(s, env, pv, field, depth + 1)? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        Ok(true)
+    }
+
     /// Whether two values are equal by the rules K1 has. `false` is "not found equal".
     fn k1_same(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
         if a == b {
@@ -1008,6 +1048,9 @@ impl Checker {
             return Ok(false);
         }
         let r = self.k1_same_at(s, env, a, b, depth)?;
+        if !r && self.trace {
+            eprintln!("k1 unequal at depth {}: {} and {}", depth, self.k1_show(s, a), self.k1_show(s, b));
+        }
         if r {
             self.k1_equal.put(pair, 1);
         } else {
@@ -1083,6 +1126,14 @@ impl Checker {
                 None => false,
             };
             if !ux && !uy {
+                // `try_eta_struct`: a structure's constructor at its fields against a thing
+                // of the same type whose projections are those fields.
+                if self.k1_eta_struct(s, env, x, y, depth)? || self.k1_eta_struct(s, env, y, x, depth)? {
+                    return Ok(true);
+                }
+                if self.trace {
+                    eprintln!("k1 not found equal at depth {}: {} and {}", depth, self.k1_show(s, x), self.k1_show(s, y));
+                }
                 return Ok(false);
             }
             if self.trace {

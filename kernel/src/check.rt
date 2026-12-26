@@ -630,7 +630,7 @@ impl Checker {
     }
 
     /// `is_non_rec_structure`, for a declaration that is in the environment.
-    fn is_structure(&self, s: &Store, d: usize) -> bool {
+    pub fn is_structure(&self, s: &Store, d: usize) -> bool {
         let decl = self.decl(s, d);
         if self.v438 {
             // `has_eta`: the flag, which `add_inductive` checked.

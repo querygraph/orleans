@@ -925,6 +925,17 @@ Timed after it, 8 threads unless said, the machine nearly quiet: Mathlib
 `con-leche` 6.7 s; cedar 9.1 s; `Lean438.ndjson` 9.5 s; `Lean.ndjson`
 8.6 s; `init` 4.6 s.
 
+**K1 after the lists and eta for structures, 2026-12-26.** The things made
+on one environment or spine are in a list from it, eight at most, before
+the table (`CHAIN`): `grid_reachable._proof_1` in K1 12.8 M values to
+9.0 M, 5.9 s to 3.9 s beside K0's 1.5 s; `init` level. Eta for structures
+(`k1_eta_struct`: a constructor at its fields against a thing whose
+projections they are) takes the argument mismatches on `init` from 1,083 to
+890 and what K1 accepts to 65,665 of 67,867, none that K0 doesn't accept,
+there or on the Arena's small tests. What is left of the mismatches and the
+1,014 that run out of 20,000 steps is the next thing to read by trace
+(`ORLEANS_TRACE` prints each comparison that fails).
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
