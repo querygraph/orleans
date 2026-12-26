@@ -392,6 +392,8 @@ pub struct Checker {
     pub k1_cases: crate::value::Side,
     /// Lookups in `whnf_core`'s table since the declaration began, and those answered.
     core_asked: u64,
+    /// How many comparisons of `Nat`'s arithmetic by its arguments are open (`NAT_WAITS`).
+    nat_wait: u32,
     core_found: u64,
     pub k1_full: crate::value::Side,
     pub k1_equal: Memo,
@@ -463,6 +465,16 @@ fn two_memos() -> Vec<Memo> {
 const CORE_TABLE_UNTIL: u64 = 1 << 20;
 /// Whether `whnf` takes a `casesOn` at a constructor in one step.
 const CASES_DIRECT: bool = true;
+/// Whether `Nat`'s arithmetic on arguments not yet literals waits for the other side's unfolding.
+const NAT_WAITS: bool = true;
+/// How many comparisons of arithmetic by its arguments may be inside one another.
+const NAT_WAIT_DEPTH: u32 = 4;
+/// Where `add` is in `NAT_OPS`.
+const NAT_ADD_OP: u32 = 0;
+/// How many unfoldings `unfold_alike` tries.
+const PROJ_APP_STEPS: u32 = 8;
+/// Whether the same projection applied on both sides is compared by its structures first.
+const PROJ_APP_LAZY: bool = true;
 const INFER: usize = 0;
 const INFER_ONLY: usize = 1;
 const WHNF_CORE: usize = 2;
@@ -512,6 +524,7 @@ impl Checker {
             k1_cores: crate::value::Side::new(),
             k1_cases: crate::value::Side::new(),
             core_asked: 0,
+            nat_wait: 0,
             core_found: 0,
             k1_full: crate::value::Side::new(),
             k1_equal: Memo::new(),
@@ -663,6 +676,7 @@ impl Checker {
     /// A new `type_checker`: nothing of the last one is left.
     pub fn begin(&mut self, safety: u32) {
         self.core_asked = 0;
+        self.nat_wait = 0;
         self.core_found = 0;
         self.levels.reset();
         if self.terms.made_count() > RELEASE_ABOVE {
@@ -1853,6 +1867,37 @@ impl Checker {
         t.kind == NAT || t.kind == BIGNAT || (t.kind == CONST && t.a == self.known.nat_zero && self.terms.levels_of(s, t.b).len() == 0)
     }
 
+    /// Which of `Nat`'s binary operations `e` applies to two arguments, or `NONE`.
+    fn nat_op_of(&self, s: &Store, e: u32) -> u32 {
+        let t = self.look(s, e);
+        if t.kind != APP {
+            return NONE;
+        }
+        let f = self.look(s, t.a);
+        if f.kind != APP {
+            return NONE;
+        }
+        let g = self.look(s, f.a);
+        if g.kind != CONST || self.terms.levels_of(s, g.b).len() != 0 {
+            return NONE;
+        }
+        let mut k = 0;
+        while k < self.nat_ops.len() {
+            if self.nat_ops[k] == g.a {
+                return k as u32;
+            }
+            k += 1;
+        }
+        NONE
+    }
+
+    /// Whether both arguments of the binary application `e` are literals as they stand.
+    fn nat_ready(&self, s: &Store, e: u32) -> bool {
+        let t = self.look(s, e);
+        let f = self.look(s, t.a);
+        self.is_nat_lit_ext(s, f.b) && self.is_nat_lit_ext(s, t.b)
+    }
+
     /// The value of an argument of `Nat`'s arithmetic after `whnf`, if it is a literal.
     fn nat_arg(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<Vec<u32>>, Stop> {
         let w = self.whnf(s, env, e)?;
@@ -2479,6 +2524,70 @@ impl Checker {
         }
     }
 
+    /// Whether two applications have the same arguments, term for term.
+    fn args_equal(&mut self, s: &Store, t: u32, u: u32) -> Result<bool, Stop> {
+        let mut t = t;
+        let mut u = u;
+        loop {
+            let a = self.look(s, t);
+            let b = self.look(s, u);
+            if a.kind != APP || b.kind != APP {
+                return Ok(a.kind != APP && b.kind != APP);
+            }
+            if a.b != b.b && !self.terms.equal(s, &self.levels, a.b, b.b)? {
+                return Ok(false);
+            }
+            t = a.a;
+            u = b.a;
+        }
+    }
+
+    /// `unfold_alike`, remembered among the equal pairs when it holds: the structures are
+    /// never reduced then, so the question would be put, and the unfoldings made, every time.
+    fn unfold_alike_kept(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        if self.pair_find(s, SUCCESS, t, u)? {
+            return Ok(true);
+        }
+        if !self.unfold_alike(s, env, t, u)? {
+            return Ok(false);
+        }
+        self.pair_add(s, SUCCESS, t, u);
+        Ok(true)
+    }
+
+    /// Whether unfolding the one of `t` and `u` with the higher hint, while there is one, makes
+    /// them one term within `PROJ_APP_STEPS` steps. Nothing is compared but by structure, so
+    /// the cost is that of the unfoldings.
+    fn unfold_alike(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let mut t = t;
+        let mut u = u;
+        let mut k = 0;
+        loop {
+            if t == u || self.terms.equal(s, &self.levels, t, u)? {
+                return Ok(true);
+            }
+            if k == PROJ_APP_STEPS {
+                return Ok(false);
+            }
+            k += 1;
+            match (self.is_delta(s, env, t), self.is_delta(s, env, u)) {
+                (None, None) => return Ok(false),
+                (Some(_), None) => t = self.unfold_and_reduce(s, env, t)?,
+                (None, Some(_)) => u = self.unfold_and_reduce(s, env, u)?,
+                (Some(d1), Some(d2)) => {
+                    let c = self.compare_hints(s, d1, d2);
+                    if c < 0 {
+                        t = self.unfold_and_reduce(s, env, t)?;
+                    } else if c > 0 {
+                        u = self.unfold_and_reduce(s, env, u)?;
+                    } else {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
     /// `is_nat_succ`: what `e` is the successor of.
     fn nat_pred(&mut self, s: &Store, e: u32) -> Result<Option<u32>, Stop> {
         let t = self.look(s, e);
@@ -2632,6 +2741,68 @@ impl Checker {
                 return Ok(r);
             }
             if (!self.look(s, *t_n).has_fvar() && !self.look(s, *u_n).has_fvar()) || self.eager {
+                if NAT_WAITS {
+                    // Not in Lean's kernel. One side is `Nat`'s arithmetic on arguments that are
+                    // not literals yet, so `reduce_nat` would evaluate them now, at any cost
+                    // (the Arena's `unfold-before-literal`: 2^19 steps where three unfoldings
+                    // of the other side make the two the same). The other side is unfolded
+                    // first, as it would be against the literal anyway; when it can't be, or
+                    // is arithmetic too, the literal is computed as in Lean.
+                    let ht = self.nat_op_of(s, *t_n);
+                    let hu = self.nat_op_of(s, *u_n);
+                    let wt = ht != NONE && !self.nat_ready(s, *t_n);
+                    let wu = hu != NONE && !self.nat_ready(s, *u_n);
+                    if wt && wu && ht == hu {
+                        // Comparing the arguments is a guess, and a guess inside a guess inside a
+                        // guess can go as deep as the numbers are large (`slowA` against
+                        // `slowA - 1`, a `succ` a level): past `NAT_WAIT_DEPTH` Lean's way is taken.
+                        if self.nat_wait < NAT_WAIT_DEPTH && !self.pair_find(s, FAILURE, *t_n, *u_n)? {
+                            self.nat_wait += 1;
+                            let mut same = self.is_def_eq_args(s, env, *t_n, *u_n)?;
+                            // `a + j` and `b + k` with literals `j > k` are the same when `a + (j - k)`
+                            // and `b` are: addition goes by its second argument, one `succ` a step.
+                            // The second arguments are evaluated, as `reduce_nat` is about to.
+                            if !same && ht == NAT_ADD_OP {
+                                let x = self.look(s, *t_n);
+                                let y = self.look(s, *u_n);
+                                let xf = self.look(s, x.a);
+                                let yf = self.look(s, y.a);
+                                if let Some(j) = self.nat_arg(s, env, x.b)? {
+                                    if let Some(k) = self.nat_arg(s, env, y.b)? {
+                                        let c = nat::cmp(&j, &k);
+                                        if c != 0 {
+                                            let (big, small, d) = if c > 0 { (xf.b, yf.b, nat::sub(&j, &k)) } else { (yf.b, xf.b, nat::sub(&k, &j)) };
+                                            let lit = self.terms.nat_limbs(s, &self.levels, &d)?;
+                                            let add = self.terms.app(s, &self.levels, xf.a, big)?;
+                                            let left = self.terms.app(s, &self.levels, add, lit)?;
+                                            same = self.is_def_eq(s, env, left, small)?;
+                                        }
+                                    }
+                                }
+                            }
+                            self.nat_wait -= 1;
+                            if same {
+                                return Ok(TRUE);
+                            }
+                            self.pair_add(s, FAILURE, *t_n, *u_n);
+                        }
+                    } else if (wt && hu == NONE) || (wu && ht == NONE) {
+                        let other = if wt { *u_n } else { *t_n };
+                        let next = if self.is_delta(s, env, other).is_some() {
+                            Some(self.unfold_and_reduce(s, env, other)?)
+                        } else {
+                            self.try_unfold_proj_app(s, env, other)?
+                        };
+                        if let Some(next) = next {
+                            if wt { *u_n = next; } else { *t_n = next; }
+                            let r = self.quick_is_def_eq(s, env, *t_n, *u_n)?;
+                            if r != UNDEF {
+                                return Ok(r);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if let Some(v) = self.reduce_nat(s, env, *t_n)? {
                     return Ok(if self.is_def_eq_core(s, env, v, *u_n)? { TRUE } else { FALSE });
                 }
@@ -2702,6 +2873,32 @@ impl Checker {
             let mut t_c = a.c;
             let mut u_c = b.c;
             if self.lazy_delta_proj_reduction(s, env, &mut t_c, &mut u_c, a.a, a.b)? {
+                return Ok(true);
+            }
+        }
+        // Not in Lean's kernel (its issue 16613): the same projection applied on both sides,
+        // `a.i x` and `b.i x`. Lean compares bare projections by their structures before it
+        // reduces them, but applied ones only after `whnf` of each structure, which can cost
+        // without bound where unfolding one side makes them the same. So the structures are
+        // unfolded a few steps, each a step that `whnf` is about to take, and when they come
+        // out the same term and the arguments are equal the applications are. Comparing the
+        // structures as Lean does bare ones was tried first and took Mathlib past 59 GB:
+        // two instances can differ and still agree in the one field.
+        // The arguments have to be the same terms: comparing them as `is_def_eq` does also
+        // took Mathlib past 20 GB, where the field is a function that drops its argument
+        // and Lean never compares them at all.
+        // And it is tried only while `whnf` of one of the structures isn't known yet: once
+        // both are, Lean's way costs nothing, and Mathlib asks the same pairs over and over.
+        if PROJ_APP_LAZY && a.kind == APP && b.kind == APP {
+            let tf = self.app_fn(s, t_n);
+            let uf = self.app_fn(s, u_n);
+            let x = self.look(s, tf);
+            let y = self.look(s, uf);
+            if x.kind == PROJ && y.kind == PROJ && x.a == y.a && x.b == y.b
+                && (self.map_find(s, WHNF, x.c)?.is_none() || self.map_find(s, WHNF, y.c)?.is_none())
+                && self.args_equal(s, t_n, u_n)?
+                && self.unfold_alike_kept(s, env, x.c, y.c)?
+            {
                 return Ok(true);
             }
         }

@@ -973,6 +973,45 @@ been added as a language beside Rattle); merged, and the checks pass again
 on the pinned `c719498`. The entry's revision has not been moved to today's
 faster one: that is for the user to say.
 
+**Two cheap paths in K0 that Lean's kernel doesn't take, 2026-12-26.** The
+Arena's small tests with Gruszka beside Orleans showed K0, the port of
+Lean's kernel, 100 to 300 times behind on tests made to have a cheap path:
+
+| test | before | now | Gruszka |
+|---|---|---|---|
+| `proj-applied-struct` | 9.4 s | 13 ms | 28 ms |
+| `proj-app-lazy-delta` | 1.1 s | 13 ms | 28 ms |
+| `unfold-before-literal` | 9.4 s | 13 ms | 28 ms |
+| `unfold-before-literal-fallback` | 9.8 s | 13 ms | 33 ms |
+
+- `PROJ_APP_LAZY`: `a.i x` against `b.i x`, the same arguments term for
+  term, is settled when unfolding the structure with the higher hint, eight
+  steps at most, makes the two structures one term, and it is tried only
+  while `whnf` of one of them isn't known. Two wider forms each took Mathlib
+  past 20 GB (59 GB once, killed by the VM): comparing the structures as
+  Lean compares those of bare projections, and comparing the arguments by
+  `is_def_eq`, which Lean never does where the field drops its argument.
+- `NAT_WAITS`: arithmetic on arguments that aren't literals yet waits while
+  the other side can be unfolded; two additions are compared by their
+  arguments, and as `a + (j - k)` against `b` for literal second arguments,
+  four such guesses deep at most (without the bound `slowA` against
+  `slowA - 1` went 2^19 deep).
+
+Mathlib accepted with both, 12.3 GB, the same time as with neither on the
+same loaded machine (153 s against 153 s); the 505 tests, 97 cases, oracle
+and the large tests as before. Mathlib runs go through
+`/work/bin/guarded.sh GB COMMAND`, which stops a program past GB resident.
+Still far behind on tests of this kind, and K1 has several of them already:
+`ite-taken-branch` 3.7 s (K1 0.14, Gruszka 0.05), `app-lam` 3.9 s (0.04),
+`short-circuit-and` 3.7 s (0.07), `magma-list-deep-n36` 27 s (0.8),
+`gf3-matrix-product` 6.1 s (1.1), `grind-field-kernel-cancel` 4.4 s (0.4),
+`beta-ladder` 1.4 s (0.04), `discarded-argument-chain` 1.1 s (0.03),
+`let-ladder` 0.8 s (0.03). K1 run first agrees with K0 on all 506 small
+tests (261 accepted, 191 rejected).
+
+The Arena's `mathlib` test is built: `/work/big/mathlib.ndjson`, 6.7 GB,
+Lean 4.38.0-rc1 (`tools/arena/big.sh mathlib`), not yet run.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

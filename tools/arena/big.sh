@@ -28,7 +28,7 @@ build() {   # NAME URL REV SUBDIR MODULE DECLS; the pre-build step is the functi
   local w=$big/$name log=$big/$name.log
   rm -f $big/$name.done; : > $log
   if [ ! -d $w/.git ]; then rm -rf $w; git clone -q $url $w >> $log 2>&1 || { echo "$name: clone failed"; return 1; }; fi
-  (cd $w && git checkout -q $rev) >> $log 2>&1 || { echo "$name: no such revision"; return 1; }
+  (cd $w && git checkout -q -f $rev) >> $log 2>&1 || { echo "$name: no such revision"; return 1; }
   local v; v=$(sed 's/.*:v//' $w/$sub/lean-toolchain | tr -d '[:space:]')
   local d; d=$(lean_of $v) || { echo "$name: no Lean $v"; return 1; }
   local x; x=$(exporter_of $v $d) || { echo "$name: no exporter for Lean $v"; return 1; }
@@ -45,8 +45,9 @@ build() {   # NAME URL REV SUBDIR MODULE DECLS; the pre-build step is the functi
   echo "$name: Lean $v, $(wc -c < $big/$name.ndjson) bytes, $(head -c 120 $big/$name.ndjson | head -1)"
   echo ok > $big/$name.done
 }
-pre_mathlib() { lake exe cache get; }
-pre_cslib() { lake exe cache get; }
+# Mathlib's `cache` reads `lean-toolchain`, which `build` took away: it is put back for it.
+pre_mathlib() { git checkout -q lean-toolchain; lake exe cache get; }
+pre_cslib() { git checkout -q lean-toolchain; lake exe cache get; }
 pre_navier_stokes_euler() {
   lake exe cache get
   printf 'import NavierStokes.ComparatorSolution\nimport Euler.Solution\n' > NavierStokes/Arena.lean
