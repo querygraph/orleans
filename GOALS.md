@@ -512,9 +512,12 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
 5. **Tools before tricks**: a build that computes every memo hit again; the
    mutator turned on the kernel; both projects' 710 crafted files and the
    Arena's tests as `tools/bench.sh arena`.
-6. **Measure what a sound Gruszka costs**: `SK_SESSION_DECLS=1` ends its
-   session at each declaration; that time is the target that can be reached
-   with Lean's verdict.
+6. **K1, proposed in DESIGN.md section 15 and waiting for review.**
+   Gruszka with a session ended at every declaration (`SK_SESSION_DECLS=1`)
+   checks Mathlib in 211 s of processor time, 10% more than with sessions,
+   to K0's 1,500 to 2,000 s: the gap is closures in place of substitution,
+   and nothing tried in K0 closes it.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
-8. **Mathlib.ndjson** in the container (6.5 GB to copy).
+8. **Mathlib**: in the container and accepted. Next an export of Mathlib
+   by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
 9. `rat run --with FILE` in rat, so a program can be given its input.

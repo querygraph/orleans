@@ -198,6 +198,16 @@ fn bytes_hash(seed: u32, bytes: &[u8]) -> u32 {
     h
 }
 
+/// What a traversal does, the same for every term it comes to.
+#[derive(Drop)]
+struct Job<'a> {
+    op: Op,
+    start: u32,
+    d: u32,
+    subst: &'a [u32],
+    params: &'a [u32],
+}
+
 /// What a traversal does at a variable.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 enum Op {
@@ -583,7 +593,7 @@ impl Terms {
             return Ok(e);
         }
         self.lifts.clear();
-        self.walk(store, levels, e, 0, Op::Lift, start, d, &[], &[], 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::Lift, start, d, subst: &[], params: &[] }, 0)
     }
 
     /// `lower_loose_bvars(e, 1, 1)`: every loose variable one down. Variable 0 must not occur.
@@ -592,7 +602,7 @@ impl Terms {
             return Ok(e);
         }
         self.lifts.clear();
-        self.walk(store, levels, e, 0, Op::Lower, 1, 1, &[], &[], 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::Lower, start: 1, d: 1, subst: &[], params: &[] }, 0)
     }
 
     /// `has_loose_bvar(e, i)`.
@@ -644,7 +654,7 @@ impl Terms {
             return Ok(e);
         }
         self.memo.clear();
-        self.walk(store, levels, e, 0, Op::Inst, start, 0, subst, &[], 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::Inst, start, d: 0, subst, params: &[] }, 0)
     }
 
     /// `instantiate(e, s)`.
@@ -658,7 +668,7 @@ impl Terms {
             return Ok(e);
         }
         self.memo.clear();
-        self.walk(store, levels, e, 0, Op::InstRev, 0, 0, subst, &[], 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::InstRev, start: 0, d: 0, subst, params: &[] }, 0)
     }
 
     /// `abstract(e, n, subst)`: the free variable `subst[i]` becomes the loose variable
@@ -668,7 +678,7 @@ impl Terms {
             return Ok(e);
         }
         self.memo.clear();
-        self.walk(store, levels, e, 0, Op::Abstract, 0, 0, subst, &[], 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::Abstract, start: 0, d: 0, subst, params: &[] }, 0)
     }
 
     /// `instantiate_lparams(e, params, values)`, with `level.cpp`'s `instantiate` on each level.
@@ -677,7 +687,7 @@ impl Terms {
             return Ok(e);
         }
         self.memo.clear();
-        self.walk(store, levels, e, 0, Op::Params, 0, 0, values, params, 0)
+        self.walk(store, levels, e, 0, &Job { op: Op::Params, start: 0, d: 0, subst: values, params }, 0)
     }
 
     /// `replace_tpl` with one of the five functions above.
@@ -687,13 +697,14 @@ impl Terms {
         levels: &mut Levels,
         e: u32,
         offset: u32,
-        op: Op,
-        start: u32,
-        d: u32,
-        subst: &[u32],
-        params: &[u32],
+        job: &Job,
         depth: u32,
     ) -> Result<u32, Stop> {
+        let op = job.op;
+        let start = job.start;
+        let d = job.d;
+        let subst = job.subst;
+        let params = job.params;
         let t = self.look(store, e);
         let skip = if op == Op::Lift || op == Op::Lower || op == Op::Inst {
             start + offset >= t.loose
@@ -776,27 +787,27 @@ impl Terms {
             }
             if changed { self.constant(store, levels, t.a, &list)? } else { e }
         } else if t.kind == APP {
-            let f = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
-            let x = self.walk(store, levels, t.b, offset, op, start, d, subst, params, depth + 1)?;
+            let f = self.walk(store, levels, t.a, offset, job, depth + 1)?;
+            let x = self.walk(store, levels, t.b, offset, job, depth + 1)?;
             if f == t.a && x == t.b { e } else { self.app(store, levels, f, x)? }
         } else if t.kind == LAM || t.kind == PI {
-            let ty = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
-            let body = self.walk(store, levels, t.b, offset + 1, op, start, d, subst, params, depth + 1)?;
+            let ty = self.walk(store, levels, t.a, offset, job, depth + 1)?;
+            let body = self.walk(store, levels, t.b, offset + 1, job, depth + 1)?;
             if ty == t.a && body == t.b { e } else { self.binder(store, levels, t.kind, t.info(), t.c, ty, body)? }
         } else if t.kind == LET {
-            let ty = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
-            let value = self.walk(store, levels, t.b, offset, op, start, d, subst, params, depth + 1)?;
-            let body = self.walk(store, levels, t.c, offset + 1, op, start, d, subst, params, depth + 1)?;
+            let ty = self.walk(store, levels, t.a, offset, job, depth + 1)?;
+            let value = self.walk(store, levels, t.b, offset, job, depth + 1)?;
+            let body = self.walk(store, levels, t.c, offset + 1, job, depth + 1)?;
             if ty == t.a && value == t.b && body == t.c {
                 e
             } else {
                 self.let_in(store, levels, t.bits & NONDEP != 0, ty, value, body)?
             }
         } else if t.kind == PROJ {
-            let of = self.walk(store, levels, t.c, offset, op, start, d, subst, params, depth + 1)?;
+            let of = self.walk(store, levels, t.c, offset, job, depth + 1)?;
             if of == t.c { e } else { self.proj(store, levels, t.a, t.b, of)? }
         } else if t.kind == MDATA {
-            let of = self.walk(store, levels, t.a, offset, op, start, d, subst, params, depth + 1)?;
+            let of = self.walk(store, levels, t.a, offset, job, depth + 1)?;
             if of == t.a { e } else { self.mdata(store, levels, of)? }
         } else {
             e

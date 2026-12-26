@@ -451,3 +451,68 @@ changes here, each with what was measured on our side:
 Not taken: a pair compiler in assembly (bee-lean), a second evaluator for closed arithmetic
 before the first is measured, rollback of regions before whole-declaration resets are shown to
 cost memory.
+
+## 15. K1 after Mathlib (2026-12-25): a proposal, not built
+
+Section 7 keeps K1 experimental and last. This is what the first runs of Mathlib say about it,
+and the plan they suggest. Nothing here is built; it waits for the review.
+
+**Measured** (bench container, 16 threads, a VM other work was using; GOALS.md has the runs):
+
+| Mathlib 4.37, 759,038 declarations | wall | processor | memory |
+|---|---|---|---|
+| Orleans K0 | 3:59 | 2,000 s | 12.9 GB |
+| Gruszka | 0:30 to 0:35 | 191 to 222 s | 3.3 GB |
+| Gruszka, a session ended at every declaration | 0:37 | 211 s | 3.4 GB |
+
+- K0 is where slean is and ahead of Lean (one theorem with what it needs: Lean 64 s, K0 41 s
+  before failures were remembered, slean 25 s), and seven to nine times behind Gruszka.
+- **Gruszka's state across declarations is worth a tenth**, not the gap: with a session ended
+  at every declaration it loses 10%. The unsound history of that state (variables reused
+  across declarations) need not be followed to get the speed.
+- The gap is in single declarations: `CategoryTheory.instIsIsoIndCoimageImageComparison` takes
+  K0 18 s (86 M terms made), slean 19 s and Gruszka 0.34 s. Remembering failures, a fast "equal"
+  for two terms of one content, and made terms kept once by content were each tried on it in
+  K0: no gain, and the last made it 2.5 times slower with 2.5 times fewer terms. K0 substitutes
+  and then compares what it substituted; the work is the substitution.
+- So the speed is in section 7's K1 and nowhere else that was found: closures instead of
+  substitution, arguments evaluated when asked for and once, values made once so that equal
+  is the same.
+
+**Proposed shape**, each point a question for the review:
+
+1. **Under 4.38's rules only, at first.** Section 7 left open how the identity of levels goes
+   through lazy instantiation. Under Lean 4.38 levels are compared completely, so a closure can
+   carry its level substitution by content and nothing reads which object a level is. A file
+   of format 3.1 stays with K0. The Arena runs 4.38.
+2. **Values**: weak-head forms over the store's terms, which are never copied: a closure
+   (a term, an environment, levels), a delayed argument with its result kept, a neutral (a
+   variable or constant with its spine), a sort, a literal. Made once by content, in one
+   thread's arena, for one declaration; nothing outlives the declaration (10% is not worth the
+   proof it would need).
+3. **Lean's functions over values**: `infer`, `whnf_core`, `whnf`, `is_def_eq` and lazy delta
+   in Lean's order with Lean's tables, keyed by value. Where laziness skips a step Lean takes,
+   the step is one that could only raise or fill a table (section 7); under 4.38's rules a
+   table can't change an answer (the argument for `Checker::failed` above), so what is left to
+   cover is exceptions: K1 must raise wherever Lean raises on a term it didn't evaluate. That
+   list is the proof obligation and has to be written before the code.
+4. **K1 accepts or hands over.** A declaration K1 accepts is accepted. Anything else (a
+   failure, a limit, a case K1 doesn't do: inductive blocks, the quotient, literals of bytes)
+   is checked again by K0 from fresh state, and K0's answer is the verdict. So K1 only has to
+   be sound and to accept what is common, and a wrong rejection by K1 costs time, not a
+   verdict.
+5. **Evidence that K1's acceptances are Lean's**: every file of the Arena, the oracle and the
+   710, and all of Init, Std, Lean and Mathlib, checked by both kernels with every
+   declaration's answer compared (K1 accepts implies K0 accepts); the mutator on K1's inputs;
+   then the proofs of section 10 for the value table and the evaluator.
+6. **Order**: the value arena and evaluator with readback, tested against K0's `instantiate`
+   and `whnf` term by term; `is_def_eq` on values; inference in `infer_only` mode, then
+   checking; theorems first (most of Mathlib's time), definitions after.
+
+**Target**: Gruszka's 211 s on this file with per-declaration state, then its wall time by
+the scheduler.
+
+**What K0 still owes meanwhile**: memory (12.9 GB to Gruszka's 3.3 GB: proofs dropped when
+checked, section 14), and 20 s of processor time before the first declaration (hashing and
+scanning the store on every thread).
+
