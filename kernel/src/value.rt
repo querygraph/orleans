@@ -143,10 +143,7 @@ pub struct Values {
     /// The argument that stands for a variable a term doesn't read.
     hole: u32,
     /// `trim`'s last answers, by environment and mask.
-    trim_env: Vec<u32>,
-    trim_mask: Vec<u32>,
-    trim_to: Vec<u32>,
-    trim_age: Vec<u32>,
+    trims: Vec<Trim>,
     age: u32,
     /// How many variables each environment binds.
     env_len: Vec<u32>,
@@ -154,6 +151,15 @@ pub struct Values {
     env_of: Memo,
     spine_of: Memo,
     arg_of: Memo,
+}
+
+/// One answer of `trim`.
+#[derive(Clone, Copy, Drop)]
+struct Trim {
+    env: u32,
+    mask: u32,
+    to: u32,
+    age: u32,
 }
 
 /// Whether environments are cut down to what a term reads.
@@ -208,10 +214,7 @@ impl Values {
             arg_next: Vec::new(),
             val_next: Vec::new(),
             hole: 0,
-            trim_env: Vec::zeroed(1 << TRIM_BITS),
-            trim_mask: Vec::zeroed(1 << TRIM_BITS),
-            trim_to: Vec::zeroed(1 << TRIM_BITS),
-            trim_age: Vec::zeroed(1 << TRIM_BITS),
+            trims: Vec::new(),
             age: 1,
             env_len: Vec::new(),
             env_of: Memo::new(),
@@ -230,6 +233,11 @@ impl Values {
         values.jumps.push(0);
         values.spines.push(Link { arg: NONE, parent: 0 });
         values.hole = values.new_arg(NONE, 0, 0);
+        let mut k = 0;
+        while k < 1 << TRIM_BITS {
+            values.trims.push(Trim { env: 0, mask: 0, to: 0, age: 0 });
+            k += 1;
+        }
         values
     }
 
@@ -419,6 +427,26 @@ impl Values {
     /// `term` in `env`, not evaluated. A term with no loose variable reads no environment, so
     /// it is one argument whatever the environment.
     pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
+        let t = terms.look(store, term);
+        if t.kind == BVAR {
+            // A variable is the argument it is bound to, not a new one to be evaluated.
+            // Not when that one is a function as it stands: K1 unfolds an abbreviation
+            // given a function without comparing arguments (`k1_same_at`), and taking these
+            // for such sent two of `init`'s proofs about `Char.ofOrdinal` past 16 GB.
+            let e = self.nth(env, t.a);
+            if e != 0 {
+                let to = self.envs[e as usize].arg;
+                let a = self.args[to as usize];
+                let plain = if a.value != 0 {
+                    self.vals[(a.value - 1) as usize].kind != V_LAM
+                } else {
+                    a.term != NONE && terms.look(store, a.term).kind != LAM
+                };
+                if plain {
+                    return to;
+                }
+            }
+        }
         let env = self.trim(store, terms, term, env);
         let mut at = self.env_arg[env as usize];
         let mut n = 0;
@@ -478,8 +506,9 @@ impl Values {
             return env;
         }
         let slot = (key(env, mask as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - TRIM_BITS)) as usize;
-        if self.trim_age[slot] == self.age && self.trim_env[slot] == env && self.trim_mask[slot] == mask as u32 {
-            return self.trim_to[slot];
+        let there = self.trims[slot];
+        if there.age == self.age && there.env == env && there.mask == mask as u32 {
+            return there.to;
         }
         // The arguments of the variables it reads, the innermost first.
         let mut picked: [u32; 32] = [0; 32];
@@ -513,10 +542,7 @@ impl Values {
             }
             r
         };
-        self.trim_age[slot] = self.age;
-        self.trim_env[slot] = env;
-        self.trim_mask[slot] = mask as u32;
-        self.trim_to[slot] = r;
+        self.trims[slot] = Trim { env, mask: mask as u32, to: r, age: self.age };
         r
     }
 
