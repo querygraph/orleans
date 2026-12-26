@@ -17,7 +17,12 @@ echo "no verdict"; awk -F'\t' '$4>1 {print "  " $1 "\t" $2 "\tLean " $3}' ../all
 # Every test has a row from the Arena, from Lean and from Orleans, or the comparison is void.
 want=$(cut -f1 ../expected.tsv | sort -u | wc -l); have=$(wc -l < ../all.tsv)
 if [ "$want" != "$have" ]; then echo "FAILED: $want tests, $have compared: a row is missing"; exit 1; fi
-if awk -F'\t' '($3==1 && $4==0) || ($3==0 && $4==1) || $4>2 && $4!=124 {found=1} END {exit !found}' ../all.tsv; then
-    echo "FAILED: a verdict that isn't Lean's, or a crash"; exit 1
+# In bad-prelude/ Lean is no guide: it takes any prelude to be Lean's, and the Arena expects a
+# rejection there. Those are compared with the Arena's expected outcome, the rest with Lean.
+echo "against the Arena, in bad-prelude/: wrong"; awk -F'\t' '$1 ~ /^bad-prelude\// && (($2=="reject" && $4==0) || ($2=="accept" && $4==1)) {print "  " $1}' ../all.tsv
+if awk -F'\t' '$4>2 && $4!=124 {found=1}
+    $1 ~ /^bad-prelude\// { if (($2=="reject" && $4==0) || ($2=="accept" && $4==1)) found=1; next }
+    ($3==1 && $4==0) || ($3==0 && $4==1) {found=1} END {exit !found}' ../all.tsv; then
+    echo "FAILED: a verdict that isn't Lean's (or, in bad-prelude/, the Arena's), or a crash"; exit 1
 fi
-echo "No verdict differs from Lean's on $have tests."
+echo "No verdict differs from Lean's on $have tests (in bad-prelude/, from the Arena's)."

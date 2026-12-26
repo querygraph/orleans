@@ -317,7 +317,7 @@ impl Prints {
         let mut count = 0u64;
         while let Some(n) = work.pop() {
             count += 1;
-            let slot = store.decl_of[n as usize];
+            let slot = if (n as usize) < store.decl_of.len() { store.decl_of[n as usize] } else { 0 };
             if slot == 0 {
                 // A name with no declaration: Lean rejects the file where it is used.
                 sum = sum.wrapping_add(mix(mix(self.seed, 99), self.name(n)));
@@ -361,7 +361,7 @@ pub fn prints(store: &Store) -> Vec<(bool, u64, u64)> {
     let mut k = 0;
     while k < names.len() {
         let name = names[k];
-        if name == NONE || store.decl_of[name as usize] == 0 {
+        if name == NONE || (name as usize) >= store.decl_of.len() || store.decl_of[name as usize] == 0 {
             out.push((false, 0, 0));
         } else {
             out.push((true, a.print(store, name), b.print(store, name)));
@@ -395,6 +395,35 @@ pub fn forged(store: &Store) -> u32 {
         k += 1;
     }
     NONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nat_that_is_an_axiom_is_not_leans() {
+        // A file that declares nothing native has nothing forged.
+        let mut store = Store::new();
+        let Ok(other) = store.name_text(0, b"other") else { panic!() };
+        let Ok(ty) = store.sort(0) else { panic!() };
+        let block = store.block();
+        let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, other, &[], ty, 0, &[], block) else { panic!() };
+        store.freeze();
+        assert!(forged(&store) == NONE);
+        // `axiom Nat : Prop`, as the Arena's `nat-as-axiom-lit` has it.
+        let mut store = Store::new();
+        let Ok(nat) = store.name_text(0, b"Nat") else { panic!() };
+        let Ok(ty) = store.sort(0) else { panic!() };
+        let block = store.block();
+        let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, nat, &[], ty, 0, &[], block) else { panic!() };
+        store.freeze();
+        assert!(forged(&store) == nat);
+        // Two seeds give two different sums, and a fingerprint is the same when taken again.
+        let first = prints(&store);
+        let again = prints(&store);
+        assert!(first[0].0 && first[0].1 != first[0].2 && first[0].1 == again[0].1 && first[0].2 == again[0].2);
+    }
 }
 
 /// Triples: a name's place in `native_names`, and its two fingerprints in one of Lean's own
