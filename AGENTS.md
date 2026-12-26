@@ -80,3 +80,11 @@ A claim that Orleans beats slean needs both run on the same input in the same
 x86-64 Linux container, with slean built `--release` there: `tools/bench.sh`.
 Compare a native macOS slean with a containerised Orleans only as a rough
 guide, and say so.
+
+The VM is shared with other sessions' containers (BLean's `blean-arena` among
+them). Agreed with BLean on 2026-12-26: a timed run, or anything over a minute
+or two threads in `orleans-bench`, `orleans-perf` or rat's container, takes
+the turn first: `mkdir ~/.bench-turn && echo "Orleans, TIME, MINUTES" >
+~/.bench-turn/who` (it fails if another has the turn: wait, and run nothing
+in the containers meanwhile), 15 minutes at most, then `rm -r ~/.bench-turn`.
+Remove only a turn that is yours.

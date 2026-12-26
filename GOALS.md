@@ -746,6 +746,21 @@ row only:
   the experiment's summary; `ORLEANS_K1_FUEL` sets the budget in thousands;
   `ORLEANS_TRACE` lists the declarations K1 gave up after 20 ms.
 
+**The checker's tables start small again too** (`TABLE_SMALL_AGAIN`, 2026-12-26):
+on cedar 48 M of the type cache's lookups were in a table of 65,536 slots or
+more, left large by an earlier declaration. A table with more than 8,192
+slots is replaced by a new one when cleared. Cedar, 8 threads, alternately on
+a loaded machine: 135 s and 115 s of processor time before, 124 s and 95 s
+after; `init`: 55.2 s and 56.0 s, no difference.
+
+**Arena entry, 2026-12-26.** `tools/arena-build.sh` with no variables set
+gets the compiler from the prover archive that Rox publishes
+(`querygraph.github.io/rox`, checked by SHA-256) and Rattle's library from
+`anthropics/rattle` at the commit it was built from, then builds: 19 s from
+a clean copy in the bench container. The entry runs
+`./orleans check "$IN" 8 --lean=format`. Timings on the shared machine are
+taken in turns with BLean (`~/.bench-turn`, see AGENTS.md).
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

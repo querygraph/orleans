@@ -68,6 +68,9 @@ pub const NONE: u32 = 0xffff_ffff;
 /// begins: 28 bytes a term, so 56 MiB and the tables beside.
 const RELEASE_ABOVE: usize = 1 << 21;
 
+/// A table with more slots than this starts small again when it is cleared.
+const TABLE_SMALL_AGAIN: usize = 1 << 13;
+
 pub const NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 /// `lean_nat_size_in_bytes` on x86-64 with GMP, of a number of this many 32-bit limbs with
@@ -144,6 +147,15 @@ impl Table {
     }
 
     fn clear(&mut self) {
+        if self.slots.len() > TABLE_SMALL_AGAIN {
+            // A table that one declaration made large is spread over more memory than the
+            // caches hold, and the declarations after it are mostly small: start again.
+            self.slots = Vec::zeroed(1 << 10);
+            self.used = Vec::new();
+            self.left = Vec::new();
+            self.right = Vec::new();
+            return;
+        }
         let mut k = 0;
         while k < self.used.len() {
             self.slots[self.used[k] as usize] = 0;
