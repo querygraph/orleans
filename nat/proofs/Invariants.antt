@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.orleans_nat.crate.given use cmp-given
+from Rattle.orleans_nat.crate.given use cmp-given, add-given, sub-given, add_at-given, pack-given, mul_school-given, mul_limbs-given, bits-given, shl-given, shr-given, divmod_slow-given, divmod-given, bitwise-given, from_decimal-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -19,4 +19,85 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub cmp {𝓁} : cmp-given {𝓁, _}
 cmp = record {
   loop-k = λ now. (now.k ≤ length now.a.now) × (length now.a.now ≡ length now.b.now);
+}
+
+abbrev pub from_decimal {𝓁} : from_decimal-given {𝓁, _}
+from_decimal = record {
+  loop-k = λ now. ⊤;
+  loop-i = λ now. now.carry < 2 ^ 32;
+}
+
+abbrev pub add {𝓁} : add-given {𝓁, _}
+add = record {
+  loop-k = λ now. (now.k ≤ length now.short.now) × (length now.short.now ≤ length now.long.now) × (length now.v ≡ length now.long.now + 1) × (now.carry < 2);
+  loop-k-2 = λ now. (now.k ≤ length now.long.now) × (length now.v ≡ length now.long.now + 1) × (now.carry < 2);
+}
+
+abbrev pub sub {𝓁} : sub-given {𝓁, _}
+sub = record {
+  loop-k = λ now. (length now.v ≡ length now.a.now) × (now.borrow < 2);
+}
+
+abbrev pub add_at {𝓁} : add_at-given {𝓁, _}
+add_at = record {
+  loop-p = λ now. (now.k ≤ now.p) × (now.carry < 2);
+}
+
+abbrev pub pack {𝓁} : pack-given {𝓁, _}
+pack = record {
+  loop-k = λ now. now.k ≤ length now.a.now;
+}
+
+abbrev pub mul_school {𝓁} : mul_school-given {𝓁, _}
+mul_school = record {
+  loop-i = λ now. length now.wide ≡ length now.long + length now.short;
+  loop-j = λ now. (length now.wide ≡ length now.long + length now.short) × (now.i < length now.short);
+  loop-i-2 = λ now. ⊤;
+}
+
+abbrev pub mul_limbs {𝓁} : mul_limbs-given {𝓁, _}
+mul_limbs = record {
+  loop-i = λ now. length now.v ≡ length now.a.now + length now.b.now;
+  loop-j = λ now. (length now.v ≡ length now.a.now + length now.b.now) × (now.i < length now.a.now) × (now.carry < 2 ^ 32) × (now.x < 2 ^ 32);
+}
+
+abbrev pub bits {𝓁} : bits-given {𝓁, _}
+bits = record {
+  loop-top = λ now. now.n ≤ 32;
+}
+
+abbrev pub shl {𝓁} : shl-given {𝓁, _}
+shl = record {
+  loop-k = λ now. length now.v ≡ now.limbs + length now.a.now + 1;
+  loop-k-else-by-eq0 = λ now. (now.k ≤ length now.a.now) × (length now.v ≡ now.limbs + length now.a.now + 1);
+}
+
+abbrev pub shr {𝓁} : shr-given {𝓁, _}
+shr = record {
+  loop-k = λ now. (now.limbs ≤ now.k) × (now.limbs < length now.a.now) × (length now.v ≡ length now.a.now - now.limbs);
+  loop-k-else-by-eq0 = λ now. (now.limbs ≤ now.k) × (now.k < length now.a.now) × (length now.v ≡ length now.a.now - now.limbs);
+}
+
+abbrev pub divmod_slow {𝓁} : divmod_slow-given {𝓁, _}
+divmod_slow = record {
+  loop-i = λ now. (now.i ≤ length now.a.now * 32) × (length now.q ≡ length now.a.now);
+}
+
+abbrev pub bitwise {𝓁} : bitwise-given {𝓁, _}
+bitwise = record {
+  loop-k = λ now. (length now.v ≡ length now.short.now) × (length now.short.now ≤ length now.long.now);
+  loop-k-then-op-eq1 = λ now. (length now.v ≡ length now.long.now) × (length now.short.now ≤ length now.long.now);
+  loop-k-else-op-eq1 = λ now. (length now.v ≡ length now.long.now) × (length now.short.now ≤ length now.long.now);
+  loop-k-else-op-eq0 = λ now. (length now.v ≡ length now.long.now) × (length now.short.now ≤ length now.long.now);
+}
+
+abbrev pub divmod {𝓁} : divmod-given {𝓁, _}
+divmod = record {
+  loop-n = λ now. now.n ≤ length now.b.now;
+  loop-k = λ now. (now.k ≤ length now.a.now) × (length now.q ≡ length now.a.now) × (0 < now.d);
+  loop-s = λ now. (now.s ≤ 31) × (2 ≤ now.n) × (length now.dv.now ≡ now.n);
+  loop-j = λ now. (2 ≤ now.n) × (now.n ≤ length now.a.now) × (length now.un ≡ length now.a.now + 1) × (length now.vn ≡ now.n) × (length now.q ≡ length now.a.now - now.n + 1) × (0 < now.vtop) × (now.vtop < 2 ^ 32) × (now.base ≡ 2 ^ 32) × (now.mask ≡ 4294967295) × (now.j ≤ length now.a.now - now.n + 1);
+  loop-qhat = λ now. (2 ≤ now.n) × (now.n ≤ length now.a.now) × (length now.un ≡ length now.a.now + 1) × (length now.vn ≡ now.n) × (length now.q ≡ length now.a.now - now.n + 1) × (0 < now.vtop) × (now.vtop < 2 ^ 32) × (now.base ≡ 2 ^ 32) × (now.mask ≡ 4294967295) × (now.j + now.n ≤ length now.a.now) × (now.rhat < 2 ^ 32);
+  loop-i = λ now. (2 ≤ now.n) × (now.n ≤ length now.a.now) × (length now.un ≡ length now.a.now + 1) × (length now.vn ≡ now.n) × (length now.q ≡ length now.a.now - now.n + 1) × (0 < now.vtop) × (now.vtop < 2 ^ 32) × (now.base ≡ 2 ^ 32) × (now.mask ≡ 4294967295) × (now.j + now.n ≤ length now.a.now) × (now.i ≤ now.n) × (now.qhat < 2 ^ 32) × (now.carry < 2 ^ 32) × (now.borrow < 2);
+  loop-i-else-cur-low = λ now. (2 ≤ now.n) × (now.n ≤ length now.a.now) × (length now.un ≡ length now.a.now + 1) × (length now.vn ≡ now.n) × (length now.q ≡ length now.a.now - now.n + 1) × (0 < now.vtop) × (now.vtop < 2 ^ 32) × (now.base ≡ 2 ^ 32) × (now.mask ≡ 4294967295) × (now.j + now.n ≤ length now.a.now) × (now.i ≤ now.n) × (now.c < 2);
 }

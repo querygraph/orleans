@@ -6,6 +6,8 @@
 //! division is Knuth's algorithm D. `mul_limbs` and `divmod_slow` are the plain forms that the
 //! tests hold the fast ones against.
 
+#![targets("x86_64-linux")]
+
 pub fn trim(v: &mut Vec<u32>) {
     while v.len() > 0 && v[v.len() - 1] == 0 {
         v.truncate(v.len() - 1);
@@ -31,12 +33,14 @@ pub fn to_u64(a: &[u32]) -> Option<u64> {
     Some((high << 32) | low)
 }
 
-/// From decimal digits, which the caller has checked to be digits.
+/// From decimal digits. A byte below `0` counts as `0`: the caller has checked that each is a
+/// digit, and nothing here depends on it.
 pub fn from_decimal(digits: &[u8]) -> Vec<u32> {
     let mut v: Vec<u32> = Vec::new();
     let mut k = 0;
     while k < digits.len() {
-        let mut carry = (digits[k] - b'0') as u64;
+        let digit = digits[k];
+        let mut carry = if digit >= b'0' { (digit - b'0') as u64 } else { 0 };
         let mut i = 0;
         while i < v.len() {
             let x = v[i] as u64 * 10 + carry;
@@ -127,16 +131,19 @@ fn part(a: &[u32], from: usize, to: usize) -> Vec<u32> {
     v
 }
 
-/// Adds `x` into `v` from the limb `at` on. `v` has room for the sum.
+/// Adds `x` into `v` from the limb `at` on. `v` has room for the sum: what would go past its
+/// end is left out.
 fn add_at(v: &mut Vec<u32>, x: &[u32], at: usize) {
     let mut carry = 0u64;
     let mut k = 0;
-    while k < x.len() || carry != 0 {
+    let mut p = at;
+    while p < v.len() && (k < x.len() || carry != 0) {
         let y = if k < x.len() { x[k] as u64 } else { 0 };
-        let sum = v[at + k] as u64 + y + carry;
-        v[at + k] = (sum & 0xffff_ffff) as u32;
+        let sum = v[p] as u64 + y + carry;
+        v[p] = (sum & 0xffff_ffff) as u32;
         carry = sum >> 32;
         k += 1;
+        p += 1;
     }
 }
 
@@ -248,13 +255,16 @@ pub fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     v
 }
 
-pub fn bits(a: &[u32]) -> u64 {
+pub fn bits(a: &[u32]) -> u64
+    requires { length a.now < 2 ^ 58 }
+    ensures { result ≤ length a.now * 32 }
+{
     if a.len() == 0 {
         return 0;
     }
     let mut top = a[a.len() - 1];
     let mut n = 0u64;
-    while top != 0 {
+    while top != 0 && n < 32 {
         top = top >> 1;
         n += 1;
     }
@@ -293,12 +303,11 @@ pub fn shl(a: &[u32], count: u64) -> Vec<u32> {
 }
 
 pub fn shr(a: &[u32], count: u64) -> Vec<u32> {
-    let mut v: Vec<u32> = Vec::new();
-    let limbs = count / 32;
-    if limbs >= a.len() as u64 {
-        return v;
+    let whole = count / 32;
+    if whole >= a.len() as u64 {
+        return Vec::new();
     }
-    let limbs = limbs as usize;
+    let limbs = whole as usize;
     let by = (count % 32) as u32;
     let mut v: Vec<u32> = Vec::zeroed(a.len() - limbs);
     let mut k = limbs;
@@ -319,56 +328,80 @@ pub fn shr(a: &[u32], count: u64) -> Vec<u32> {
 }
 
 /// The quotient and the remainder; by zero they are zero and `a`, as `Nat.div` and `Nat.mod`.
+///
+/// Nothing here needs `b` to be without zeros on top: they are left out first. The three
+/// places marked "never" are there for the proof of bounds, which doesn't follow the arithmetic
+/// of the algorithm; the tests against `divmod_slow` are what says that the quotient is right.
 pub fn divmod(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let mut q: Vec<u32> = Vec::new();
     let mut r: Vec<u32> = Vec::new();
-    if b.len() == 0 || cmp(a, b) < 0 {
+    let mut n = b.len();
+    while n > 0 && b[n - 1] == 0 {
+        n -= 1;
+    }
+    let dv = &b[..n];
+    let m = a.len();
+    if n == 0 || m < n || cmp(a, dv) < 0 {
         r.extend_from_slice(a);
         return (q, r);
     }
-    if b.len() == 1 {
-        let d = b[0] as u64;
-        q.resize(a.len(), 0);
+    let mask = 0xffff_ffffu64;
+    if n == 1 {
+        let d = dv[0] as u64;
+        if d == 0 {
+            // Never: the top limb isn't zero.
+            r.extend_from_slice(a);
+            return (q, r);
+        }
+        q.resize(m, 0);
         let mut rem = 0u64;
-        let mut k = a.len();
+        let mut k = m;
         while k > 0 {
             k -= 1;
             let x = (rem << 32) | a[k] as u64;
-            q[k] = (x / d) as u32;
+            q[k] = ((x / d) & mask) as u32;
             rem = x % d;
         }
         trim(&mut q);
         if rem != 0 {
-            r.push(rem as u32);
+            r.push((rem & mask) as u32);
         }
         return (q, r);
     }
     // Knuth's algorithm D (The Art of Computer Programming, 4.3.1), as `divmnu` of Hacker's
     // Delight has it: here `b` has two limbs or more and `a >= b`.
-    let n = b.len();
-    let m = a.len();
     let mut s = 0u64;
-    while (b[n - 1] << s as u32) & 0x8000_0000 == 0 {
+    while s < 31 && (dv[n - 1] << s as u32) & 0x8000_0000 == 0 {
         s += 1;
     }
-    let vn = shl(b, s);
+    let mut vn = shl(dv, s);
+    vn.resize(n, 0);
     let mut un = shl(a, s);
     un.resize(m + 1, 0);
+    let vtop = vn[n - 1] as u64;
+    if vtop == 0 {
+        // Never: it is the top limb, shifted until its top bit is set.
+        r.extend_from_slice(a);
+        return (q, r);
+    }
     q.resize(m - n + 1, 0);
     let base = 1u64 << 32;
-    let mask = 0xffff_ffffu64;
     let mut j = m - n + 1;
     while j > 0 {
         j -= 1;
         let top = ((un[j + n] as u64) << 32) | un[j + n - 1] as u64;
-        let mut qhat = top / vn[n - 1] as u64;
-        let mut rhat = top % vn[n - 1] as u64;
+        let mut qhat = top / vtop;
+        let mut rhat = top % vtop;
         while qhat >= base || qhat * vn[n - 2] as u64 > ((rhat << 32) | un[j + n - 2] as u64) {
             qhat -= 1;
-            rhat += vn[n - 1] as u64;
+            rhat += vtop;
             if rhat >= base {
                 break;
             }
+        }
+        if qhat >= base {
+            // Never: the first estimate is at most `base`, and one was taken from it.
+            qhat = mask;
         }
         // `un[j..j + n + 1] -= qhat * vn`.
         let mut carry = 0u64;
@@ -395,7 +428,7 @@ pub fn divmod(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
         } else {
             // One too many: add the divisor back.
             un[j + n] = ((cur + base - low) & mask) as u32;
-            qhat -= 1;
+            qhat = qhat.wrapping_sub(1);
             let mut c = 0u64;
             i = 0;
             while i < n {
@@ -416,7 +449,9 @@ pub fn divmod(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// The quotient and the remainder a bit at a time: what `divmod` is tested against.
-pub fn divmod_slow(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+pub fn divmod_slow(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>)
+    requires { length a.now < 2 ^ 58 }
+{
     let mut q: Vec<u32> = Vec::new();
     let mut r: Vec<u32> = Vec::new();
     if b.len() == 0 || cmp(a, b) < 0 {

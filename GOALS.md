@@ -575,9 +575,27 @@ tables' lookups 11.8%, then `look`, `make` and the hash: 70% is the cost of
 terms that are substituted and not shared. The diff is in the session's
 scratch files, not in the tree.
 
-**Scutes**: none published yet. `kernel/src/nat.rt` was written by hand where
-G7 asks for `num-bigint` through Rox; it is to become a package of its own
-and be proved, the first scute from Orleans, and Rox's `adc` is still owed.
+**Scutes**: `orleans_nat` (`nat/`) is the first package of Orleans that
+`rat prove` accepts: every index is in bounds and no sum, product, shift or
+cast overflows, for all eighteen functions, with a loop invariant each and no
+goal answered by hand. What is proved is safety, not that a product is the
+product: the tests hold `mul` against `mul_limbs` and `divmod` against
+`divmod_slow`, and a specification over the number a list of limbs stands
+for is the next step. What the proof asked of the code:
+
+- `bits` and `divmod_slow` require fewer than 2^58 limbs, or the bit count
+  doesn't fit 64 bits. The kernel's callers owe that once the kernel is
+  proved; Lean's limit of 128 MiB a numeral gives it.
+- `divmod` strips the divisor's zero limbs itself and has three branches that
+  are never taken (a zero top limb twice, an estimate of the quotient's digit
+  at the base or above), because the bounds don't follow from Knuth's
+  arithmetic without proving it. `add_at` stops at the end of its vector.
+- `from_decimal` takes a byte below `0` as zero.
+
+Speed is as before (`Lean.ndjson`, 16 threads, 71 s of processor time with
+either build). `rat pack` writes the archive; it isn't published: the den
+takes it by a pull request, which waits for a word from the user. Rox's `adc`
+for `num-bigint` is still owed.
 
 ### Next
 

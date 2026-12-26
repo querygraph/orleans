@@ -12,7 +12,8 @@ Rattle.
 
 ## Where things are
 
-- A rat workspace: `term/` (`orleans_term`, the frozen store), `export/`
+- A rat workspace: `term/` (`orleans_term`, the frozen store), `nat/` (`orleans_nat`, big
+  numbers; proved: keep `rat prove -p orleans_nat` passing), `export/`
   (`orleans_export`, the lean4export reader) and `cli/` (`orleans`, the
   program). The kernel will be `kernel/`.
 - References, all under `~/src/lean`: `slean` (upstream `vjeux/slean`, its
@@ -62,7 +63,7 @@ Rattle.
   time.
 - Plain Rattle has no run-time checks for overflow or bounds: each is a proof
   goal. `rat build` and `rat run` compile without proofs; `rat prove` checks
-  them, and today reports open goals for every package. Until a package is
+  them, and today reports open goals for every package but `orleans_nat`. Until a package is
   proved, an index is safe only because the code checked it: keep the
   invariant written beside the type.
 - A struct or enum can't go out of scope without `#[derive(Drop)]`.

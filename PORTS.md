@@ -16,7 +16,7 @@ Orleans differs on purpose, the difference is in the last column.
 | `kernel/src/check.rt` (K0) | `engines/slean-kernel/src/tc.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | Lean v4.37.0 and v4.38.0-rc2 `src/kernel/type_checker.cpp` | Follows Lean's file function by function, substitution and all; the numeral size policy is `nat_bytes` and `check_nat_size` |
 | `kernel/src/inductive.rt` | `engines/slean-kernel/src/inductive*.rs` | `src/kernel/` | Lean `src/kernel/inductive.cpp`, `quot.cpp` | The quotient's comparison with the kernel's four is here for both Leans |
 | `kernel/src/replay.rt` | `ports/slean-kernel-lean` | | Lean `src/Lean/Replay.lean`, and `src/LeanChecker.lean` of v4.37.0 for the quotient's three names and the check after the replay | Plans the whole replay first, then checks on many threads |
-| `kernel/src/nat.rt` | `num-bigint` | | | Written by hand: `num-bigint` doesn't compile with Rox yet (UPSTREAM.md). To be a package of its own |
+| `nat/src/lib.rt` (`orleans_nat`) | `num-bigint` | | | Written by hand: `num-bigint` doesn't compile with Rox yet (UPSTREAM.md). A package of its own, proved free of overflow and of indexes out of bounds (`rat prove -p orleans_nat`) |
 | `kernel/src/level.rt` | `engines/slean-kernel/src/level.rs` | `src/kernel/level.rs` | Lean v4.37.0 `src/kernel/level.cpp` | Follows Lean's file itself, function by function; order of `max` arguments by name as slean (FR106), where Gruszka goes by id and compares completely |
 
 Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), followed at

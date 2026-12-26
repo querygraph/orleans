@@ -77,3 +77,16 @@ makes the first touch a write, which only gives the page.
 
 For Rattle's library: a `Vec::zeroed_owned`, or a note beside `Vec::zeroed` that a table read
 before it is written should be touched by writes first when the program has threads.
+
+## Rattle: what the prover knows of a slice's length (2026-12-25)
+
+Proving `orleans_nat`, the only fact about `a: &[u32]` is `2 * length a < address_space`. Rust
+gives more: the bytes of a slice fit `isize`, so `4 * length a < 2^63` here. Neither is enough
+for `a.len() as u64 * 32`, the bit count of a number, so `bits` has `requires { length a.now <
+2 ^ 58 }`. A fact by the element's size would save a clause in every function that counts bits
+or bytes of a slice.
+
+What worked without help: products of two 32-bit values in 64 bits, `x >> 32` and `x & mask`
+bounds, `x % d < d`, and every goal of eighteen functions once each loop had its invariant.
+The default tactic proved the whole package in 8 s.
+
