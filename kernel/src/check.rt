@@ -12,7 +12,7 @@
 
 use crate::level::{Levels, Stop};
 use crate::nat;
-use crate::term::{Memo, Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};
 
@@ -136,6 +136,7 @@ impl Table {
         if (self.left.len() + 1) * 2 > self.slots.len() {
             let size = self.slots.len() * 2;
             let mut slots: Vec<u32> = Vec::zeroed(size);
+            own_u32(&mut slots);
             self.used.truncate(0);
             let mut k = 0;
             while k < self.left.len() {

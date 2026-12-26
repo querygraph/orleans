@@ -81,6 +81,34 @@ pub struct Memo {
     used: Vec<u32>,
 }
 
+/// Writes to every page of a vector that `Vec::zeroed` made. A large one is fresh from Linux,
+/// and a page of it that is read before it is written is first the shared page of zeros: the
+/// write that follows copies it, and takes the page away from every thread of the process,
+/// which interrupts all of their CPUs. A page that is written first is just given.
+pub fn own_u32(v: &mut Vec<u32>) {
+    let mut k = 0;
+    while k < v.len() {
+        v[k] = 0;
+        k += 1024;
+    }
+}
+
+pub fn own_u64(v: &mut Vec<u64>) {
+    let mut k = 0;
+    while k < v.len() {
+        v[k] = 0;
+        k += 512;
+    }
+}
+
+pub fn own_u16(v: &mut Vec<u16>) {
+    let mut k = 0;
+    while k < v.len() {
+        v[k] = 0;
+        k += 2048;
+    }
+}
+
 fn spread(key: u64) -> usize {
     let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     ((h >> 32) ^ h) as usize
@@ -120,6 +148,8 @@ impl Memo {
             let size = self.keys.len() * 2;
             let mut keys: Vec<u64> = Vec::zeroed(size);
             let mut values: Vec<u32> = Vec::zeroed(size);
+            own_u64(&mut keys);
+            own_u32(&mut values);
             let mask = size - 1;
             let mut k = 0;
             while k < self.used.len() {

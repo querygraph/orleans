@@ -45,7 +45,7 @@ struct Frame {
 
 /// The constants of the terms in `work`, as declarations of the store, each term once for
 /// `stamp`.
-fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) -> u32 {
+fn used(store: &Store, stamp: u16, seen: &mut Vec<u16>, work: &mut Vec<u32>, deps: &mut Vec<u32>) -> u32 {
     let mut count = 0u32;
     while work.len() > 0 {
         let e = work[work.len() - 1];
@@ -215,7 +215,11 @@ fn quick_before(store: &Store, n1: u32, n2: u32) -> bool {
 }
 
 /// `Name.quickCmp` on two declarations' names: the order in which Lean walks a `NameSet`.
-fn before(store: &Store, hashes: &[u64], d1: u32, d2: u32) -> bool {
+fn before(store: &Store, hashes: &[u64], ranked: bool, d1: u32, d2: u32) -> bool {
+    if ranked {
+        // The places in the order, once `plan` has them.
+        return hashes[d1 as usize] < hashes[d2 as usize];
+    }
     let n1 = store.decls[d1 as usize].name;
     let n2 = store.decls[d2 as usize].name;
     let h1 = hashes[n1 as usize];
@@ -224,7 +228,7 @@ fn before(store: &Store, hashes: &[u64], d1: u32, d2: u32) -> bool {
 }
 
 /// Sorts declarations by `before`, and leaves each once.
-fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, spare: &mut Vec<u32>) {
+fn sort_set(store: &Store, hashes: &[u64], ranked: bool, items: &mut Vec<u32>, from: usize, spare: &mut Vec<u32>) {
     let n = items.len() - from;
     if n < 2 {
         return;
@@ -238,7 +242,7 @@ fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, sp
         while i < end {
             let x = items[i];
             let mut j = i;
-            while j > at && before(store, hashes, x, items[j - 1]) {
+            while j > at && before(store, hashes, ranked, x, items[j - 1]) {
                 items[j] = items[j - 1];
                 j -= 1;
             }
@@ -257,7 +261,7 @@ fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, sp
             let mut i = lo;
             let mut j = mid;
             while i < mid && j < hi {
-                if before(store, hashes, items[j], items[i]) {
+                if before(store, hashes, ranked, items[j], items[i]) {
                     spare.push(items[j]);
                     j += 1;
                 } else {
@@ -295,32 +299,38 @@ fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, sp
     items.truncate(kept);
 }
 
-/// What the planner keeps while it walks.
+/// What one thread keeps while it gathers the constants of declarations.
 #[derive(Drop)]
-struct Walk {
-    /// For each declaration: 1 in `remaining`, 2 in `pending`, 0 in neither.
-    todo: Vec<u8>,
-    hashes: Vec<u64>,
-    seen: Vec<u32>,
-    stamp: u32,
+struct Scratch {
+    /// For each term, the stamp of the declaration that saw it last.
+    seen: Vec<u16>,
+    stamp: u16,
     work: Vec<u32>,
-    deps: Vec<u32>,
     spare: Vec<u32>,
-    stack: Vec<Frame>,
 }
 
-/// Adds `getUsedConstantsAsSet` of declaration `d` to `deps` from `from` on, in the order that
-/// Lean walks the set: the constants of its type and value, and by its kind an inductive
-/// type's constructors, a constructor itself or a recursor's `all`.
-fn used_set(store: &Store, w: &mut Walk, d: usize, from: usize) -> u32 {
+/// Adds `getUsedConstantsAsSet` of declaration `d` to `list`, in the order that Lean walks the
+/// set: the constants of its type and value, and by its kind an inductive type's
+/// constructors or a recursor's `all`. A constructor's own name is left out, which `isTodo`
+/// refuses while the constructor is pending.
+fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut Vec<u32>) -> u32 {
+    let from = list.len();
     let decl = store.decls[d];
-    w.work.truncate(0);
-    w.work.push(decl.ty);
+    sc.work.truncate(0);
+    sc.work.push(decl.ty);
     if decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque {
-        w.work.push(decl.value);
+        sc.work.push(decl.value);
     }
-    w.stamp += 1;
-    let weight = used(store, w.stamp, &mut w.seen, &mut w.work, &mut w.deps);
+    if sc.stamp == 0xffff {
+        let mut k = 0;
+        while k < sc.seen.len() {
+            sc.seen[k] = 0;
+            k += 1;
+        }
+        sc.stamp = 0;
+    }
+    sc.stamp += 1;
+    let weight = used(store, sc.stamp, &mut sc.seen, &mut sc.work, list);
     let m = decl.more as usize;
     let (at, n) = if decl.kind == DeclKind::Induct {
         (m + 4 + store.lists[m + 3] as usize + 1, store.lists[m + 4 + store.lists[m + 3] as usize] as usize)
@@ -333,22 +343,138 @@ fn used_set(store: &Store, w: &mut Walk, d: usize, from: usize) -> u32 {
     while k < n {
         let of = store.decl_of[store.lists[at + k] as usize];
         if of != 0 {
-            w.deps.push(of - 1);
+            list.push(of - 1);
         }
         k += 1;
     }
-    sort_set(store, &w.hashes, &mut w.deps, from, &mut w.spare);
+    sort_set(store, ranks, true, list, from, &mut sc.spare);
     weight
 }
 
+/// How many declarations a thread takes at a time.
+const SPAN: usize = 256;
+
+/// The sets of `SPAN` declarations from `from` on: where each one's ends in `list`.
+#[derive(Drop)]
+struct Part {
+    from: usize,
+    ends: Vec<u32>,
+    weights: Vec<u32>,
+    list: Vec<u32>,
+}
+
+fn gather(store: &Store, ranks: &[u64], todo: &[u8], next: &AtomicUsize) -> Vec<Part> {
+    let mut sc = Scratch { seen: Vec::zeroed(store.nodes.len()), stamp: 0, work: Vec::new(), spare: Vec::new() };
+    crate::term::own_u16(&mut sc.seen);
+    let mut parts: Vec<Part> = Vec::new();
+    loop {
+        let from = next.fetch_add(SPAN, Ordering::Relaxed);
+        if from >= store.decls.len() {
+            return parts;
+        }
+        let to = if from + SPAN < store.decls.len() { from + SPAN } else { store.decls.len() };
+        let mut part = Part { from, ends: Vec::new(), weights: Vec::new(), list: Vec::new() };
+        let mut d = from;
+        while d < to {
+            let weight = if todo[d] == 1 { used_set(store, ranks, &mut sc, d, &mut part.list) } else { 0 };
+            part.ends.push(part.list.len() as u32);
+            part.weights.push(weight);
+            d += 1;
+        }
+        parts.push(part);
+    }
+}
+
+/// Every replayed declaration's `getUsedConstantsAsSet`, in Lean's order: declaration `d`'s
+/// is `list[at[d]..at[d + 1]]`.
+#[derive(Drop)]
+struct Uses {
+    at: Vec<u32>,
+    list: Vec<u32>,
+    weights: Vec<u32>,
+}
+
+/// The sets are each declaration's own, so the threads share the work.
+fn uses(store: &Store, ranks: &[u64], todo: &[u8], threads: usize) -> Uses {
+    let next = AtomicUsize::new(0);
+    let mut all: Vec<Vec<Part>> = Vec::new();
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut k = 0;
+        while k < threads {
+            let next = &next;
+            handles.push(scope.spawn(move || gather(store, ranks, todo, next)));
+            k += 1;
+        }
+        for handle in handles {
+            all.push(handle.join());
+        }
+    });
+    let n = store.decls.len();
+    // Which thread's which part starts at `SPAN * k`, both one more than they are.
+    let spans = (n + SPAN - 1) / SPAN;
+    let mut whose: Vec<u32> = Vec::zeroed(2 * spans);
+    let mut total = 0;
+    let mut t = 0;
+    while t < all.len() {
+        let mut k = 0;
+        while k < all[t].len() {
+            whose[2 * (all[t][k].from / SPAN)] = t as u32;
+            whose[2 * (all[t][k].from / SPAN) + 1] = k as u32;
+            total += all[t][k].list.len();
+            k += 1;
+        }
+        t += 1;
+    }
+    let mut out = Uses { at: Vec::with_capacity(n + 1), list: Vec::with_capacity(total), weights: Vec::with_capacity(n) };
+    out.at.push(0);
+    let mut span = 0;
+    while span < spans {
+        let part = &all[whose[2 * span] as usize][whose[2 * span + 1] as usize];
+        let base = out.list.len() as u32;
+        out.list.extend_from_slice(&part.list);
+        let mut k = 0;
+        while k < part.ends.len() {
+            out.at.push(base + part.ends[k]);
+            out.weights.push(part.weights[k]);
+            k += 1;
+        }
+        span += 1;
+    }
+    out
+}
+
+/// What the planner keeps while it walks.
+#[derive(Drop)]
+struct Walk {
+    /// For each declaration: 1 in `remaining`, 2 in `pending`, 0 in neither.
+    todo: Vec<u8>,
+    uses: Uses,
+    /// The sets of the declarations on the stack.
+    deps: Vec<u32>,
+    stack: Vec<Frame>,
+}
+
+/// Adds declaration `d`'s set to `deps`.
+fn add_set(w: &mut Walk, d: usize) -> u32 {
+    let mut k = w.uses.at[d] as usize;
+    let end = w.uses.at[d + 1] as usize;
+    while k < end {
+        let used = w.uses.list[k];
+        w.deps.push(used);
+        k += 1;
+    }
+    w.uses.weights[d]
+}
+
 /// `isTodo`, and then the constants that `replayConstant` replays first.
-fn enter(store: &Store, w: &mut Walk, d: usize) {
+fn enter(w: &mut Walk, d: usize) {
     if w.todo[d] != 1 {
         return;
     }
     w.todo[d] = 2;
     let start = w.deps.len();
-    let weight = used_set(store, w, d, start);
+    let weight = add_set(w, d);
     w.stack.push(Frame { decl: d, base: start, start, end: w.deps.len(), phase: 0, weight });
 }
 
@@ -397,33 +523,42 @@ pub struct Plan {
 /// `Lean.Kernel.Environment.replay`, without the kernel: which record is added when. Lean
 /// walks its sets of names by `Name.quickCmp`, hash first, and so does this: the order decides
 /// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
-pub fn plan(store: &Store) -> Plan {
+pub fn plan(store: &Store, threads: usize) -> Plan {
     let n = store.decls.len();
     let mut pos: Vec<u32> = Vec::new();
     pos.resize(n, NEVER);
-    let mut w = Walk {
-        todo: Vec::zeroed(n),
-        hashes: name_hashes(store),
-        seen: Vec::zeroed(store.nodes.len()),
-        stamp: 0,
-        work: Vec::new(),
-        deps: Vec::new(),
-        spare: Vec::new(),
-        stack: Vec::new(),
-    };
-    let mut roots: Vec<u32> = Vec::new();
+    let mut todo: Vec<u8> = Vec::zeroed(n);
+    let hashes = name_hashes(store);
     let mut d = 0;
     while d < n {
         let decl = store.decls[d];
         let partial = decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0;
         if decl.flags & UNSAFE == 0 && !partial {
-            w.todo[d] = 1;
-            roots.push(d as u32);
+            todo[d] = 1;
         }
         d += 1;
     }
+    // Every declaration's place in Lean's order, once: a set is sorted by the places.
+    let mut every: Vec<u32> = Vec::new();
+    d = 0;
+    while d < n {
+        every.push(d as u32);
+        d += 1;
+    }
     let mut spare: Vec<u32> = Vec::new();
-    sort_set(store, &w.hashes, &mut roots, 0, &mut spare);
+    sort_set(store, &hashes, false, &mut every, 0, &mut spare);
+    let mut ranks: Vec<u64> = Vec::zeroed(n);
+    let mut roots: Vec<u32> = Vec::new();
+    d = 0;
+    while d < every.len() {
+        ranks[every[d] as usize] = d as u64;
+        if todo[every[d] as usize] == 1 {
+            roots.push(every[d]);
+        }
+        d += 1;
+    }
+    let uses = uses(store, &ranks, &todo, threads);
+    let mut w = Walk { todo, uses, deps: Vec::new(), stack: Vec::new() };
     let eq = find_decl(store, &[b"Eq"]);
     // `replayConstant ``String.ofList` and `replayConstant ``Char.ofNat` come first.
     let first = [find_decl(store, &[b"String", b"ofList"]), find_decl(store, &[b"Char", b"ofNat"])];
@@ -438,14 +573,14 @@ pub fn plan(store: &Store) -> Plan {
         if next == 0 {
             continue;
         }
-        enter(store, &mut w, (next - 1) as usize);
+        enter(&mut w, (next - 1) as usize);
         while w.stack.len() > 0 {
             let top = w.stack.len() - 1;
             let frame = w.stack[top];
             if frame.start < frame.end {
                 w.stack[top].start += 1;
                 let next = w.deps[frame.start] as usize;
-                enter(store, &mut w, next);
+                enter(&mut w, next);
                 continue;
             }
             let d = frame.decl;
@@ -479,16 +614,14 @@ pub fn plan(store: &Store) -> Plan {
                             continue;
                         }
                         let o = (of - 1) as usize;
-                        let from = w.deps.len();
-                        weight += used_set(store, &mut w, o, from);
+                        weight += add_set(&mut w, o);
                         let om = store.decls[o].more as usize;
                         let ctors = om + 4 + store.lists[om + 3] as usize;
                         let mut j = 0;
                         while j < store.lists[ctors] as usize {
                             let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
                             if c != 0 {
-                                let from = w.deps.len();
-                                weight += used_set(store, &mut w, (c - 1) as usize, from);
+                                weight += add_set(&mut w, (c - 1) as usize);
                             }
                             j += 1;
                         }
@@ -666,7 +799,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
 pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
     prepare(store)?;
     let store: &Store = store;
-    let plan = plan(store);
+    let plan = plan(store, threads);
     if trace && plan.units.len() < 100 {
         let mut k = 0;
         while k < plan.units.len() {

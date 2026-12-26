@@ -133,6 +133,7 @@ impl Classes {
         if self.grown {
             let size = self.table.len();
             self.table = Vec::zeroed(size);
+            crate::term::own_u32(&mut self.table);
             let mask = size - 1;
             let mut id = 1;
             while id < self.mark {
@@ -162,6 +163,7 @@ impl Classes {
     fn grow(&mut self) {
         let size = self.table.len() * 2;
         let mut table: Vec<u32> = Vec::zeroed(size);
+        crate::term::own_u32(&mut table);
         let mask = size - 1;
         let mut id = 1;
         while id < self.nodes.len() {
