@@ -1,0 +1,709 @@
+//! K1, the closure kernel of DESIGN.md sections 7 and 15. **Experimental**: it runs only when
+//! `Checker::k1` is set, which no release does.
+//!
+//! Today K1 is one fast path of `is_def_eq`, which may only say "equal": the two terms are
+//! read as values (`value::Values`), and K1 looks for them to be equal by identity, by
+//! congruence, by equivalent levels and by unfolding definitions. Nothing is substituted, a
+//! value is made once, and two values of one number are equal with no work, which is the
+//! point. When K1 doesn't find them equal it says nothing, and K0 compares the terms as if
+//! K1 had not run. What K1 doesn't do: projections, recursors, the quotient, literals as
+//! constructors, eta, proof irrelevance.
+//!
+//! Tried first and taken out (GOALS.md): K1 inferring the type of a whole value. The type of
+//! a function was a closure that infers the body again at each argument, so nested functions
+//! applied at once (`have`) were inferred once for each level around them: on the 39,166
+//! values of Init that it accepted, K1 took 6.1 s where K0 takes 2.0 s.
+//!
+//! Why a yes is right is the proof K1 owes (DESIGN.md, section 15, point 3). In short: each
+//! rule of `k1_alike` and `k1_same` is one that Lean's conversion has.
+
+use crate::check::{Checker, Env, NONE};
+use crate::level::Stop;
+use crate::term::{BIGNAT, CONST, LAM, NAT, PI, PROJ, SORT};
+use orleans_term::decl::{HAS_LARGE_ELIM, K};
+use orleans_term::DeclKind;
+use crate::value::{V_LAM, V_NEU, V_PI, V_PROJ, V_TERM};
+use orleans_term::Store;
+
+/// How many steps K1 takes on one declaration before it leaves it to K0.
+const FUEL: u64 = 20_000;
+/// How many steps K0 takes on one question of K1's.
+const ASK: u64 = 5_000;
+/// How deep K1's functions call themselves.
+const DEPTH: u32 = 20_000;
+
+fn key(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+impl Checker {
+    /// Whether K1 finds two terms of K0 equal. `false` says nothing. The terms have no loose
+    /// variable; a free variable of K0 is a thing equal only to itself here, whatever a `let`
+    /// gave it.
+    pub fn k1_terms_same(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> bool {
+        self.k1_fuel = if self.k1_budget != 0 { self.k1_budget } else { FUEL };
+        self.values.steps = 0;
+        self.values.limit = self.k1_fuel * 8;
+        match self.k1_terms(s, env, t, u) {
+            Ok(yes) => yes,
+            Err(_) => false,
+        }
+    }
+
+    fn k1_terms(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let a = self.values.eval(s, &self.terms, t, 0, 0)?;
+        let b = self.values.eval(s, &self.terms, u, 0, 0)?;
+        self.k1_same(s, env, a, b, 0)
+    }
+
+    fn k1_step(&mut self, depth: u32) -> Result<(), Stop> {
+        if self.k1_fuel == 0 || depth > DEPTH {
+            return Err(Stop::Later);
+        }
+        self.k1_fuel -= 1;
+        Ok(())
+    }
+
+    /// The domain of a function type.
+    fn k1_dom(&mut self, s: &Store, w: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.values.look(w);
+        let t = self.look(s, val.a);
+        self.values.eval(s, &self.terms, t.a, val.b, depth + 1)
+    }
+
+    /// The result of a function type at an argument.
+    fn k1_cod(&mut self, s: &Store, w: u32, arg: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.values.look(w);
+        let t = self.look(s, val.a);
+        let inner = self.values.env(val.b, arg);
+        self.values.eval(s, &self.terms, t.b, inner, depth + 1)
+    }
+
+    /// 0 function, 1 function type, 2 sort or literal, 3 variable, 4 projection, 5 recursor,
+    /// 6 constructor, 7 another constant.
+    fn k1_what(&self, s: &Store, env: &Env, v: u32) -> u32 {
+        let val = self.values.look(v);
+        let head = if val.kind == V_NEU { self.values.look(val.a) } else { val };
+        if head.kind == V_LAM {
+            0
+        } else if head.kind == V_PI {
+            1
+        } else if head.kind == V_PROJ {
+            4
+        } else if head.kind == V_TERM {
+            let t = self.look(s, head.a);
+            if t.kind == CONST {
+                match self.find(s, env, t.a) {
+                    Some(d) => {
+                        let kind = self.decl(s, d).kind;
+                        if kind == orleans_term::DeclKind::Rec { 5 } else if kind == orleans_term::DeclKind::Ctor { 6 } else { 7 }
+                    }
+                    None => 7,
+                }
+            } else if t.kind == crate::term::FVAR {
+                3
+            } else {
+                2
+            }
+        } else {
+            3
+        }
+    }
+
+    /// The constant at a value's head, if it is one: its term.
+    fn k1_head_const(&self, s: &Store, v: u32) -> Option<u32> {
+        let val = self.values.look(v);
+        let head = if val.kind == V_NEU { self.values.look(val.a) } else { val };
+        if head.kind == V_TERM && self.look(s, head.a).kind == CONST { Some(head.a) } else { None }
+    }
+
+    /// K0 is asked a question within `ASK` steps: `k1_asked` says whether it ran out, and
+    /// then its answer is none.
+    fn k1_ask(&mut self) -> (u32, bool) {
+        self.k0_limit = ASK;
+        self.k0_ticks = 0;
+        self.k0_out = false;
+        (self.depth, self.eager)
+    }
+
+    fn k1_asked(&mut self, state: (u32, bool)) -> bool {
+        self.k0_limit = 0;
+        self.depth = state.0;
+        self.eager = state.1;
+        let out = self.k0_out;
+        self.k0_out = false;
+        out
+    }
+
+    /// A new variable of a type: a local of K0's, so that a value with it is a term K0 can
+    /// read.
+    fn k1_var(&mut self, s: &Store, dom: u32, depth: u32) -> Result<u32, Stop> {
+        let ty = self.values.readback(s, &mut self.terms, &self.levels, dom, 0, depth + 1)?;
+        let fvar = self.local(s, 0, ty, NONE, 0)?;
+        Ok(self.values.val(V_TERM, fvar, 0))
+    }
+
+    /// The type of a value, a term: K0 infers it of the value read back, without checks,
+    /// which the value's terms have had.
+    fn k1_type(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        if let Some(t) = self.k1_types[0].get(key(v, 0)) {
+            return Ok(if t == NONE { None } else { Some(t) });
+        }
+        let term = self.values.readback(s, &mut self.terms, &self.levels, v, 0, depth + 1)?;
+        let state = self.k1_ask();
+        let r = self.infer_type_core(s, env, term, true);
+        if self.k1_asked(state) {
+            self.k1_types[0].put(key(v, 0), NONE);
+            return Ok(None);
+        }
+        let r = r?;
+        self.k1_types[0].put(key(v, 0), r);
+        Ok(Some(r))
+    }
+
+    /// Proof irrelevance: two proofs of one proposition.
+    fn k1_proofs(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        let Some(tx) = self.k1_type(s, env, x, depth)? else { return Ok(false) };
+        let known = self.k1_types[1].get(key(tx, 0));
+        let prop = match known {
+            Some(p) => p == 1,
+            None => {
+                let state = self.k1_ask();
+                let r = self.is_prop(s, env, tx);
+                if self.k1_asked(state) {
+                    return Ok(false);
+                }
+                let r = r?;
+                self.k1_types[1].put(key(tx, 0), if r { 1 } else { 2 });
+                r
+            }
+        };
+        if !prop {
+            return Ok(false);
+        }
+        let Some(ty) = self.k1_type(s, env, y, depth)? else { return Ok(false) };
+        if tx == ty {
+            return Ok(true);
+        }
+        let a = self.values.eval(s, &self.terms, tx, 0, depth + 1)?;
+        let b = self.values.eval(s, &self.terms, ty, 0, depth + 1)?;
+        self.k1_same(s, env, a, b, depth + 1)
+    }
+
+    /// A value's arguments, the first first.
+    fn k1_args(&self, v: u32) -> Vec<u32> {
+        let mut args: Vec<u32> = Vec::new();
+        let val = self.values.look(v);
+        if val.kind == V_NEU {
+            let mut sp = val.b;
+            while sp != 0 {
+                let (arg, parent) = self.values.spine_at(sp);
+                args.push(arg);
+                sp = parent;
+            }
+            args.reverse();
+        }
+        args
+    }
+
+    fn k1_apply(&mut self, s: &Store, f: u32, args: &[u32], depth: u32) -> Result<u32, Stop> {
+        let mut f = f;
+        let mut i = 0;
+        while i < args.len() {
+            f = self.values.apply(s, &self.terms, f, args[i], depth + 1)?;
+            i += 1;
+        }
+        Ok(f)
+    }
+
+    /// `whnf_core` on a value: projections of constructors and recursors on constructors at
+    /// the head, as far as they go. Each step is a reduction Lean has; where Lean has one that
+    /// isn't here (rule K, eta of a structure, a literal of text), the value stays.
+    fn k1_whnf_core(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let first = self.values.look(v);
+        if first.kind != V_NEU && first.kind != V_PROJ {
+            return Ok(v);
+        }
+        if let Some(w) = self.k1_cores.get(key(v, 0)) {
+            return Ok(w);
+        }
+        let mut w = v;
+        loop {
+            self.k1_step(depth)?;
+            let val = self.values.look(w);
+            if val.kind == V_PROJ {
+                match self.k1_proj(s, env, w, depth)? {
+                    Some(next) => w = next,
+                    None => break,
+                }
+            } else if val.kind == V_NEU {
+                let head = self.values.look(val.a);
+                let next = if head.kind == V_PROJ {
+                    match self.k1_proj(s, env, val.a, depth)? {
+                        Some(f) => {
+                            let args = self.k1_args(w);
+                            Some(self.k1_apply(s, f, &args, depth)?)
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.k1_iota(s, env, w, depth)?
+                };
+                match next {
+                    Some(next) => w = next,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        self.k1_cores.put(key(v, 0), w);
+        Ok(w)
+    }
+
+    /// `whnf` on a value, without the operations on numbers: `whnf_core` and unfolding by
+    /// turns.
+    fn k1_whnf(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        if let Some(w) = self.k1_full.get(key(v, 0)) {
+            return Ok(w);
+        }
+        let mut w = v;
+        loop {
+            w = self.k1_whnf_core(s, env, w, depth + 1)?;
+            match self.k1_unfold(s, env, w, depth + 1)? {
+                Some(next) => w = next,
+                None => break,
+            }
+        }
+        self.k1_full.put(key(v, 0), w);
+        Ok(w)
+    }
+
+    /// A projection of a constructor's application: the field.
+    fn k1_proj(&mut self, s: &Store, env: &Env, pv: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        let val = self.values.look(pv);
+        let t = self.look(s, val.a);
+        let inner = self.k1_whnf(s, env, val.b, depth + 1)?;
+        let Some(c) = self.k1_head_const(s, inner) else { return Ok(None) };
+        let Some(d) = self.find(s, env, self.look(s, c).a) else { return Ok(None) };
+        if self.decl(s, d).kind != DeclKind::Ctor {
+            return Ok(None);
+        }
+        let more = self.decl(s, d).more as usize;
+        if self.word(s, more) != t.a {
+            return Ok(None);
+        }
+        let at = self.word(s, more + 2) as usize + t.b as usize;
+        let args = self.k1_args(inner);
+        if at >= args.len() {
+            return Ok(None);
+        }
+        Ok(Some(self.values.force(s, &self.terms, args[at], depth + 1)?))
+    }
+
+    /// A recursor on a constructor: `inductive_reduce_rec`, without rule K and without eta of
+    /// a structure.
+    fn k1_iota(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        let Some(c) = self.k1_head_const(s, v) else { return Ok(None) };
+        let rec_fn = self.look(s, c);
+        let Some(d) = self.find(s, env, rec_fn.a) else { return Ok(None) };
+        let decl = self.decl(s, d);
+        // With rule K too, when the major premise is a constructor already: the rule itself,
+        // which makes one of any proof, isn't here.
+        if decl.kind != DeclKind::Rec {
+            return Ok(None);
+        }
+        let more = decl.more as usize;
+        let nparams = self.word(s, more) as usize;
+        let first = nparams + self.word(s, more + 2) as usize + self.word(s, more + 3) as usize;
+        let major_idx = first + self.word(s, more + 1) as usize;
+        let induct = self.major_induct(s, d, major_idx);
+        if self.v438 {
+            if self.word(s, more + 5 + self.word(s, more + 4) as usize) == 0 {
+                return Ok(None);
+            }
+            let Some(i) = self.find(s, env, induct) else { return Ok(None) };
+            if self.decl(s, i).kind != DeclKind::Induct || self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
+                return Ok(None);
+            }
+        }
+        let args = self.k1_args(v);
+        if major_idx >= args.len() {
+            return Ok(None);
+        }
+        let mut major = self.values.force(s, &self.terms, args[major_idx], depth + 1)?;
+        if decl.flags & K != 0 {
+            // Rule K: K0's `to_cnstr_when_K` on the major premise as a term.
+            let term = self.values.readback(s, &mut self.terms, &self.levels, major, 0, depth + 1)?;
+            let state = self.k1_ask();
+            let r = self.to_cnstr_when_k(s, env, induct, nparams, term);
+            if !self.k1_asked(state) {
+                let r = r?;
+                if r != term {
+                    major = self.values.eval(s, &self.terms, r, 0, depth + 1)?;
+                }
+            }
+        }
+        let mut major = self.k1_whnf(s, env, major, depth + 1)?;
+        let mv = self.values.look(major);
+        if mv.kind == V_TERM {
+            let kind = self.look(s, mv.a).kind;
+            if kind == NAT || kind == BIGNAT {
+                let ctor = self.nat_lit_to_constructor(s, mv.a)?;
+                major = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+            }
+        }
+        let Some(mc) = self.k1_head_const(s, major) else { return Ok(None) };
+        let ctor_name = self.look(s, mc).a;
+        let rules = more + 5 + self.word(s, more + 4) as usize;
+        let count = self.word(s, rules) as usize;
+        let mut found = 0xffff_ffff_usize;
+        let mut k = 0;
+        while k < count {
+            if self.word(s, rules + 1 + 3 * k) == ctor_name {
+                found = rules + 1 + 3 * k;
+                break;
+            }
+            k += 1;
+        }
+        if found == 0xffff_ffff_usize {
+            return Ok(None);
+        }
+        let nfields = self.word(s, found + 1) as usize;
+        let major_args = self.k1_args(major);
+        if nfields > major_args.len() {
+            return Ok(None);
+        }
+        if self.terms.levels_of(s, rec_fn.b).len() != self.param_count(s, d) {
+            return Ok(None);
+        }
+        let rule = self.word(s, found + 2);
+        if self.v438 {
+            let mut r = rule;
+            let mut k = 0;
+            while k < first + nfields {
+                let lam = self.look(s, r);
+                if lam.kind != LAM {
+                    return Ok(None);
+                }
+                r = lam.b;
+                k += 1;
+            }
+        }
+        let at = decl.params as usize;
+        let n = self.word(s, at) as usize;
+        if at >= s.lists.len() {
+            // A recursor of a block being added: K0's.
+            return Ok(None);
+        }
+        let mut values: Vec<u32> = Vec::new();
+        values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
+        let rhs = self.terms.instantiate_lparams(s, &mut self.levels, rule, &s.lists[at + 1..at + 1 + n], &values)?;
+        let mut f = self.values.eval(s, &self.terms, rhs, 0, depth + 1)?;
+        f = self.k1_apply(s, f, &args[..first], depth)?;
+        f = self.k1_apply(s, f, &major_args[major_args.len() - nfields..], depth)?;
+        f = self.k1_apply(s, f, &args[major_idx + 1..], depth)?;
+        Ok(Some(f))
+    }
+
+    /// The number literal a value is, if it is one: its term.
+    fn k1_nat_lit(&self, s: &Store, v: u32) -> Option<u32> {
+        let val = self.values.look(v);
+        if val.kind != V_TERM {
+            return None;
+        }
+        let kind = self.look(s, val.a).kind;
+        if kind == NAT || kind == BIGNAT { Some(val.a) } else { None }
+    }
+
+    /// `reduce_nat` for one of Lean's operations on two number literals: K0 computes it.
+    fn k1_nat(&mut self, s: &Store, env: &Env, v: u32, c: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        let name = self.look(s, c).a;
+        let mut op = false;
+        let mut k = 0;
+        while k < self.nat_ops.len() {
+            if self.nat_ops[k] == name {
+                op = true;
+                break;
+            }
+            k += 1;
+        }
+        if !op {
+            return Ok(None);
+        }
+        let args = self.k1_args(v);
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let x = self.values.force(s, &self.terms, args[0], depth + 1)?;
+        let x = self.k1_whnf(s, env, x, depth + 1)?;
+        let Some(x) = self.k1_nat_lit(s, x) else { return Ok(None) };
+        let y = self.values.force(s, &self.terms, args[1], depth + 1)?;
+        let y = self.k1_whnf(s, env, y, depth + 1)?;
+        let Some(y) = self.k1_nat_lit(s, y) else { return Ok(None) };
+        let app = self.mk_app(s, c, &[x, y])?;
+        match self.reduce_nat(s, env, app)? {
+            Some(r) => Ok(Some(self.values.eval(s, &self.terms, r, 0, depth + 1)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One unfolding of the definition at a value's head, or under a projection at its head,
+    /// if there is one to unfold.
+    fn k1_unfold(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        let top = self.values.look(v);
+        let head_id = if top.kind == V_NEU { top.a } else { v };
+        let head = self.values.look(head_id);
+        if head.kind == V_PROJ {
+            // The structure a step further, and the projection of that.
+            self.k1_step(depth)?;
+            let Some(inner) = self.k1_unfold(s, env, head.b, depth + 1)? else { return Ok(None) };
+            let p = self.values.val(V_PROJ, head.a, inner);
+            let args = self.k1_args(v);
+            return Ok(Some(self.k1_apply(s, p, &args, depth)?));
+        }
+        let Some(c) = self.k1_head_const(s, v) else { return Ok(None) };
+        if let Some(r) = self.k1_nat(s, env, v, c, depth)? {
+            return Ok(Some(r));
+        }
+        let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
+        self.k1_step(depth)?;
+        let mut f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
+        let val = self.values.look(v);
+        if val.kind == V_NEU {
+            let mut args: Vec<u32> = Vec::new();
+            let mut sp = val.b;
+            while sp != 0 {
+                let (arg, parent) = self.values.spine_at(sp);
+                args.push(arg);
+                sp = parent;
+            }
+            let mut i = args.len();
+            while i > 0 {
+                i -= 1;
+                f = self.values.apply(s, &self.terms, f, args[i], depth + 1)?;
+            }
+        }
+        Ok(Some(f))
+    }
+
+    /// Whether two values are equal by the rules K1 has. `false` is "not found equal".
+    fn k1_same(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
+        if a == b {
+            return Ok(true);
+        }
+        self.k1_step(depth)?;
+        let pair = if a < b { key(a, b) } else { key(b, a) };
+        if self.k1_equal.get(pair).is_some() {
+            return Ok(true);
+        }
+        if self.k1_unequal.get(pair).is_some() {
+            return Ok(false);
+        }
+        let r = self.k1_same_at(s, env, a, b, depth)?;
+        if r {
+            self.k1_equal.put(pair, 1);
+        } else {
+            self.k1_unequal.put(pair, 1);
+        }
+        Ok(r)
+    }
+
+    fn k1_same_at(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
+        let mut first = true;
+        let mut x = a;
+        let mut y = b;
+        loop {
+            x = self.k1_whnf_core(s, env, x, depth)?;
+            y = self.k1_whnf_core(s, env, y, depth)?;
+            if x == y || self.k1_alike(s, env, x, y, depth)? {
+                return Ok(true);
+            }
+            if first {
+                first = false;
+                if self.k1_proofs(s, env, x, y, depth)? {
+                    return Ok(true);
+                }
+            }
+            // Unfold: the one that can be, and of two the one declared later, which is the
+            // one that may be defined by the other.
+            let cx = self.k1_head_const(s, x);
+            let cy = self.k1_head_const(s, y);
+            let ux = match cx {
+                Some(c) => self.unfold_definition_core(s, env, c)?.is_some(),
+                None => false,
+            };
+            let uy = match cy {
+                Some(c) => self.unfold_definition_core(s, env, c)?.is_some(),
+                None => false,
+            };
+            if !ux && !uy {
+                // Diagnosis: what is at the two heads where K1 gives up.
+                let hx = self.k1_what(s, env, x);
+                let hy = self.k1_what(s, env, y);
+                self.k1_why[(hx * 8 + hy) as usize] += 1;
+                return Ok(false);
+            }
+            let mut left = ux;
+            let mut right = uy;
+            if ux && uy {
+                let nx = self.look(s, cx.unwrap_or(0)).a;
+                let ny = self.look(s, cy.unwrap_or(0)).a;
+                if nx != ny {
+                    let dx = self.find(s, env, nx).unwrap_or(0);
+                    let dy = self.find(s, env, ny).unwrap_or(0);
+                    left = dx >= dy;
+                    right = !left;
+                }
+            }
+            if left {
+                match self.k1_unfold(s, env, x, depth)? {
+                    Some(next) => x = next,
+                    None => return Ok(false),
+                }
+            }
+            if right {
+                match self.k1_unfold(s, env, y, depth)? {
+                    Some(next) => y = next,
+                    None => return Ok(false),
+                }
+            }
+        }
+    }
+
+    /// Equal without unfolding at the head: sorts of equivalent levels, constants of one name
+    /// at equivalent levels, terms of one content, binders with equal domains and equal bodies
+    /// at a new variable, a head with its arguments, a projection of one field.
+    fn k1_alike(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        let vx = self.values.look(x);
+        let vy = self.values.look(y);
+        if vx.kind == V_TERM && vy.kind == V_TERM {
+            let tx = self.look(s, vx.a);
+            let ty = self.look(s, vy.a);
+            if tx.kind == SORT && ty.kind == SORT {
+                return self.levels.is_equivalent(s, tx.a, ty.a);
+            }
+            if tx.kind == CONST && ty.kind == CONST {
+                if tx.a != ty.a {
+                    return Ok(false);
+                }
+                let mut lx: Vec<u32> = Vec::new();
+                lx.extend_from_slice(self.terms.levels_of(s, tx.b));
+                let mut ly: Vec<u32> = Vec::new();
+                ly.extend_from_slice(self.terms.levels_of(s, ty.b));
+                if lx.len() != ly.len() {
+                    return Ok(false);
+                }
+                let mut k = 0;
+                while k < lx.len() {
+                    if !self.levels.is_equivalent(s, lx[k], ly[k])? {
+                        return Ok(false);
+                    }
+                    k += 1;
+                }
+                return Ok(true);
+            }
+            if tx.kind == SORT || ty.kind == SORT || tx.kind == CONST || ty.kind == CONST {
+                return Ok(false);
+            }
+            // Literals: one content.
+            return self.equal(s, vx.a, vy.a);
+        }
+        // A number literal against a constructor's application: the literal as `Nat.zero` or
+        // `Nat.succ` of a literal.
+        let lx = self.k1_nat_lit(s, x);
+        let ly = self.k1_nat_lit(s, y);
+        if lx.is_some() != ly.is_some() {
+            let (lit, other) = match lx {
+                Some(l) => (l, y),
+                None => (ly.unwrap_or(0), x),
+            };
+            let Some(oc) = self.k1_head_const(s, other) else { return Ok(false) };
+            let on = self.look(s, oc).a;
+            if on != self.known.nat_succ && on != self.known.nat_zero {
+                return Ok(false);
+            }
+            let ctor = self.nat_lit_to_constructor(s, lit)?;
+            let cv = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+            if self.k1_nat_lit(s, cv).is_some() {
+                return Ok(false);
+            }
+            return self.k1_alike(s, env, cv, other, depth + 1);
+        }
+        let fx = vx.kind == V_PI;
+        let fy = vy.kind == V_PI;
+        if (fx && fy) || (vx.kind == V_LAM && vy.kind == V_LAM) {
+            let dx = self.k1_dom(s, x, depth)?;
+            let dy = self.k1_dom(s, y, depth)?;
+            if !self.k1_same(s, env, dx, dy, depth + 1)? {
+                return Ok(false);
+            }
+            let var = self.k1_var(s, dx, depth)?;
+            let arg = self.values.arg_of_value(var);
+            let (bx, by) = if fx {
+                (self.k1_cod(s, x, arg, depth)?, self.k1_cod(s, y, arg, depth)?)
+            } else {
+                (self.values.apply(s, &self.terms, x, arg, depth + 1)?, self.values.apply(s, &self.terms, y, arg, depth + 1)?)
+            };
+            return self.k1_same(s, env, bx, by, depth + 1);
+        }
+        if (vx.kind == V_LAM) != (vy.kind == V_LAM) {
+            // Eta: a function against what has a function's type, both at a new variable.
+            let (f, other) = if vx.kind == V_LAM { (x, y) } else { (y, x) };
+            let Some(ty) = self.k1_type(s, env, other, depth)? else { return Ok(false) };
+            let state = self.k1_ask();
+            let w = self.whnf(s, env, ty);
+            if self.k1_asked(state) {
+                return Ok(false);
+            }
+            let w = w?;
+            let pi = self.look(s, w);
+            if pi.kind != PI {
+                return Ok(false);
+            }
+            let dom = self.k1_dom(s, f, depth)?;
+            let other_dom = self.values.eval(s, &self.terms, pi.a, 0, depth + 1)?;
+            if !self.k1_same(s, env, dom, other_dom, depth + 1)? {
+                return Ok(false);
+            }
+            let var = self.k1_var(s, dom, depth)?;
+            let arg = self.values.arg_of_value(var);
+            let bf = self.values.apply(s, &self.terms, f, arg, depth + 1)?;
+            let bo = self.values.apply(s, &self.terms, other, arg, depth + 1)?;
+            return self.k1_same(s, env, bf, bo, depth + 1);
+        }
+        if vx.kind == V_NEU && vy.kind == V_NEU {
+            if vx.a != vy.a && !self.k1_alike(s, env, vx.a, vy.a, depth + 1)? {
+                return Ok(false);
+            }
+            let mut sx = vx.b;
+            let mut sy = vy.b;
+            while sx != sy {
+                if sx == 0 || sy == 0 {
+                    return Ok(false);
+                }
+                let (ax, px) = self.values.spine_at(sx);
+                let (ay, py) = self.values.spine_at(sy);
+                if ax != ay {
+                    let fx = self.values.force(s, &self.terms, ax, depth + 1)?;
+                    let fy = self.values.force(s, &self.terms, ay, depth + 1)?;
+                    if !self.k1_same(s, env, fx, fy, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                sx = px;
+                sy = py;
+            }
+            return Ok(true);
+        }
+        if vx.kind == V_PROJ && vy.kind == V_PROJ {
+            let px = self.look(s, vx.a);
+            let py = self.look(s, vy.a);
+            if px.kind != PROJ || py.kind != PROJ || px.a != py.a || px.b != py.b {
+                return Ok(false);
+            }
+            return self.k1_same(s, env, vx.b, vy.b, depth + 1);
+        }
+        Ok(false)
+    }
+}

@@ -572,8 +572,8 @@ because the slow theorems are a fifth of the work and the rest is spread
 thin. Review 2 then showed it accepting a theorem Lean rejects. The profile
 of Mathlib is the lesson kept: `walk` 27.5%, structural equality 12.4%, the
 tables' lookups 11.8%, then `look`, `make` and the hash: 70% is the cost of
-terms that are substituted and not shared. The diff is in the session's
-scratch files, not in the tree.
+terms that are substituted and not shared. The code is kept, unbuilt, in
+`experiments/k1-rescue`.
 
 **Scutes**: `orleans_nat` (`nat/`) is the first package of Orleans that
 `rat prove` accepts: every index is in bounds and no sum, product, shift or

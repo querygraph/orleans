@@ -1,0 +1,552 @@
+diff --git a/cli/src/main.rt b/cli/src/main.rt
+index ad15699..3f8d159 100644
+--- a/cli/src/main.rt
++++ b/cli/src/main.rt
+@@ -63,6 +63,17 @@ fn name_of(store: &Store, id: u32) -> String {
+     out
+ }
+ 
++/// The number a text's digits spell, below a thousand million.
++fn digits(text: &str) -> u64 {
++    let mut n: u64 = 0;
++    for b in text.as_bytes() {
++        if *b >= b'0' && *b <= b'9' && n < 100_000_000 {
++            n = n * 10 + (*b - b'0') as u64;
++        }
++    }
++    n
++}
++
+ fn main() {
+     let mut arguments = env::args().skip(1);
+     let (Some(command), Some(path)) = (arguments.next(), arguments.next()) else {
+@@ -96,8 +107,21 @@ fn main() {
+             std::process::exit(2);
+         }
+         Ok((mut store, info)) if command == "check" => {
++            // ORLEANS_K1=1 tries K1 first, =2 has K0 confirm it; ORLEANS_K1_FUEL is K1's steps
++            // for a pair, in thousands. Experiments: unset, K0 alone.
++            let mut k1: u64 = match env::var("ORLEANS_K1") {
++                Ok(v) => if v == "2" { 2 } else { 1 },
++                Err(_) => 0,
++            };
++            // K1's steps for a pair and K0's before K1 is tried, both in thousands.
++            if let Ok(v) = env::var("ORLEANS_K1_FUEL") {
++                k1 |= (digits(&v) & 0x3fff_ffff) << 2;
++            }
++            if let Ok(v) = env::var("ORLEANS_K0_BUDGET") {
++                k1 |= digits(&v) << 32;
++            }
+             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
+-            match replay(&mut store, info.is_3_2(), env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads) {
++            match replay(&mut store, info.is_3_2(), env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads, k1) {
+                 Ok(Outcome::Accepted) => println!("accepted"),
+                 Ok(Outcome::Rejected(decl, why)) => {
+                     println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);
+diff --git a/kernel/src/check.rt b/kernel/src/check.rt
+index 159fb52..5090131 100644
+--- a/kernel/src/check.rt
++++ b/kernel/src/check.rt
+@@ -12,6 +12,7 @@
+ 
+ use crate::level::{Levels, Stop};
+ use crate::nat;
++use crate::value::Values;
+ use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+ use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
+ use orleans_term::{Decl, DeclKind, Store};
+@@ -371,6 +372,39 @@ pub struct Checker {
+     /// answer. Under Lean 4.38's rules they do: levels are compared completely. Under 4.37's
+     /// they do until `Levels::parted`, and from then on the set is neither read nor added to.
+     failed: Memo,
++    /// K1 (`k1.rt`), experimental: its values for one declaration, what it inferred for a term
++    /// in an environment (not checking, checking), each value's weak-head form, the pairs it
++    /// found equal, and how many steps it may still take.
++    pub values: Values,
++    pub k1_types: Vec<Memo>,
++    pub k1_whnfs: Memo,
++    pub k1_cores: Memo,
++    pub k1_full: Memo,
++    pub k1_equal: Memo,
++    /// Pairs K1 didn't find equal, with fuel left.
++    pub k1_unequal: Memo,
++    pub k1_fuel: u64,
++    /// The steps K1 may take on one pair, if not its own number.
++    pub k1_budget: u64,
++    pub k1_why: Vec<u64>,
++    /// 0: K0 alone. 1: K1 first, and K0 for what K1 doesn't accept.
++    pub k1: u32,
++    /// How many values of declarations K1 accepted, and how many it tried.
++    pub k1_accepted: u64,
++    pub k1_tried: u64,
++    /// Microseconds in K1 on values it accepted, and on the others.
++    pub k1_won: u64,
++    pub k1_lost: u64,
++    /// With `k1 == 2`, K0 checks what K1 accepted as well: its microseconds on those.
++    pub k1_k0: u64,
++    /// How many comparisons of K0 are under way: K1 is tried for the outermost.
++    pub k1_inside: u32,
++    /// K0's steps in a comparison that has a budget, the budget (0 for none), and whether it
++    /// ran out: the error that follows is then no verdict.
++    pub k0_budget: u64,
++    pub k0_ticks: u64,
++    pub k0_limit: u64,
++    pub k0_out: bool,
+     pub locals: Vec<Local>,
+     /// Inside `add_inductive`: what it has declared so far of the block being added.
+     pub extra: Extra,
+@@ -382,10 +416,10 @@ pub struct Checker {
+     /// `m_lparams`.
+     pub params: Vec<u32>,
+     /// `m_eager_reduce`.
+-    eager: bool,
+-    depth: u32,
++    pub eager: bool,
++    pub depth: u32,
+     pub known: Known,
+-    nat_ops: Vec<u32>,
++    pub nat_ops: Vec<u32>,
+     dont_care: u32,
+     /// Say on standard error why a declaration is rejected.
+     pub trace: bool,
+@@ -398,6 +432,19 @@ pub struct Checker {
+     pub missing: bool,
+ }
+ 
++/// The steps K0 takes on a comparison before K1 is tried on it.
++const K0_BUDGET: u64 = 20_000;
++
++fn vec_of_memos(n: usize) -> Vec<Memo> {
++    let mut v = Vec::new();
++    let mut k = 0;
++    while k < n {
++        v.push(Memo::new());
++        k += 1;
++    }
++    v
++}
++
+ const INFER: usize = 0;
+ const INFER_ONLY: usize = 1;
+ const WHNF_CORE: usize = 2;
+@@ -444,6 +491,27 @@ impl Checker {
+             locals: Vec::new(),
+             extra: Extra { decls: Vec::new(), words: Vec::new(), names: 0, of: Memo::new() },
+             failed: Memo::new(),
++            values: Values::new(),
++            k1_types: vec_of_memos(2),
++            k1_whnfs: Memo::new(),
++            k1_cores: Memo::new(),
++            k1_full: Memo::new(),
++            k1_equal: Memo::new(),
++            k1_unequal: Memo::new(),
++            k1_fuel: 0,
++            k1_budget: 0,
++            k1_why: Vec::zeroed(64),
++            k1: 0,
++            k1_accepted: 0,
++            k1_tried: 0,
++            k1_won: 0,
++            k1_lost: 0,
++            k1_k0: 0,
++            k1_inside: 0,
++            k0_budget: K0_BUDGET,
++            k0_ticks: 0,
++            k0_limit: 0,
++            k0_out: false,
+             occ: Memo::new(),
+             seen: Memo::new(),
+             safety: SAFE_MODE,
+@@ -573,6 +641,14 @@ impl Checker {
+     pub fn begin(&mut self, safety: u32) {
+         self.levels.reset();
+         self.terms.reset();
++        self.values.reset();
++        self.k1_types[0].clear();
++        self.k1_types[1].clear();
++        self.k1_whnfs.clear();
++        self.k1_cores.clear();
++        self.k1_full.clear();
++        self.k1_equal.clear();
++        self.k1_unequal.clear();
+         self.renew();
+         self.locals.truncate(0);
+         self.safety = safety;
+@@ -604,6 +680,7 @@ impl Checker {
+             k += 1;
+         }
+         self.eager = false;
++        self.k1_inside = 0;
+     }
+ 
+     fn map_find(&mut self, s: &Store, which: usize, key: u32) -> Result<Option<u32>, Stop> {
+@@ -1002,6 +1079,7 @@ impl Checker {
+ 
+     /// `infer_type_core`.
+     pub fn infer_type_core(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
++        self.k0_tick()?;
+         let t = self.look(s, e);
+         if t.loose > 0 {
+             return Err(Stop::Reject(reject::LOOSE));
+@@ -1156,7 +1234,7 @@ impl Checker {
+     }
+ 
+     /// `nat_lit_to_constructor`.
+-    fn nat_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
++    pub fn nat_lit_to_constructor(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+         let v = self.nat_value(s, e);
+         if v.len() == 0 {
+             return self.const0(s, self.known.nat_zero);
+@@ -1316,7 +1394,7 @@ impl Checker {
+     }
+ 
+     /// `recursor_val::get_major_induct`: the head of the major premise's type.
+-    fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
++    pub fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
+         let mut t = self.decl(s, d).ty;
+         let mut k = 0;
+         while k < major_idx {
+@@ -1328,7 +1406,7 @@ impl Checker {
+     }
+ 
+     /// `to_cnstr_when_K`.
+-    fn to_cnstr_when_k(&mut self, s: &Store, env: &Env, induct: u32, nparams: usize, e: u32) -> Result<u32, Stop> {
++    pub fn to_cnstr_when_k(&mut self, s: &Store, env: &Env, induct: u32, nparams: usize, e: u32) -> Result<u32, Stop> {
+         let ty = self.infer_type_core(s, env, e, true)?;
+         let app_type = self.whnf(s, env, ty)?;
+         let mut args: Vec<u32> = Vec::new();
+@@ -1565,7 +1643,7 @@ impl Checker {
+     }
+ 
+     /// `is_prop`.
+-    fn is_prop(&mut self, s: &Store, env: &Env, e: u32) -> Result<bool, Stop> {
++    pub fn is_prop(&mut self, s: &Store, env: &Env, e: u32) -> Result<bool, Stop> {
+         let ty = self.infer_type_core(s, env, e, true)?;
+         let sort = self.ensure_sort(s, env, ty)?;
+         Ok(self.levels.normalizes_to_zero(s, self.look(s, sort).a))
+@@ -1596,6 +1674,7 @@ impl Checker {
+     /// `whnf_core_cached` of Lean 4.38, where the term after a beta, iota or `let` step gets no
+     /// entry in the table (`update` is false); in Lean 4.37 every term gets one.
+     fn whnf_core_cached(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool, update: bool) -> Result<u32, Stop> {
++        self.k0_tick()?;
+         let t = self.look(s, e);
+         let after = !self.v438;
+         if t.kind == MDATA {
+@@ -1684,7 +1763,7 @@ impl Checker {
+     }
+ 
+     /// `unfold_definition_core`.
+-    fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
++    pub fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+         let t = self.look(s, e);
+         if t.kind != CONST {
+             return Ok(None);
+@@ -1737,7 +1816,7 @@ impl Checker {
+     }
+ 
+     /// `reduce_nat`.
+-    fn reduce_nat(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
++    pub fn reduce_nat(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+         let t = self.look(s, e);
+         if t.kind != APP {
+             return Ok(None);
+@@ -2429,7 +2508,20 @@ impl Checker {
+         Ok(r)
+     }
+ 
++    /// One step of K0 against the budget of a comparison that K1 may take over (`is_def_eq`).
++    fn k0_tick(&mut self) -> Result<(), Stop> {
++        if self.k0_limit != 0 {
++            self.k0_ticks += 1;
++            if self.k0_ticks > self.k0_limit {
++                self.k0_out = true;
++                return Err(Stop::Later);
++            }
++        }
++        Ok(())
++    }
++
+     fn is_def_eq_core_at(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
++        self.k0_tick()?;
+         let r = self.quick_is_def_eq(s, env, t, u)?;
+         if r != UNDEF {
+             return Ok(r == TRUE);
+@@ -2537,7 +2629,76 @@ impl Checker {
+         if before & mode != 0 && (self.v438 || !self.levels.parted) {
+             return Ok(false);
+         }
+-        let r = self.is_def_eq_core(s, env, t, u)?;
++        // K1, when it is on, for a comparison that isn't inside another: K0 first with a budget
++        // of steps, which nearly every comparison stays within; then K1; then K0 without one,
++        // from the tables its first try left, which hold what is true whatever came after.
++        if self.k1 != 0 && self.k1_inside == 0 && t != u {
++            let depth = self.depth;
++            let eager = self.eager;
++            self.k0_limit = self.k0_budget;
++            self.k0_ticks = 0;
++            self.k0_out = false;
++            self.k1_inside += 1;
++            let first = self.is_def_eq_core(s, env, t, u);
++            self.k1_inside -= 1;
++            self.k0_limit = 0;
++            let out = self.k0_out;
++            self.k0_out = false;
++            if !out {
++                let r = first?;
++                if !r && (self.v438 || !self.levels.parted) {
++                    self.failed.put(key, before | mode);
++                }
++                if r && !self.equal(s, t, u)? && !self.pair_find(s, SUCCESS, t, u)? {
++                    self.pair_add(s, SUCCESS, t, u);
++                }
++                return Ok(r);
++            }
++            // A variable's place in `locals` is its number: none is taken back.
++            self.depth = depth;
++            self.eager = eager;
++            self.k1_tried += 1;
++            let started = std::time::Instant::now();
++            // What K1 asks of K0 is K0's alone.
++            self.k1_inside += 1;
++            let yes = self.k1_terms_same(s, env, t, u);
++            self.k1_inside -= 1;
++            self.depth = depth;
++            self.eager = eager;
++            let took = started.elapsed().as_micros() as u64;
++            if yes {
++                self.k1_accepted += 1;
++                self.k1_won += took;
++                if self.k1 == 1 {
++                    return Ok(true);
++                }
++            } else {
++                self.k1_lost += took;
++            }
++            if self.k1 == 2 {
++                // Both: K0 has to find equal what K1 found equal.
++                self.k1_inside += 1;
++                let started = std::time::Instant::now();
++                let r = self.is_def_eq_core(s, env, t, u);
++                self.k1_inside -= 1;
++                let r = r?;
++                if yes {
++                    self.k1_k0 += started.elapsed().as_micros() as u64;
++                    if !r {
++                        eprintln!("k1: equal, and K0 says not: {} and {}", self.show(s, t, 6), self.show(s, u, 6));
++                        return Err(Stop::Later);
++                    }
++                }
++                if !r && (self.v438 || !self.levels.parted) {
++                    self.failed.put(key, before | mode);
++                }
++                return Ok(r);
++            }
++        }
++        self.k1_inside += 1;
++        let r = self.is_def_eq_core(s, env, t, u);
++        self.k1_inside -= 1;
++        let r = r?;
+         if !r && (self.v438 || !self.levels.parted) {
+             self.failed.put(key, before | mode);
+         }
+diff --git a/kernel/src/lib.rt b/kernel/src/lib.rt
+index ad67ea0..579d687 100644
+--- a/kernel/src/lib.rt
++++ b/kernel/src/lib.rt
+@@ -17,6 +17,7 @@ pub mod nat;
+ pub mod replay;
+ pub mod term;
+ pub mod value;
++pub mod k1;
+ 
+ pub use level::{Levels, Stop};
+ pub use replay::{Outcome, replay};
+diff --git a/kernel/src/replay.rt b/kernel/src/replay.rt
+index c76d907..d43240a 100644
+--- a/kernel/src/replay.rt
++++ b/kernel/src/replay.rt
+@@ -593,6 +593,8 @@ pub struct Plan {
+     pub order: Vec<u32>,
+     /// How many of `order` are the heavy ones, taken one at a time.
+     pub heavy: usize,
++    /// `Checker::k1` for every thread.
++    pub k1: u64,
+     pub env: Env,
+     /// A constructor or a recursor that the replay postpones and that no block declares:
+     /// `checkPostponedConstructors` or `checkPostponedRecursors` fails on it at the end.
+@@ -910,7 +912,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool) -> Plan {
+         }
+         k += 1;
+     }
+-    Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom }
++    Plan { units, order, heavy, k1: 0, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom }
+ }
+ 
+ /// What one thread found: the first record, by its place, that isn't accepted, and the first
+@@ -934,10 +936,22 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
+         Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE },
+     };
+     checker.trace = trace;
++    checker.k1 = (plan.k1 & 3) as u32;
++    checker.k1_budget = ((plan.k1 >> 2) & 0x3fff_ffff) * 1000;
++    if plan.k1 >> 32 != 0 {
++        checker.k0_budget = (plan.k1 >> 32) * 1000;
++    }
+     checker.rules(plan.v438);
+     loop {
+         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
+         if from >= plan.order.len() + plan.heavy * (CHUNK - 1) {
++            if slow && plan.k1 != 0 {
++                eprintln!("k1: found equal {} of {} pairs, {} ms in those and {} ms in the others", checker.k1_accepted, checker.k1_tried, checker.k1_won / 1000, checker.k1_lost / 1000);
++                eprintln!("k1 gave up at (fn pi sort var proj rec ctor const) x same: {:?}", &checker.k1_why[0..64]);
++                if plan.k1 & 3 == 2 {
++                    eprintln!("k1: K0 took {} ms on the pairs K1 found equal", checker.k1_k0 / 1000);
++                }
++            }
+             return found;
+         }
+         // The heavy ones go one to a claim: claim `c` below `heavy * CHUNK` is `order[c / CHUNK]`.
+@@ -1008,10 +1022,11 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
+ 
+ /// Replays the file on this many threads. A record is checked in the environment of its place
+ /// in the replay, whatever the other threads have done, so the answer is that of one thread.
+-pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
++pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str, threads: usize, k1: u64) -> Result<Outcome, Stop> {
+     prepare(store)?;
+     let store: &Store = store;
+-    let plan = plan(store, threads, v438);
++    let mut plan = plan(store, threads, v438);
++    plan.k1 = k1;
+     // A thread costs its tables: a small file is done before many have started.
+     let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
+     if trace && plan.units.len() < 100 {
+diff --git a/kernel/src/value.rt b/kernel/src/value.rt
+index 63b5a9f..097a86d 100644
+--- a/kernel/src/value.rt
++++ b/kernel/src/value.rt
+@@ -38,7 +38,12 @@ pub const V_VAR: u32 = 3;
+ pub const V_PROJ: u32 = 4;
+ /// A head applied: `a` the head, `b` its spine.
+ pub const V_NEU: u32 = 5;
+-const KINDS: usize = 6;
++/// A free variable of K1: `a` its number, `b` its type, a value.
++pub const V_FVAR: u32 = 6;
++/// The type of a function: `a` its `LAM` term, `b` its environment. A function type whose
++/// domain is the function's and whose result, at an argument, is the type of the body there.
++pub const V_TLAM: u32 = 7;
++const KINDS: usize = 8;
+ 
+ #[derive(Clone, Copy, Drop)]
+ pub struct Val {
+@@ -49,10 +54,10 @@ pub struct Val {
+ 
+ /// An argument: `term` in `env`, and one more than its value once somebody asked.
+ #[derive(Clone, Copy, Drop)]
+-struct Arg {
+-    term: u32,
+-    env: u32,
+-    value: u32,
++pub struct Arg {
++    pub term: u32,
++    pub env: u32,
++    pub value: u32,
+ }
+ 
+ /// One more variable over `parent`, or one more argument after `parent`.
+@@ -70,6 +75,11 @@ pub struct Values {
+     spines: Vec<Link>,
+     /// Each by content: the two words of a thing to its number.
+     val_of: Vec<Memo>,
++    /// How many free variables were made.
++    fvars: u32,
++    /// Steps of evaluation since somebody set it to 0, and how many there may be.
++    pub steps: u64,
++    pub limit: u64,
+     arg_of: Memo,
+     env_of: Memo,
+     spine_of: Memo,
+@@ -93,6 +103,9 @@ impl Values {
+             envs: Vec::new(),
+             spines: Vec::new(),
+             val_of,
++            fvars: 0,
++            steps: 0,
++            limit: 0xffff_ffff_ffff,
+             arg_of: Memo::new(),
+             env_of: Memo::new(),
+             spine_of: Memo::new(),
+@@ -108,6 +121,7 @@ impl Values {
+         self.args.truncate(0);
+         self.envs.truncate(1);
+         self.spines.truncate(1);
++        self.fvars = 0;
+         let mut k = 0;
+         while k < KINDS {
+             self.val_of[k].clear();
+@@ -126,7 +140,27 @@ impl Values {
+         self.vals[v as usize]
+     }
+ 
+-    fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
++    /// A new free variable of the type `ty`.
++    pub fn fresh(&mut self, ty: u32) -> u32 {
++        self.fvars += 1;
++        self.val(V_FVAR, self.fvars, ty)
++    }
++
++    pub fn arg_at(&self, arg: u32) -> Arg {
++        self.args[arg as usize]
++    }
++
++    /// The argument of an environment's innermost variable, and the environment around it.
++    pub fn env_at(&self, env: u32) -> (u32, u32) {
++        (self.envs[env as usize].arg, self.envs[env as usize].parent)
++    }
++
++    /// The last argument of a spine, and the spine before it.
++    pub fn spine_at(&self, spine: u32) -> (u32, u32) {
++        (self.spines[spine as usize].arg, self.spines[spine as usize].parent)
++    }
++
++    pub fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+         let k = key(a, b);
+         if let Some(v) = self.val_of[kind as usize].get(k) {
+             return v;
+@@ -139,7 +173,7 @@ impl Values {
+ 
+     /// `term` in `env`, not evaluated. A term with no loose variable reads no environment, so
+     /// it is one argument whatever the environment.
+-    fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
++    pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
+         let env = if terms.look(store, term).loose == 0 { 0 } else { env };
+         let k = key(term, env);
+         if let Some(a) = self.arg_of.get(k) {
+@@ -152,7 +186,7 @@ impl Values {
+     }
+ 
+     /// An argument that is a value already.
+-    fn arg_of_value(&mut self, v: u32) -> u32 {
++    pub fn arg_of_value(&mut self, v: u32) -> u32 {
+         let k = key(NONE, v);
+         if let Some(a) = self.arg_of.get(k) {
+             return a;
+@@ -163,7 +197,7 @@ impl Values {
+         a
+     }
+ 
+-    fn env(&mut self, parent: u32, arg: u32) -> u32 {
++    pub fn env(&mut self, parent: u32, arg: u32) -> u32 {
+         let k = key(parent, arg);
+         if let Some(e) = self.env_of.get(k) {
+             return e;
+@@ -220,6 +254,10 @@ impl Values {
+         let mut term = term;
+         let mut env = env;
+         loop {
++            self.steps += 1;
++            if self.steps > self.limit {
++                return Err(Stop::Later);
++            }
+             let t = terms.look(store, term);
+             if t.kind == BVAR {
+                 let mut e = env;
