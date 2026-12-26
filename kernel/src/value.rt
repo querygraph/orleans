@@ -172,7 +172,8 @@ const TRIM_BITS: usize = 12;
 const EXACT: usize = 1 << 18;
 
 /// How many of the things on one environment or spine are in its list.
-const CHAIN: u32 = 8;
+/// Two: with the exact tables behind them, 8 was 5% slower on `init` and 1 was 2% slower; none, 20%.
+const CHAIN: u32 = 2;
 
 const BITS: usize = 16;
 

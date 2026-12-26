@@ -1083,6 +1083,10 @@ it was the interning of spines, values, environments and arguments.
   1.19 with the variable rule, 1.09 with bodies and rules kept, **1.00 to
   1.03** with the small cache. The whole of `init` with K1 first was 1.2
   times K0 alone before the last step (K0 still checks every type).
+- The lists in front of the tables two long, not eight (`CHAIN`): the ratio
+  on `init` 1.02 to **0.97**, and `magma-list-deep-n36` with K1 first 27.3 s
+  to 23.7 s, under K0's 27.4 s for the first time. The bound of exact
+  sharing (2^16, 2^18, 2^20) makes no difference there.
 - Next in that order: memos that outlive a declaration; lambdas against
   the expected type; bodies and rules kept as values; exact interning.
 
