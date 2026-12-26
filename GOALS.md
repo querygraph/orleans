@@ -453,6 +453,39 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
   4.38 flags. On `init`: 33.1 s on 1 thread, 16.9 on 2, 5.5 on 8, 3.9 on 16
   (40 s of processor time), so the threads scale and the kernel itself is
   the gap: `walk` 28%, `look` 12%, `map_find` 8%, `equal_at` 7%, `make` 7%.
+- **Mathlib** (`Mathlib.ndjson`, 6.5 GB, format 3.1, 759,038 declarations),
+  first run: read in 11.5 s and 3.0 GB; **accepted**. On 16 threads of a VM
+  that other containers were using at the same time (about 6.5 cores left):
+  5:19 and 2,027 s of processor time, 20.3 GB. Gruszka on the same file then:
+  1:11, 251 s, 3.1 GB. 439 declarations took over 0.5 s, 1,007 s together.
+  - `susz slice --root NAME` and `susz unpack` cut one declaration with what
+    it needs out of Mathlib, a file every kernel reads (`/work/slices`):
+    `IntermediateField.algHomAdjoinIntegralEquiv_symm_apply_gen` (105 MB,
+    18,862 declarations): Lean 4.37 64 s, Orleans 41 s, slean 25 s, Gruszka
+    2.0 s on one thread.
+  - **Failed comparisons are remembered** (`Checker::failed`): Lean keeps a
+    failure only for two applications of one definition and asks the rest
+    again. By the very two terms, with `m_eager_reduce`, emptied by `renew`;
+    a pair that stopped the check isn't kept. That slice: 31.6 s to 1.9 s on
+    16 threads. Mathlib: 1,492 s of processor time and 12.1 GB, 4:09 on the
+    loaded VM. Two of the 710 files that neither Lean nor Orleans finished
+    in a minute are now rejected in 0.3 s (`bad_m48_pad_env`,
+    `bad_m48_pad_env_reads`). Remembering them by content as well gained
+    nothing more.
+  - `CategoryTheory.instIsIsoIndCoimageImageComparison` (79 MB): Orleans
+    17.9 s, slean 19.0 s, Gruszka 0.34 s; 86 M terms made, `walk` 24%,
+    `map_find` 16%, `equal_at` 11%. Gruszka never substitutes: it evaluates
+    closures whose values are made once each, so equal is the same.
+  - Tried and taken out: **made terms kept once by content** in K0. That
+    declaration made 35 M terms instead of 86 M and took 47 s instead of
+    19 s: every `make` reads a slot of a large table, and what follows is no
+    shorter. Sharing pays where nothing is substituted, which is K1.
+  - Tried, no gain measured: a small table for a traversal's results beside
+    the large one (24 M of Init's 24 M traversals start with one of 16k to
+    256k slots); the hash of a store's term read only when asked for.
+  - Init on one thread: 290 M terms visited by `walk` (202 M by
+    `instantiate` in 16.8 M calls), 239 M terms made, 150 M looked for in the
+    traversal's table and 29 M found.
 - The 4.37 pair is as it was: `Lean.ndjson` accepted, 17 of 19 oracle cases,
   no wrong verdict on the 553 crafted files of format 3.1.
 

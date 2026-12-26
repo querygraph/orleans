@@ -352,6 +352,15 @@ pub struct Checker {
     /// `m_success`, `m_failure`.
     pairs: Vec<Table>,
     pair_hashes: Vec<Vec<u32>>,
+    /// The pairs of terms, each the very term and not one equal to it, that `is_def_eq` found
+    /// not to be equal. Lean keeps no such set (its `m_failure` is for two applications of one
+    /// definition), and asks again: for one theorem of Mathlib, 31 s of asking. The answer for
+    /// a pair is the same each time, since what `is_def_eq` reads besides the two terms is the
+    /// environment, the variables' types, which a variable keeps, and tables that hold
+    /// earlier answers of the same functions, and `m_eager_reduce`, which is kept with the
+    /// pair: 1 for a failure without it, 2 with it. A pair that stopped the check isn't kept,
+    /// and `renew` empties the set, as it must before a term's number is used again.
+    failed: Memo,
     pub locals: Vec<Local>,
     /// Inside `add_inductive`: what it has declared so far of the block being added.
     pub extra: Extra,
@@ -424,6 +433,7 @@ impl Checker {
             pair_hashes,
             locals: Vec::new(),
             extra: Extra { decls: Vec::new(), words: Vec::new(), names: 0, of: Memo::new() },
+            failed: Memo::new(),
             occ: Memo::new(),
             seen: Memo::new(),
             safety: SAFE_MODE,
@@ -577,6 +587,7 @@ impl Checker {
             k += 1;
         }
         k = 0;
+        self.failed.clear();
         while k < 2 {
             self.pairs[k].clear();
             self.pair_hashes[k].truncate(0);
@@ -2507,7 +2518,19 @@ impl Checker {
 
     /// `is_def_eq`.
     pub fn is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
+        let key = if t < u { ((t as u64) << 32) | u as u64 } else { ((u as u64) << 32) | t as u64 };
+        let mode = if self.eager { 2 } else { 1 };
+        let before = match self.failed.get(key) {
+            Some(modes) => modes,
+            None => 0,
+        };
+        if before & mode != 0 {
+            return Ok(false);
+        }
         let r = self.is_def_eq_core(s, env, t, u)?;
+        if !r {
+            self.failed.put(key, before | mode);
+        }
         // `add_equiv`, which adds nothing for a term and itself or for a pair it has: the set
         // has no way to drop a second copy, and a chain of 65,535 `let`s of one type gave it
         // (Nat, Nat) that often, each after all the others.
