@@ -1228,7 +1228,13 @@ shared VM and so to be taken roughly:
 - The file's order and runs of up to 1,024 declarations a thread: a sixth
   fewer steps than single ones in the replay's order. Sessions of 2^18 and
   2^20 values make fewer values and take longer, 2^15 is no better: 2^16.
-- In all, 8 threads: 28.4 s and 3.9 GB, accepted.
+- What K2 copies is paid for in steps (`COPIED`): under 65,536 binders each
+  closure keeps all that it may read, and the Arena's `bvar-index-overflow`
+  took 21.9 s and 8.4 GB within the budget; now 0.25 s and 0.1 GB.
+- In all, `mathlib` with 8 threads, one after the other in a quiet VM: 23.9 s and
+  24.7 s, 176 and 181 s of processor time, 3.9 GB. The merged entry, `c719498`:
+  140.3 s, 957 s, 8.8 GB. With 16 threads 15.3 s, 207 s, 4.2 GB. On the
+  Arena's machine `c719498` took 60.7 s and 402 s; the new one hasn't run there.
 
 **The mutator is turned on the kernel** (`tools/mutate-kernel.py`): it breaks one
 record of a file that Lean accepts, and asks K2 with K0 behind it, K0 alone,

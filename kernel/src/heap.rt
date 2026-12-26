@@ -103,6 +103,8 @@ const DEPTH: u32 = 100_000;
 const ROOM: u32 = 256;
 /// The index starts, and starts again, at this many places.
 const INDEX: usize = 1 << 12;
+/// Two-power of how many values are copied for the price of a step of evaluation.
+const COPIED: u32 = 3;
 /// The index of a session that grew it past this is given back.
 const INDEX_KEPT: usize = 1 << 19;
 
@@ -775,6 +777,9 @@ impl Heap {
                 }
             }
         } else {
+            // All that it may read was kept: under 65,536 binders that is as many for each of
+            // them, and has to be paid for here and in `closure`.
+            self.steps += i as u64 >> COPIED;
             while i > 0 {
                 i -= 1;
                 let v = self.args[at + i];
@@ -1023,6 +1028,7 @@ impl Heap {
             let f = self.eval(s, env, head, depth + 1)?;
             let f = self.unpack(f);
             let first = self.scratch.len();
+            self.steps += (first - from + n) as u64 >> COPIED;
             let mut k = 0;
             while k < n {
                 self.scratch.push(0);
@@ -1121,6 +1127,7 @@ impl Heap {
                 mask &= mask - 1;
             }
         } else {
+            self.steps += t.loose() as u64 >> COPIED;
             let mut i = 0;
             while i < t.loose() as usize {
                 let v = self.env[top - 1 - i];
