@@ -63,3 +63,17 @@ The cast that cuts is `(value & 0xffff_ffff) as u32`. What would have saved two 
 warning from `rat build` when it compiles an unproved narrowing cast whose operand it can't
 bound, or a build that traps on a goal that fails. Both are for rat and Rattle to consider.
 
+
+## Rattle: `Vec::zeroed` and the page of zeros (2026-12-25)
+
+A `Vec::zeroed` above 4 MiB is fresh from Linux and costs nothing until touched. If the first
+touch of a page is a read, Linux maps its shared page of zeros there; the first write then
+copies the page and flushes it from every CPU that runs a thread of the process
+(`do_wp_page`, `ptep_clear_flush`, `smp_call_function_many_cond`). A hash table probes before
+it inserts, so each page of a grown table paid a fault and a round of interrupts: on sixteen
+threads in the VM, 7 s of system time in a 9 s run of Orleans's kernel, and a third of all
+samples under `perf`. Writing one zero to each page first (`orleans_kernel::term::own_u32`)
+makes the first touch a write, which only gives the page.
+
+For Rattle's library: a `Vec::zeroed_owned`, or a note beside `Vec::zeroed` that a table read
+before it is written should be touched by writes first when the program has threads.

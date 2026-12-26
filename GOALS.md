@@ -305,7 +305,29 @@ record and a name number above 32 bits.
     | Gruszka `8600997` | 10.5 s | 1.7 s |
 
     Lean's own checker takes 234 s there. K0 is the literal port, and is not
-    yet as fast as slean: G1 isn't met.
+    yet as fast as slean: G1 isn't met. (Timed at `1dd9512`. Since then the
+    16-thread run went from 8.9 s to 7.9 s, timed alternately against that
+    build while other work loaded the VM; the table awaits a quiet run.)
+  - **710 crafted files** (650 of Gruszka's, 60 of slean's; in the bench
+    container under `/tmp/vec`, with Lean 4.37's verdicts in `lean.txt`):
+    Lean's verdict on 466 (236 accepted, 230 rejected), 242 declined (158 for
+    format 3.2, the rest files that the reader refuses), 2 where Lean and
+    Orleans both pass a minute. **None wrongly accepted, none wrongly
+    rejected.** The files' `good_` and `bad_` are Gruszka's labels, not
+    Lean's verdicts. What the files found:
+    - Lean replays in the order of `Name.hash` (`Name.quickCmp`), and the
+      order decides the verdict: a literal needs `Nat` or `String` in the
+      environment without naming it, so `bad : False := 0` is "unknown
+      constant" only if `bad` comes first. `replay.rt` has Lean's hash
+      (MurmurHash64A, `mixHash`), checked against Lean on eight names, and
+      walks as `Replay.lean` does; in 4.37 a projection's structure counts as
+      a used constant.
+    - After a nested block is restored, Lean checks the nested occurrences
+      and the restored constructors, recursors and rules once more; an
+      ill-typed argument of a nested type is caught only there.
+    - Lean's recursion is deeper than 8 MB of Orleans's frames: each checking
+      thread has a 1 GB stack. Past that Orleans crashes; a limit that
+      declines is still to do.
   - Oracle cases: Lean's verdict on 17 of the 19. The other two are declined:
     `let-name-99` (the reader), and `list-block-indices-12`, where the file
     gives `List` twelve indices. Lean never reads that number and accepts;
@@ -324,6 +346,11 @@ record and a name number above 32 bits.
     replay (`Plan`), so jobs are independent; the 512 largest records go
     first. The store carries the terms' hashes and which terms have two
     parents, filled once (`prepare`).
+  - A page of a large `Vec::zeroed` that is read before it is written is the
+    kernel's shared page of zeros; the write then copies it and interrupts
+    every CPU of the process. Hash tables probe before they insert, so each
+    growth paid it: 7 s of system time on 16 threads, a third of the samples
+    under `perf`. `term::own_u32` and its kin write to each page first.
   - Measured on the way: the tables' hash spread badly (65% of the time in
     one insert; fixed, 84 s to 60 s). Then `look` 19%, `walk` 15%, the
     traversal memo 13%, the tables' lookups 11%.
