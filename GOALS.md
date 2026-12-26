@@ -760,6 +760,15 @@ gets the compiler from the prover archive that Rox publishes
 a clean copy in the bench container. The entry runs
 `./orleans check "$IN" 8 --lean=format`. Timings on the shared machine are
 taken in turns with BLean (`~/.bench-turn`, see AGENTS.md).
+Submitted on 2026-12-26: the repository is public, and
+[leanprover/lean-kernel-arena#602](https://github.com/leanprover/lean-kernel-arena/pull/602)
+adds `checkers/orleans.yaml` at commit `e6590d4`, the language `rattle` and
+a logo. The binary built from a clean clone of that commit accepts
+`Lean438.ndjson` (13.2 s, 1.0 GB, 8 threads, loaded machine) and cedar
+(11.5 s), and passes the 97 cases and the Arena's 505 tests. Not run before
+submitting: `lka.py` itself, and `mathlib` by 4.38, `cslib`, `con-leche`,
+`navier-stokes-euler`, `reachability`. To bump the entry: change `rev` and
+`version` in the yaml on the branch `orleans` of the fork.
 
 ### Next
 
