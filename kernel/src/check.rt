@@ -390,6 +390,9 @@ pub struct Checker {
     pub k1_cores: crate::value::Side,
     /// For a definition by its number: 1 if it isn't a `casesOn` by its value, 2 if it is.
     pub k1_cases: crate::value::Side,
+    /// Lookups in `whnf_core`'s table since the declaration began, and those answered.
+    core_asked: u64,
+    core_found: u64,
     pub k1_full: crate::value::Side,
     pub k1_equal: Memo,
     pub k1_unequal: Memo,
@@ -455,8 +458,9 @@ fn two_memos() -> Vec<Memo> {
     v
 }
 
-/// How many terms a declaration makes before `whnf_core`'s table is for shared terms only.
-const CORE_TABLE_UNTIL: usize = 1 << 20;
+/// How many lookups in `whnf_core`'s table a declaration makes before the table is for shared
+/// terms only, if fewer than one in sixteen were answered.
+const CORE_TABLE_UNTIL: u64 = 1 << 20;
 /// Whether `whnf` takes a `casesOn` at a constructor in one step.
 const CASES_DIRECT: bool = true;
 const INFER: usize = 0;
@@ -507,6 +511,8 @@ impl Checker {
             k1_vtypes: crate::value::Side::new(),
             k1_cores: crate::value::Side::new(),
             k1_cases: crate::value::Side::new(),
+            core_asked: 0,
+            core_found: 0,
             k1_full: crate::value::Side::new(),
             k1_equal: Memo::new(),
             k1_unequal: Memo::new(),
@@ -656,6 +662,8 @@ impl Checker {
 
     /// A new `type_checker`: nothing of the last one is left.
     pub fn begin(&mut self, safety: u32) {
+        self.core_asked = 0;
+        self.core_found = 0;
         self.levels.reset();
         if self.terms.made_count() > RELEASE_ABOVE {
             self.terms.release();
@@ -1723,13 +1731,15 @@ impl Checker {
             return Ok(e);
         }
         self.down()?;
-        // In a declaration that has made very many terms, a long computation, the table
-        // answers one lookup in fifty and is too large for the caches: from there on only a
-        // term that can be come to by two ways is looked up and kept, as Lean keeps a result
-        // of substitution. `reachability`: 24 s to 19 s of processor time.
-        let kept = self.terms.made_count() < CORE_TABLE_UNTIL || self.terms.is_shared(s, e);
+        // In a long computation the table answers one lookup in fifty and is too large for
+        // the caches (`reachability`: 0.3 M of 15.3 M); in a large proof it answers many.
+        // So a declaration whose lookups go unanswered looks up and keeps only a term that
+        // can be come to by two ways, as Lean keeps a result of substitution.
+        let kept = self.core_asked < CORE_TABLE_UNTIL || self.core_found * 16 > self.core_asked || self.terms.is_shared(s, e);
         if kept {
+            self.core_asked += 1;
             if let Some(r) = self.map_find(s, WHNF_CORE, e)? {
+                self.core_found += 1;
                 self.depth -= 1;
                 return Ok(r);
             }

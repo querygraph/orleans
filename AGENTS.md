@@ -76,6 +76,11 @@ Rattle.
 - The VM's transparent huge pages are in `madvise` mode, so Orleans gets none;
   a first touch of memory costs about 0.5 ms a megabyte there.
 
+## Before pushing a change to a reduction rule
+
+Run it on `/work/exports/Mathlib.ndjson` (16 threads, about two minutes, 12 GB) as well as the
+tests: on 2026-12-26 a wrong `casesOn` step passed every test and rejected Mathlib.
+
 ## Measuring
 
 A claim that Orleans beats slean needs both run on the same input in the same

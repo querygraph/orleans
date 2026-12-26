@@ -893,7 +893,9 @@ rules derived for hot definitions fuse several unfoldings. Taken so far:
   unfolding, the recursor's rule and the betas come to. Only for a type
   declared in a sort that is never `Prop`.
 - *K0's `whnf_core` table for shared terms only* once a declaration has
-  made 2^20 terms. Counted: on `reachability` the table answered 0.3 M of
+  made 2^20 lookups in it with fewer than one in sixteen answered. (By the
+  number of terms made, the first rule, Mathlib's heaviest proof took 24%
+  longer and a third more memory: there the table answers.) Counted: on `reachability` the table answered 0.3 M of
   15.3 M lookups. Without it everywhere, `init` and Lean are 5% slower;
   with it everywhere, `reachability` is 25% slower.
 
@@ -906,6 +908,22 @@ doesn't accept. On `grid_reachable._proof_1` K0 now takes 1.4 s and K1
 3.9 s; the others in the Arena take 0.2 to 1.6 s for all four proofs.
 Next from the same source: derived rules, and arguments a body never reads
 left unmade.
+
+**A wrong step, found by Mathlib and not by the tests, 2026-12-26.** The
+first direct `casesOn` (commit `cb89076`, on `main` for twenty minutes)
+took `Nat.recOn` for a `casesOn`: both pass their minor premises as they
+are, and `recOn`'s get the results for the fields too. Mathlib's
+`AnalyticOn.hasFTaylorSeriesUpToOn` was rejected; the 505 Arena tests, the
+97 cases and the oracle all passed. Fixed in `7bfc224`: a minor premise
+passed as it is must be given, by the recursor's rule, the fields alone.
+The Arena entry's pinned revision was never the wrong one. **A change to a
+reduction rule is checked on Mathlib before it is pushed.**
+
+Timed after it, 8 threads unless said, the machine nearly quiet: Mathlib
+(4.37, 16 threads) accepted in **91.3 s**, 1,161 s of processor time,
+12.3 GB (94 to 141 s and 20 GB before); `reachability` 9.5 s;
+`con-leche` 6.7 s; cedar 9.1 s; `Lean438.ndjson` 9.5 s; `Lean.ndjson`
+8.6 s; `init` 4.6 s.
 
 ### Next
 
