@@ -1071,6 +1071,18 @@ it was the interning of spines, values, environments and arguments.
   `Lean438.ndjson` with K1 first, 8 threads: 116 s of processor time to
   104 s, and K0 alone takes 60 s: K0 still checks each type first and does
   over what K1 gives up.
+- **A variable given as an argument is the argument it is bound to**, no
+  new one (not when that is a function as it stands: K1's rule for
+  abbreviations given functions then took two proofs about
+  `Char.ofOrdinal` past 16 GB); **bodies and rules kept as values** for the
+  declaration (`k1_bodies`, `k1_rules`); `trim`'s cache one record a slot
+  and 2^12 slots (2^16 was 6% slower: it doesn't fit the cache). On `init`
+  at the largest budget, by the ratio of K1's time to K0's on the same
+  values within one run, which the shared machine's load doesn't move much:
+  2.04 this morning, 1.35 with environments cut down and exact sharing,
+  1.19 with the variable rule, 1.09 with bodies and rules kept, **1.00 to
+  1.03** with the small cache. The whole of `init` with K1 first was 1.2
+  times K0 alone before the last step (K0 still checks every type).
 - Next in that order: memos that outlive a declaration; lambdas against
   the expected type; bodies and rules kept as values; exact interning.
 

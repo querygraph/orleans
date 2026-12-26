@@ -164,7 +164,7 @@ struct Trim {
 
 /// Whether environments are cut down to what a term reads.
 const TRIM: bool = true;
-const TRIM_BITS: usize = 16;
+const TRIM_BITS: usize = 12;
 /// Up to this many things of a kind are shared exactly, by a table that grows; past it, by
 /// the last one made in each place of a table that doesn't: a table over the caches' size
 /// made the Arena's long computations three times slower, and one that forgets let
