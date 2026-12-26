@@ -714,11 +714,8 @@ impl Checker {
         Ok(r)
     }
 
-    /// `restore_nested`, or `e` itself when the block has nothing nested.
+    /// `restore_nested`.
     fn restore_nested(&mut self, s: &Store, b: &Block, e: u32) -> Result<u32, Stop> {
-        if b.types.len() == b.norig {
-            return Ok(e);
-        }
         let pi = self.look(s, e).kind == PI;
         let mut as_: Vec<u32> = Vec::new();
         let rest = match self.open_params(s, e, b.nparams, true, &mut as_) {
@@ -951,6 +948,7 @@ impl Checker {
         self.mk_rec_infos(s, env, b)?;
         self.declare_recursors(s, env, b)?;
         self.check_recursors(s, env, b)?;
+        self.restore_env(s, env, b)?;
         self.compare(s, b)
     }
 
@@ -1600,9 +1598,182 @@ impl Checker {
         Ok(())
     }
 
-    /// The end of `environment::add_inductive`, where a nested block's constructors and
-    /// recursors are written back over the nested types, and the replay's
-    /// `checkPostponedConstructors` and `checkPostponedRecursors`: the file's are those.
+    /// The end of `environment::add_inductive` for a nested block: the constructors and the
+    /// recursors written back over the nested types are the environment's, in place of what
+    /// was declared with the auxiliary types, and Lean checks them there once more, and the
+    /// nested occurrences that the auxiliary types stood for.
+    fn restore_env(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let nnested = b.types.len() - b.norig;
+        if nnested == 0 {
+            return Ok(());
+        }
+        let mut ctor_tys: Vec<Vec<u32>> = Vec::new();
+        let mut ctor_fields: Vec<Vec<u32>> = Vec::new();
+        let mut i = 0;
+        while i < b.norig {
+            let mut tys: Vec<u32> = Vec::new();
+            let mut fields: Vec<u32> = Vec::new();
+            let mut j = 0;
+            while j < b.ctor_decls[i].len() {
+                let made = self.decl(s, b.ctor_decls[i][j]);
+                fields.push(self.word(s, made.more as usize + 3));
+                tys.push(self.restore_nested(s, b, made.ty)?);
+                j += 1;
+            }
+            ctor_tys.push(tys);
+            ctor_fields.push(fields);
+            i += 1;
+        }
+        let mut rec_tys: Vec<u32> = Vec::new();
+        let mut rec_rules: Vec<Vec<u32>> = Vec::new();
+        let mut nmotives = 0;
+        let mut nminors = 0;
+        i = 0;
+        while i < b.types.len() {
+            let made = self.decl(s, b.rec_decls[i]);
+            let mm = made.more as usize;
+            nmotives = self.word(s, mm + 2);
+            nminors = self.word(s, mm + 3);
+            rec_tys.push(self.restore_nested(s, b, made.ty)?);
+            let rules = mm + 5 + b.types.len();
+            let count = self.word(s, rules) as usize;
+            let mut list: Vec<u32> = Vec::new();
+            let mut j = 0;
+            while j < count {
+                // `restore_constructor_name`: an auxiliary type's constructor is the nested type's.
+                list.push(if i < b.norig { b.types[i].ctor_names[j] } else { self.ctor_at(s, b.types[i].source, j) });
+                list.push(self.word(s, rules + 2 + 3 * j));
+                let rhs = self.word(s, rules + 3 + 3 * j);
+                list.push(self.restore_nested(s, b, rhs)?);
+                j += 1;
+            }
+            rec_rules.push(list);
+            i += 1;
+        }
+        // `new_env`: nothing of the auxiliary declaration is left.
+        self.extra.decls.truncate(0);
+        self.extra.words.truncate(0);
+        self.extra.of.clear();
+        b.rec_params_at = self.words_at(s);
+        self.extra.words.push(b.rec_lparams.len() as u32);
+        self.extra.words.extend_from_slice(&b.rec_lparams);
+        i = 0;
+        while i < b.norig {
+            let more = self.words_at(s);
+            self.extra.words.push(b.nparams as u32);
+            self.extra.words.push(b.nindices[i] as u32);
+            self.extra.words.push(nnested as u32);
+            self.extra.words.push(b.norig as u32);
+            let mut k = 0;
+            while k < b.norig {
+                self.extra.words.push(b.types[k].name);
+                k += 1;
+            }
+            self.extra.words.push(b.types[i].ctor_names.len() as u32);
+            self.extra.words.extend_from_slice(&b.types[i].ctor_names);
+            let decl = Decl {
+                kind: DeclKind::Induct,
+                flags: if b.is_rec { IS_REC } else { 0 },
+                hint: 0,
+                name: b.types[i].name,
+                params: b.params_at,
+                ty: b.types[i].ty,
+                value: 0,
+                more,
+                block: 0,
+            };
+            self.add_decl(s, decl);
+            let mut j = 0;
+            while j < ctor_tys[i].len() {
+                let more = self.words_at(s);
+                self.extra.words.push(b.types[i].name);
+                self.extra.words.push(j as u32);
+                self.extra.words.push(b.nparams as u32);
+                self.extra.words.push(ctor_fields[i][j]);
+                let decl = Decl {
+                    kind: DeclKind::Ctor,
+                    flags: 0,
+                    hint: 0,
+                    name: b.types[i].ctor_names[j],
+                    params: b.params_at,
+                    ty: ctor_tys[i][j],
+                    value: 0,
+                    more,
+                    block: 0,
+                };
+                b.ctor_decls[i][j] = self.add_decl(s, decl);
+                j += 1;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < b.types.len() {
+            let more = self.words_at(s);
+            self.extra.words.push(b.nparams as u32);
+            self.extra.words.push(b.nindices[i] as u32);
+            self.extra.words.push(nmotives);
+            self.extra.words.push(nminors);
+            self.extra.words.push(b.norig as u32);
+            let mut k = 0;
+            while k < b.norig {
+                self.extra.words.push(b.types[k].name);
+                k += 1;
+            }
+            self.extra.words.push((rec_rules[i].len() / 3) as u32);
+            self.extra.words.extend_from_slice(&rec_rules[i]);
+            let decl = Decl {
+                kind: DeclKind::Rec,
+                flags: if b.k_target { K } else { 0 },
+                hint: 0,
+                name: s.decls[b.frecs[i]].name,
+                params: b.rec_params_at,
+                ty: rec_tys[i],
+                value: 0,
+                more,
+                block: 0,
+            };
+            b.rec_decls[i] = self.add_decl(s, decl);
+            i += 1;
+        }
+        // The nested occurrences, over the parameters that `elim_nested` opened.
+        self.renew();
+        i = b.norig;
+        while i < b.types.len() {
+            self.infer_type_core(s, env, b.types[i].nested, false)?;
+            i += 1;
+        }
+        // What `restore_nested` wrote.
+        self.renew();
+        i = 0;
+        while i < b.norig {
+            let mut j = 0;
+            while j < ctor_tys[i].len() {
+                self.infer_type_core(s, env, ctor_tys[i][j], false)?;
+                j += 1;
+            }
+            i += 1;
+        }
+        self.params.truncate(0);
+        self.params.extend_from_slice(&b.rec_lparams);
+        let mut checked = Ok(0);
+        i = 0;
+        while i < b.types.len() && checked.is_ok() {
+            checked = self.infer_type_core(s, env, rec_tys[i], false);
+            let mut j = 0;
+            while 3 * j < rec_rules[i].len() && checked.is_ok() {
+                checked = self.infer_type_core(s, env, rec_rules[i][3 * j + 2], false);
+                j += 1;
+            }
+            i += 1;
+        }
+        self.params.truncate(0);
+        self.params.extend_from_slice(&b.lparams);
+        checked?;
+        Ok(())
+    }
+
+    /// The replay's `checkPostponedConstructors` and `checkPostponedRecursors`: the file's
+    /// constructors and recursors are those that Lean has made.
     fn compare(&mut self, s: &Store, b: &Block) -> Result<(), Stop> {
         let nnested = b.types.len() - b.norig;
         let mut listed = 0usize;
@@ -1622,8 +1793,7 @@ impl Checker {
                 {
                     return Err(Stop::Reject(reject::CTOR_MISMATCH));
                 }
-                let ty = self.restore_nested(s, b, made.ty)?;
-                if !self.equal(s, file.ty, ty)? {
+                if !self.equal(s, file.ty, made.ty)? {
                     return Err(Stop::Reject(reject::CTOR_MISMATCH));
                 }
                 listed += 1;
@@ -1668,7 +1838,7 @@ impl Checker {
                 }
                 k += 1;
             }
-            let ty = self.restore_nested(s, b, made.ty)?;
+            let ty = made.ty;
             if !self.equal(s, file.ty, ty)? {
                 if self.trace {
                     eprintln!("recursor's type, the file's: {}", self.show(s, file.ty, 12));
@@ -1677,7 +1847,7 @@ impl Checker {
                 return no;
             }
             let rules = m + 5 + b.norig;
-            let made_rules = mm + 5 + b.types.len();
+            let made_rules = mm + 5 + b.norig;
             let count = self.word(s, made_rules) as usize;
             if s.lists[rules] as usize != count {
                 return no;
@@ -1686,13 +1856,10 @@ impl Checker {
             while j < count {
                 let rule = rules + 1 + 3 * j;
                 let made_rule = made_rules + 1 + 3 * j;
-                // `restore_constructor_name`: an auxiliary type's constructor is the nested type's.
-                let ctor = if i < b.norig { b.types[i].ctor_names[j] } else { self.ctor_at(s, b.types[i].source, j) };
-                if s.lists[rule] != ctor || s.lists[rule + 1] != self.word(s, made_rule + 1) {
+                if s.lists[rule] != self.word(s, made_rule) || s.lists[rule + 1] != self.word(s, made_rule + 1) {
                     return no;
                 }
                 let rhs = self.word(s, made_rule + 2);
-                let rhs = self.restore_nested(s, b, rhs)?;
                 if !self.equal(s, s.lists[rule + 2], rhs)? {
                     if self.trace {
                         eprintln!("recursor's rule, the file's: {}", self.show(s, s.lists[rule + 2], 12));

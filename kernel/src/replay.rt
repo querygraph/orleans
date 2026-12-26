@@ -2,13 +2,13 @@
 //! constants are replayed before it, whatever the file's order; an unsafe or a partial constant
 //! is never replayed, so a constant that needs one meets an unknown constant.
 //!
-//! Lean walks the constants in the order of their names' hashes. The order decides which error
-//! comes first and never whether there is one, so this goes by the file's order.
+//! Lean walks the constants in the order of their names' hashes, and the order decides what a
+//! declaration finds of what it doesn't name (`Nat` for a literal): `plan` walks as Lean does.
 //!
 //! An inductive block that `inductive` can't check yet (a nested one) is taken as the file has
 //! it, and a file that has one among what is replayed is declined.
 
-use crate::check::{Checker, Env, NEVER, name_text, prepare};
+use crate::check::{reject, Checker, Env, NEVER, name_text, prepare};
 use std::time::Instant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -31,14 +31,20 @@ pub enum Outcome {
 #[derive(Clone, Copy, Drop)]
 struct Frame {
     decl: usize,
-    /// Where its used constants start and end in `deps`.
+    /// Where its part of `deps` starts.
+    base: usize,
+    /// Where the constants that are still to replay before it start and end in `deps`.
     start: usize,
     end: usize,
+    /// 0 while the constants it uses are replayed; for an inductive type and the quotient, 1
+    /// while those that its `match` arm asks for are.
+    phase: u32,
     /// How many terms its types and values have.
     weight: u32,
 }
 
-/// The constants of the terms in `work`, as declarations of the store, each once for `stamp`.
+/// The constants of the terms in `work`, as declarations of the store, each term once for
+/// `stamp`.
 fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, deps: &mut Vec<u32>) -> u32 {
     let mut count = 0u32;
     while work.len() > 0 {
@@ -64,6 +70,11 @@ fn used(store: &Store, stamp: u32, seen: &mut Vec<u32>, work: &mut Vec<u32>, dep
             work.push(node.b);
             work.push(node.c);
         } else if kind == 7 {
+            // `foldConsts` counts a projection's structure as a constant.
+            let of = store.decl_of[node.a as usize];
+            if of != 0 {
+                deps.push(of - 1);
+            }
             work.push(node.c);
         } else if kind == 11 {
             work.push(node.a);
@@ -76,10 +87,10 @@ fn is_plain(kind: DeclKind) -> bool {
     kind == DeclKind::Axiom || kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque
 }
 
-/// The declarations of `d`'s record: itself if it is plain, and otherwise its whole block, which
-/// the reader wrote one after another.
+/// The declarations of `d`'s record: itself if it is plain or the quotient's, and otherwise
+/// its whole block, which the reader wrote one after another.
 fn unit(store: &Store, d: usize) -> (usize, usize) {
-    if is_plain(store.decls[d].kind) {
+    if is_plain(store.decls[d].kind) || store.decls[d].kind == DeclKind::Quot {
         return (d, d + 1);
     }
     let block = store.decls[d].block;
@@ -94,54 +105,274 @@ fn unit(store: &Store, d: usize) -> (usize, usize) {
     (from, to)
 }
 
-/// Takes a unit off `remaining` and pushes it with what it uses: `getUsedConstantsAsSet`, and
-/// for a quotient `Eq`, which Lean replays first.
-fn enter(
-    store: &Store,
-    d: usize,
-    todo: &mut Vec<u8>,
-    seen: &mut Vec<u32>,
-    work: &mut Vec<u32>,
-    deps: &mut Vec<u32>,
-    stack: &mut Vec<Frame>,
-    eq: u32,
-) {
-    let (from, to) = unit(store, d);
-    let start = deps.len();
-    work.truncate(0);
-    let mut k = from;
-    while k < to {
-        todo[k] = 0;
-        let decl = store.decls[k];
-        // A recursor's type and rules are made by Lean from the types and the constructors.
-        if decl.kind != DeclKind::Rec {
-            work.push(decl.ty);
+const M: u64 = 0xc6a4_a793_5bd1_e995;
+
+/// `MurmurHash64A` of Lean's `runtime/hash.cpp`.
+fn murmur(bytes: &[u8], seed: u64) -> u64 {
+    let len = bytes.len();
+    let mut h = seed ^ (len as u64).wrapping_mul(M);
+    let whole = len / 8 * 8;
+    let mut at = 0;
+    while at < whole {
+        let mut k = 0u64;
+        let mut i = 0;
+        while i < 8 {
+            k |= (bytes[at + i] as u64) << (8 * i as u64);
+            i += 1;
         }
-        if decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque {
-            work.push(decl.value);
-        }
-        if decl.kind == DeclKind::Quot && eq != 0 {
-            deps.push(eq - 1);
-        }
-        k += 1;
+        at += 8;
+        k = k.wrapping_mul(M);
+        k ^= k >> 47;
+        k = k.wrapping_mul(M);
+        h ^= k;
+        h = h.wrapping_mul(M);
     }
-    let weight = used(store, from as u32 + 1, seen, work, deps);
-    stack.push(Frame { decl: from, start, end: deps.len(), weight });
+    let rest = len & 7;
+    if rest > 0 {
+        let mut i = rest;
+        while i > 0 {
+            i -= 1;
+            h ^= (bytes[at + i] as u64) << (8 * i as u64);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 47;
+    h = h.wrapping_mul(M);
+    h ^= h >> 47;
+    h
 }
 
-fn find_eq(store: &Store) -> u32 {
+/// `lean_uint64_mix_hash`.
+fn mix_hash(h: u64, k: u64) -> u64 {
+    let mut k = k.wrapping_mul(M);
+    k ^= k >> 47;
+    k ^= M;
+    (h ^ k).wrapping_mul(M)
+}
+
+/// `Name.hash` of every name of the store: a `NameSet` of Lean is walked by it.
+fn name_hashes(store: &Store) -> Vec<u64> {
+    let mut hashes: Vec<u64> = Vec::new();
+    hashes.push(1723);
     let mut k = 1;
     while k < store.names.nodes.len() {
         let node = store.names.nodes[k];
-        if node.pre == 0 && !node.is_number() {
+        let pre = hashes[node.pre as usize];
+        if node.is_number() {
+            hashes.push(mix_hash(pre, node.number()));
+        } else {
             let (start, end) = node.text();
-            if store.text[start..end] == *b"Eq" {
-                return store.decl_of[k];
-            }
+            hashes.push(mix_hash(pre, murmur(&store.text[start..end], 11)));
         }
         k += 1;
     }
-    0
+    hashes
+}
+
+/// `Name.quickCmpAux`: whether the first name is before the second.
+fn quick_before(store: &Store, n1: u32, n2: u32) -> bool {
+    let mut a = n1;
+    let mut b = n2;
+    loop {
+        if a == b || b == 0 {
+            return false;
+        }
+        if a == 0 {
+            return true;
+        }
+        let x = store.names.nodes[a as usize];
+        let y = store.names.nodes[b as usize];
+        if x.is_number() != y.is_number() {
+            return x.is_number();
+        }
+        if x.is_number() {
+            if x.number() != y.number() {
+                return x.number() < y.number();
+            }
+        } else {
+            let (xs, xe) = x.text();
+            let (ys, ye) = y.text();
+            let mut i = 0;
+            loop {
+                if xs + i == xe || ys + i == ye {
+                    if xe - xs != ye - ys {
+                        return xe - xs < ye - ys;
+                    }
+                    break;
+                }
+                if store.text[xs + i] != store.text[ys + i] {
+                    return store.text[xs + i] < store.text[ys + i];
+                }
+                i += 1;
+            }
+        }
+        a = x.pre;
+        b = y.pre;
+    }
+}
+
+/// `Name.quickCmp` on two declarations' names: the order in which Lean walks a `NameSet`.
+fn before(store: &Store, hashes: &[u64], d1: u32, d2: u32) -> bool {
+    let n1 = store.decls[d1 as usize].name;
+    let n2 = store.decls[d2 as usize].name;
+    let h1 = hashes[n1 as usize];
+    let h2 = hashes[n2 as usize];
+    if h1 != h2 { h1 < h2 } else { quick_before(store, n1, n2) }
+}
+
+/// Sorts declarations by `before`, and leaves each once.
+fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, spare: &mut Vec<u32>) {
+    let n = items.len() - from;
+    if n < 2 {
+        return;
+    }
+    // Short runs by insertion, then merges.
+    let run = 8;
+    let mut at = from;
+    while at < items.len() {
+        let end = if at + run < items.len() { at + run } else { items.len() };
+        let mut i = at + 1;
+        while i < end {
+            let x = items[i];
+            let mut j = i;
+            while j > at && before(store, hashes, x, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = x;
+            i += 1;
+        }
+        at = end;
+    }
+    let mut width = run;
+    while width < n {
+        spare.truncate(0);
+        let mut lo = from;
+        while lo < items.len() {
+            let mid = if lo + width < items.len() { lo + width } else { items.len() };
+            let hi = if mid + width < items.len() { mid + width } else { items.len() };
+            let mut i = lo;
+            let mut j = mid;
+            while i < mid && j < hi {
+                if before(store, hashes, items[j], items[i]) {
+                    spare.push(items[j]);
+                    j += 1;
+                } else {
+                    spare.push(items[i]);
+                    i += 1;
+                }
+            }
+            while i < mid {
+                spare.push(items[i]);
+                i += 1;
+            }
+            while j < hi {
+                spare.push(items[j]);
+                j += 1;
+            }
+            lo = hi;
+        }
+        let mut k = 0;
+        while k < n {
+            items[from + k] = spare[k];
+            k += 1;
+        }
+        width *= 2;
+    }
+    // One of each.
+    let mut kept = from + 1;
+    let mut k = from + 1;
+    while k < items.len() {
+        if items[k] != items[kept - 1] {
+            items[kept] = items[k];
+            kept += 1;
+        }
+        k += 1;
+    }
+    items.truncate(kept);
+}
+
+/// What the planner keeps while it walks.
+#[derive(Drop)]
+struct Walk {
+    /// For each declaration: 1 in `remaining`, 2 in `pending`, 0 in neither.
+    todo: Vec<u8>,
+    hashes: Vec<u64>,
+    seen: Vec<u32>,
+    stamp: u32,
+    work: Vec<u32>,
+    deps: Vec<u32>,
+    spare: Vec<u32>,
+    stack: Vec<Frame>,
+}
+
+/// Adds `getUsedConstantsAsSet` of declaration `d` to `deps` from `from` on, in the order that
+/// Lean walks the set: the constants of its type and value, and by its kind an inductive
+/// type's constructors, a constructor itself or a recursor's `all`.
+fn used_set(store: &Store, w: &mut Walk, d: usize, from: usize) -> u32 {
+    let decl = store.decls[d];
+    w.work.truncate(0);
+    w.work.push(decl.ty);
+    if decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque {
+        w.work.push(decl.value);
+    }
+    w.stamp += 1;
+    let weight = used(store, w.stamp, &mut w.seen, &mut w.work, &mut w.deps);
+    let m = decl.more as usize;
+    let (at, n) = if decl.kind == DeclKind::Induct {
+        (m + 4 + store.lists[m + 3] as usize + 1, store.lists[m + 4 + store.lists[m + 3] as usize] as usize)
+    } else if decl.kind == DeclKind::Rec {
+        (m + 5, store.lists[m + 4] as usize)
+    } else {
+        (0, 0)
+    };
+    let mut k = 0;
+    while k < n {
+        let of = store.decl_of[store.lists[at + k] as usize];
+        if of != 0 {
+            w.deps.push(of - 1);
+        }
+        k += 1;
+    }
+    sort_set(store, &w.hashes, &mut w.deps, from, &mut w.spare);
+    weight
+}
+
+/// `isTodo`, and then the constants that `replayConstant` replays first.
+fn enter(store: &Store, w: &mut Walk, d: usize) {
+    if w.todo[d] != 1 {
+        return;
+    }
+    w.todo[d] = 2;
+    let start = w.deps.len();
+    let weight = used_set(store, w, d, start);
+    w.stack.push(Frame { decl: d, base: start, start, end: w.deps.len(), phase: 0, weight });
+}
+
+fn find_decl(store: &Store, parts: &[&[u8]]) -> u32 {
+    let mut pre = 0u32;
+    let mut p = 0;
+    while p < parts.len() {
+        let mut found = 0u32;
+        let mut k = 1;
+        while k < store.names.nodes.len() {
+            let node = store.names.nodes[k];
+            if node.pre == pre && !node.is_number() {
+                let (start, end) = node.text();
+                if store.text[start..end] == *parts[p] {
+                    found = k as u32;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if found == 0 {
+            return 0;
+        }
+        pre = found;
+        p += 1;
+    }
+    store.decl_of[pre as usize]
 }
 
 /// The order of the replay: the first declaration of each record in it, and where each
@@ -155,65 +386,145 @@ pub struct Plan {
     /// How many of `order` are the heavy ones, taken one at a time.
     pub heavy: usize,
     pub env: Env,
+    /// A constructor or a recursor that the replay postpones and that no block declares:
+    /// `checkPostponedConstructors` or `checkPostponedRecursors` fails on it at the end.
+    pub orphan: usize,
 }
 
+/// `Lean.Kernel.Environment.replay`, without the kernel: which record is added when. Lean
+/// walks its sets of names by `Name.quickCmp`, hash first, and so does this: the order decides
+/// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
 pub fn plan(store: &Store) -> Plan {
     let n = store.decls.len();
-    // `remaining`.
-    let mut todo: Vec<u8> = Vec::zeroed(n);
     let mut pos: Vec<u32> = Vec::new();
     pos.resize(n, NEVER);
+    let mut w = Walk {
+        todo: Vec::zeroed(n),
+        hashes: name_hashes(store),
+        seen: Vec::zeroed(store.nodes.len()),
+        stamp: 0,
+        work: Vec::new(),
+        deps: Vec::new(),
+        spare: Vec::new(),
+        stack: Vec::new(),
+    };
+    let mut roots: Vec<u32> = Vec::new();
     let mut d = 0;
     while d < n {
         let decl = store.decls[d];
         let partial = decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0;
         if decl.flags & UNSAFE == 0 && !partial {
-            todo[d] = 1;
+            w.todo[d] = 1;
+            roots.push(d as u32);
         }
         d += 1;
     }
-    let eq = find_eq(store);
-    let mut seen: Vec<u32> = Vec::zeroed(store.nodes.len());
-    let mut work: Vec<u32> = Vec::new();
-    let mut deps: Vec<u32> = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut spare: Vec<u32> = Vec::new();
+    sort_set(store, &w.hashes, &mut roots, 0, &mut spare);
+    let eq = find_decl(store, &[b"Eq"]);
+    // `replayConstant ``String.ofList` and `replayConstant ``Char.ofNat` come first.
+    let first = [find_decl(store, &[b"String", b"ofList"]), find_decl(store, &[b"Char", b"ofNat"])];
+    let mut postponed: Vec<u32> = Vec::new();
     let mut units: Vec<u32> = Vec::new();
     let mut weights: Vec<u32> = Vec::new();
     let mut quot = NEVER;
     let mut root = 0;
-    while root < n {
-        if todo[root] != 0 {
-            enter(store, root, &mut todo, &mut seen, &mut work, &mut deps, &mut stack, eq);
+    while root < roots.len() + 2 {
+        let next = if root < 2 { first[root] } else { roots[root - 2] + 1 };
+        root += 1;
+        if next == 0 {
+            continue;
         }
-        while stack.len() > 0 {
-            let top = stack.len() - 1;
-            let frame = stack[top];
+        enter(store, &mut w, (next - 1) as usize);
+        while w.stack.len() > 0 {
+            let top = w.stack.len() - 1;
+            let frame = w.stack[top];
             if frame.start < frame.end {
-                stack[top].start += 1;
-                let next = deps[frame.start] as usize;
-                if todo[next] != 0 {
-                    enter(store, next, &mut todo, &mut seen, &mut work, &mut deps, &mut stack, eq);
-                }
+                w.stack[top].start += 1;
+                let next = w.deps[frame.start] as usize;
+                enter(store, &mut w, next);
                 continue;
             }
-            stack.truncate(top);
-            if top == 0 {
-                deps.truncate(0);
+            let d = frame.decl;
+            let kind = store.decls[d].kind;
+            w.deps.truncate(frame.base);
+            if frame.phase == 0 && w.todo[d] == 2 && (kind == DeclKind::Induct || kind == DeclKind::Quot) {
+                // The `match` arm: an inductive type's whole `all`, with each type's and each
+                // constructor's constants replayed, or `Eq` for the quotient.
+                let start = w.deps.len();
+                let mut weight = frame.weight;
+                if kind == DeclKind::Quot {
+                    if eq != 0 {
+                        w.deps.push(eq - 1);
+                    }
+                } else {
+                    let m = store.decls[d].more as usize;
+                    let count = store.lists[m + 3] as usize;
+                    let mut i = 0;
+                    while i < count {
+                        let of = store.decl_of[store.lists[m + 4 + i] as usize];
+                        if of != 0 {
+                            w.todo[(of - 1) as usize] = 0;
+                        }
+                        i += 1;
+                    }
+                    i = 0;
+                    while i < count {
+                        let of = store.decl_of[store.lists[m + 4 + i] as usize];
+                        i += 1;
+                        if of == 0 || store.decls[(of - 1) as usize].kind != DeclKind::Induct {
+                            continue;
+                        }
+                        let o = (of - 1) as usize;
+                        let from = w.deps.len();
+                        weight += used_set(store, &mut w, o, from);
+                        let om = store.decls[o].more as usize;
+                        let ctors = om + 4 + store.lists[om + 3] as usize;
+                        let mut j = 0;
+                        while j < store.lists[ctors] as usize {
+                            let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
+                            if c != 0 {
+                                let from = w.deps.len();
+                                weight += used_set(store, &mut w, (c - 1) as usize, from);
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+                w.stack[top] = Frame { decl: d, base: start, start, end: w.deps.len(), phase: 1, weight };
+                continue;
             }
-            let (from, to) = unit(store, frame.decl);
+            w.stack.truncate(top);
+            if w.todo[d] != 2 && frame.phase == 0 {
+                continue;
+            }
+            w.todo[d] = 0;
+            if kind == DeclKind::Ctor || kind == DeclKind::Rec {
+                postponed.push(d as u32);
+                continue;
+            }
+            // `addDecl`.
+            let (from, to) = unit(store, d);
             let place = units.len() as u32;
             let mut k = from;
             while k < to {
                 pos[k] = place;
-                if store.decls[k].kind == DeclKind::Quot && quot == NEVER {
-                    quot = place;
-                }
                 k += 1;
+            }
+            if kind == DeclKind::Quot && quot == NEVER {
+                quot = place;
             }
             units.push(from as u32);
             weights.push(frame.weight);
         }
-        root += 1;
+    }
+    let mut orphan = NONE;
+    let mut k = 0;
+    while k < postponed.len() {
+        if pos[postponed[k] as usize] == NEVER && orphan == NONE {
+            orphan = postponed[k] as usize;
+        }
+        k += 1;
     }
     // By the size's two-power and its next four bits: enough of an order for a schedule.
     let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
@@ -257,7 +568,7 @@ pub fn plan(store: &Store) -> Plan {
         }
         k += 1;
     }
-    Plan { units, order, heavy, env: Env { pos, quot } }
+    Plan { units, order, heavy, env: Env { pos, quot }, orphan }
 }
 
 /// What one thread found: the first record, by its place, that isn't accepted, and the first
@@ -353,6 +664,13 @@ pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: u
     prepare(store)?;
     let store: &Store = store;
     let plan = plan(store);
+    if trace && plan.units.len() < 100 {
+        let mut k = 0;
+        while k < plan.units.len() {
+            eprintln!("replay {}: {}", k, name_text(store, store.decls[plan.units[k] as usize].name));
+            k += 1;
+        }
+    }
     let next = AtomicUsize::new(0);
     let stop = AtomicUsize::new(NONE);
     let mut all: Vec<Found> = Vec::new();
@@ -391,6 +709,9 @@ pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: u
     }
     if given != NONE {
         return Ok(Outcome::Declined(plan.units[given] as usize, Stop::Given));
+    }
+    if plan.orphan != NONE {
+        return Ok(Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH));
     }
     Ok(Outcome::Accepted)
 }

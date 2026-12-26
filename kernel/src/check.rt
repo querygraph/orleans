@@ -737,7 +737,12 @@ impl Checker {
 
     fn infer_constant(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
         let t = self.look(s, e);
-        let Some(d) = self.find(s, env, t.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let Some(d) = self.find(s, env, t.a) else {
+            if self.trace {
+                eprintln!("unknown constant {}", name_text(s, t.a));
+            }
+            return Err(Stop::Reject(reject::UNKNOWN_CONSTANT));
+        };
         let decl = self.decl(s, d);
         let count = self.terms.levels_of(s, t.b).len();
         if self.param_count(s, d) != count {
