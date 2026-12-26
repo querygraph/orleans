@@ -1057,6 +1057,20 @@ it was the interning of spines, values, environments and arguments.
   61 M to 32 M, `infer` 12.2 M to 9.2 M. The Arena's long computations got
   a fifth slower by it (`magma-list-deep-n36` 47.9 s to 58.3 s in K1): to be
   looked at. K1 beside K0 on the 506 small tests: no disagreement.
+- **Shared exactly, up to a bound** (`EXACT`, 2^18 of a kind, by tables
+  that grow; past it the fixed table as before). With environments cut down
+  the table that forgets made `init` 5.7 to 7.3 GB of the same things again;
+  shared exactly it is 0.8 GB (1.5 GB before any of this). Quiet machine,
+  `init`, largest budget, the 66,642 values both accept: **K1 57.7 s to
+  37.4 s; K0 27.5 s on the same**, so K1 is at 1.35 of K0 where it was at
+  2.0. Exact tables without the bound: `magma-list-deep-n36` 35 s to 101 s
+  in K1; with it 52 s, `short-circuit-and` 2.6 s to 3.5 s: what is left of
+  that is the cutting down itself. At the usual budget K1 now accepts
+  66,301 of `init`'s 67,867 (65,665 before) and runs out of steps on 354
+  (1,014); no disagreement with K0 there or on the 506 small tests.
+  `Lean438.ndjson` with K1 first, 8 threads: 116 s of processor time to
+  104 s, and K0 alone takes 60 s: K0 still checks each type first and does
+  over what K1 gives up.
 - Next in that order: memos that outlive a declaration; lambdas against
   the expected type; bodies and rules kept as values; exact interning.
 

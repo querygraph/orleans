@@ -149,6 +149,11 @@ impl Memo {
         self.used.truncate(0);
     }
 
+    /// How many keys it holds.
+    pub fn len(&self) -> usize {
+        self.used.len()
+    }
+
     pub fn get(&self, key: u64) -> Option<u32> {
         let mask = self.keys.len() - 1;
         let mut slot = spread(key) & mask;

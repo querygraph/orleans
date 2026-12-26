@@ -150,11 +150,20 @@ pub struct Values {
     age: u32,
     /// How many variables each environment binds.
     env_len: Vec<u32>,
+    /// The environments past their parent's list, by parent and argument.
+    env_of: Memo,
+    spine_of: Memo,
+    arg_of: Memo,
 }
 
 /// Whether environments are cut down to what a term reads.
 const TRIM: bool = true;
-const TRIM_BITS: usize = 13;
+const TRIM_BITS: usize = 16;
+/// Up to this many things of a kind are shared exactly, by a table that grows; past it, by
+/// the last one made in each place of a table that doesn't: a table over the caches' size
+/// made the Arena's long computations three times slower, and one that forgets let
+/// `init` make 7 GB of the same things over again once environments were cut down.
+const EXACT: usize = 1 << 18;
 
 /// How many of the things on one environment or spine are in its list.
 const CHAIN: u32 = 8;
@@ -205,6 +214,9 @@ impl Values {
             trim_age: Vec::zeroed(1 << TRIM_BITS),
             age: 1,
             env_len: Vec::new(),
+            env_of: Memo::new(),
+            spine_of: Memo::new(),
+            arg_of: Memo::new(),
         };
         values.env_sib.push(0);
         values.spine_sib.push(0);
@@ -247,6 +259,9 @@ impl Values {
         self.hole = self.new_arg(NONE, 0, 0);
         // `trim`'s answers are of the declaration before: none of that age is believed.
         self.age = self.age.wrapping_add(1);
+        self.env_of.clear();
+        self.spine_of.clear();
+        self.arg_of.clear();
         let mut k = 0;
         while k < KINDS {
             self.val_of[k].clear();
@@ -379,8 +394,9 @@ impl Values {
                 return v;
             }
         }
-        if kind != V_FVAR && kind != V_VAR {
-            let at = place(key(a, b) ^ ((kind as u64) << 59), 0);
+        let k = key(a, b);
+        if kind != V_FVAR && kind != V_VAR && self.val_of[kind as usize].len() >= EXACT {
+            let at = place(k ^ ((kind as u64) << 59), 0);
             let v = self.last[at];
             if (v as usize) < self.vals.len() {
                 let there = self.vals[v as usize];
@@ -392,7 +408,6 @@ impl Values {
             self.last[at] = v;
             return v;
         }
-        let k = key(a, b);
         if let Some(v) = self.val_of[kind as usize].get(k) {
             return v;
         }
@@ -420,7 +435,16 @@ impl Values {
             self.env_arg[env as usize] = a + 1;
             return a;
         }
-        let at = place(key(term, env), 1);
+        let k = key(term, env);
+        if self.arg_of.len() < EXACT {
+            if let Some(a) = self.arg_of.get(k) {
+                return a;
+            }
+            let a = self.new_arg(term, env, 0);
+            self.arg_of.put(k, a);
+            return a;
+        }
+        let at = place(k, 1);
         let a = self.last[at];
         if (a as usize) < self.args.len() {
             let there = self.args[a as usize];
@@ -498,7 +522,16 @@ impl Values {
 
     /// An argument that is a value already.
     pub fn arg_of_value(&mut self, v: u32) -> u32 {
-        let at = place(key(NONE, v), 1);
+        let k = key(NONE, v);
+        if self.arg_of.len() < EXACT {
+            if let Some(a) = self.arg_of.get(k) {
+                return a;
+            }
+            let a = self.new_arg(NONE, 0, v + 1);
+            self.arg_of.put(k, a);
+            return a;
+        }
+        let at = place(k, 1);
         let a = self.last[at];
         if (a as usize) < self.args.len() {
             let there = self.args[a as usize];
@@ -527,7 +560,17 @@ impl Values {
             self.env_kid[parent as usize] = e;
             return e;
         }
-        let at = place(key(parent, arg), 2);
+        // Past the list, exactly: an environment made twice is two of every function on it.
+        let k = key(parent, arg);
+        if self.env_of.len() < EXACT {
+            if let Some(e) = self.env_of.get(k) {
+                return e;
+            }
+            let e = self.new_env(parent, arg);
+            self.env_of.put(k, e);
+            return e;
+        }
+        let at = place(k, 2);
         let e = self.last[at];
         if e != 0 && (e as usize) < self.envs.len() {
             let there = self.envs[e as usize];
@@ -556,7 +599,16 @@ impl Values {
             self.spine_kid[parent as usize] = s;
             return s;
         }
-        let at = place(key(parent, arg), 3);
+        let k = key(parent, arg);
+        if self.spine_of.len() < EXACT {
+            if let Some(s) = self.spine_of.get(k) {
+                return s;
+            }
+            let s = self.new_spine(parent, arg);
+            self.spine_of.put(k, s);
+            return s;
+        }
+        let at = place(k, 3);
         let s = self.last[at];
         if s != 0 && (s as usize) < self.spines.len() {
             let there = self.spines[s as usize];
