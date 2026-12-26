@@ -593,8 +593,9 @@ for is the next step. What the proof asked of the code:
 - `from_decimal` takes a byte below `0` as zero.
 
 Speed is as before (`Lean.ndjson`, 16 threads, 71 s of processor time with
-either build). `rat pack` writes the archive; it isn't published: the den
-takes it by a pull request, which waits for a word from the user. Rox's `adc`
+either build). Sent to the den on 2026-12-25 as pull request 5 of
+`querygraph/den` (`rat publish --to ~/src/den`, which asked for a `LICENSE`
+file); it is in the den when the keeper has proved and signed it. Rox's `adc`
 for `num-bigint` is still owed.
 
 **Mathlib's memory, 21.5 GB to 12.3 GB.** A worker kept the room of the
@@ -605,6 +606,11 @@ threads: accepted, 12,250,656 KB at the peak against 21,516,924. The time of
 that run (141 s, 1,547 s of processor time) was taken while other containers
 loaded the VM, when `Lean.ndjson` took 90 s of processor time with either
 build against 71 s on a quiet VM: time it again before quoting it.
+
+**Lean's own checker against K0, one thread, the Arena's `init`:** Lean
+4.38.0-rc2's `leanchecker` 71.2 s and 468 MB, Orleans 36.1 s and 292 MB. K0
+is Lean's algorithm at twice Lean's speed; what Gruszka has beyond that is
+another algorithm, not a tighter loop.
 
 **Can the Arena build Orleans? Tried on 2026-12-25.** An entry is a public
 repository, a revision and a `build` command that the Arena runs in a
