@@ -6,6 +6,7 @@
 4.38.0-rc2.powlimit.ndjson	28582bc1fdb8a5e0	1	0
 axe37.ndjson	e599221176b81f84	1	1
 axe38.ndjson	f9d9527020462838	1	1
+bad_cases_keeps_ih_false.ndjson	bd4c03fbba2e6185	1	1
 both37.ndjson	14509a9d4c7dcbd4	0	1
 both38.ndjson	2796b8991fe387e4	0	1
 control.ndjson	e7bc077541cf5528	0	1
@@ -14,6 +15,7 @@ defUnsafe38.ndjson	38498edf73150217	1	1
 empty37.ndjson	471840bb3930ed50	0	0
 empty38.ndjson	d8621857c4530217	0	0
 extra.ndjson	5aa2a03f5b415947	1	1
+good_cases_keeps_ih.ndjson	04333b807b42c816	1	0
 h4.37.0-0.ndjson	ba8ae28d3429f6cd	0	1
 h4.37.0-1.ndjson	e7bc077541cf5528	0	1
 h4.37.0-10.ndjson	d8ec69e333422477	0	1
