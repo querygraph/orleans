@@ -644,11 +644,23 @@ missing is a place to fetch the compiler from: a release of the Rattle
 toolchain at a public address. Then the entry is
 
     build: curl the toolchain, then tools/arena-build.sh
-    run: ./orleans check "$IN" 8 --lean=4.38
+    run: ./orleans check "$IN" 8 --lean=format
 
 and what else is owed before sending it: the commits pushed, and the large
 tests run (`mathlib` exported by Lean 4.38, `cslib`, `cedar`, `con-leche`,
 `navier-stokes-euler`, `reachability`).
+
+**The Arena's `cedar`, built here on 2026-12-25** (Cedar at the pinned
+revision, its own Lean 4.36.0 and that Lean's `leanexport`: 905 MB, format
+3.1 with a first line that names Lean 4.36). Orleans by 4.37's rules, 8
+threads: accepted, 9.3 s, 63 s of processor time, 0.9 GB. Gruszka: 2.7 s,
+21 s, 1.3 GB. Two things it showed: with `--lean=4.38` forced, as the Arena
+script had it, Orleans rejected the file at line 35 for a key that format
+3.1 doesn't have; and by the header alone it declined, since 4.36 is no
+Lean it answers for. So `--lean=format` (4.37's kernel for any file of
+format 3.1, 4.38's for any of 3.2) is what an Arena entry runs, and what
+`tools/arena/orleans.sh` now runs. Still to build: `mathlib` by 4.38,
+`cslib`, `con-leche`, `navier-stokes-euler`, `reachability`.
 
 ### Next
 

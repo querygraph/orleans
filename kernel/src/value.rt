@@ -38,7 +38,12 @@ pub const V_VAR: u32 = 3;
 pub const V_PROJ: u32 = 4;
 /// A head applied: `a` the head, `b` its spine.
 pub const V_NEU: u32 = 5;
-const KINDS: usize = 6;
+/// A free variable of K1: `a` its number, `b` its type, a value.
+pub const V_FVAR: u32 = 6;
+/// The type of a function: `a` its `LAM` term, `b` its environment. A function type whose
+/// domain is the function's and whose result, at an argument, is the type of the body there.
+pub const V_TLAM: u32 = 7;
+const KINDS: usize = 8;
 
 #[derive(Clone, Copy, Drop)]
 pub struct Val {
@@ -49,10 +54,10 @@ pub struct Val {
 
 /// An argument: `term` in `env`, and one more than its value once somebody asked.
 #[derive(Clone, Copy, Drop)]
-struct Arg {
-    term: u32,
-    env: u32,
-    value: u32,
+pub struct Arg {
+    pub term: u32,
+    pub env: u32,
+    pub value: u32,
 }
 
 /// One more variable over `parent`, or one more argument after `parent`.
@@ -70,6 +75,11 @@ pub struct Values {
     spines: Vec<Link>,
     /// Each by content: the two words of a thing to its number.
     val_of: Vec<Memo>,
+    /// How many free variables were made.
+    fvars: u32,
+    /// Steps of evaluation since somebody set it to 0, and how many there may be.
+    pub steps: u64,
+    pub limit: u64,
     arg_of: Memo,
     env_of: Memo,
     spine_of: Memo,
@@ -93,6 +103,9 @@ impl Values {
             envs: Vec::new(),
             spines: Vec::new(),
             val_of,
+            fvars: 0,
+            steps: 0,
+            limit: 0xffff_ffff_ffff,
             arg_of: Memo::new(),
             env_of: Memo::new(),
             spine_of: Memo::new(),
@@ -108,6 +121,7 @@ impl Values {
         self.args.truncate(0);
         self.envs.truncate(1);
         self.spines.truncate(1);
+        self.fvars = 0;
         let mut k = 0;
         while k < KINDS {
             self.val_of[k].clear();
@@ -126,7 +140,27 @@ impl Values {
         self.vals[v as usize]
     }
 
-    fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+    /// A new free variable of the type `ty`.
+    pub fn fresh(&mut self, ty: u32) -> u32 {
+        self.fvars += 1;
+        self.val(V_FVAR, self.fvars, ty)
+    }
+
+    pub fn arg_at(&self, arg: u32) -> Arg {
+        self.args[arg as usize]
+    }
+
+    /// The argument of an environment's innermost variable, and the environment around it.
+    pub fn env_at(&self, env: u32) -> (u32, u32) {
+        (self.envs[env as usize].arg, self.envs[env as usize].parent)
+    }
+
+    /// The last argument of a spine, and the spine before it.
+    pub fn spine_at(&self, spine: u32) -> (u32, u32) {
+        (self.spines[spine as usize].arg, self.spines[spine as usize].parent)
+    }
+
+    pub fn val(&mut self, kind: u32, a: u32, b: u32) -> u32 {
         let k = key(a, b);
         if let Some(v) = self.val_of[kind as usize].get(k) {
             return v;
@@ -139,7 +173,7 @@ impl Values {
 
     /// `term` in `env`, not evaluated. A term with no loose variable reads no environment, so
     /// it is one argument whatever the environment.
-    fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
+    pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
         let env = if terms.look(store, term).loose == 0 { 0 } else { env };
         let k = key(term, env);
         if let Some(a) = self.arg_of.get(k) {
@@ -152,7 +186,7 @@ impl Values {
     }
 
     /// An argument that is a value already.
-    fn arg_of_value(&mut self, v: u32) -> u32 {
+    pub fn arg_of_value(&mut self, v: u32) -> u32 {
         let k = key(NONE, v);
         if let Some(a) = self.arg_of.get(k) {
             return a;
@@ -163,7 +197,7 @@ impl Values {
         a
     }
 
-    fn env(&mut self, parent: u32, arg: u32) -> u32 {
+    pub fn env(&mut self, parent: u32, arg: u32) -> u32 {
         let k = key(parent, arg);
         if let Some(e) = self.env_of.get(k) {
             return e;
@@ -220,6 +254,10 @@ impl Values {
         let mut term = term;
         let mut env = env;
         loop {
+            self.steps += 1;
+            if self.steps > self.limit {
+                return Err(Stop::Later);
+            }
             let t = terms.look(store, term);
             if t.kind == BVAR {
                 let mut e = env;

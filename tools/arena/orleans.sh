@@ -3,7 +3,7 @@
 # what it said), then all.tsv: file, expected, Lean's exit code, Orleans's exit code, seconds.
 cd /work/arena/tests
 BIN=${1:-/work/bin/orleans}
-one() { f=$1; t=$(mktemp); s=$(date +%s%N); timeout 120 "$BIN" check "$f" 4 --lean=4.38 >"$t" 2>&1; c=$?; e=$(date +%s%N)
+one() { f=$1; t=$(mktemp); s=$(date +%s%N); timeout 120 "$BIN" check "$f" 4 --lean=format >"$t" 2>&1; c=$?; e=$(date +%s%N)
   out=$(head -1 "$t" | tr '\t' ' ' | cut -c1-120); rm -f "$t"
   ms=$(( (e - s) / 1000000 )); printf '%s\t%s\t%d.%03d\t%s\n' "$f" "$c" $((ms / 1000)) $((ms % 1000)) "$out"; }
 export -f one; export BIN

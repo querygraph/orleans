@@ -66,7 +66,7 @@ fn name_of(store: &Store, id: u32) -> String {
     out
 }
 
-const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for.";
+const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format answers by 4.37's for any file of format 3.1 and by 4.38's for any of 3.2.";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -123,9 +123,14 @@ fn main() {
     let Some(path) = arguments.next() else { usage() };
     // Whose kernel to answer for, if said: 37 or 38.
     let mut target = 0;
+    // The kernel of the format's own Lean for a file that another Lean wrote: 4.37's for
+    // format 3.1, 4.38's for 3.2.
+    let mut by_format = false;
     let mut threads = 0;
     for argument in arguments {
-        if argument == "--lean=4.37" {
+        if argument == "--lean=format" {
+            by_format = true;
+        } else if argument == "--lean=4.37" {
             target = 37;
         } else if argument == "--lean=4.38" {
             target = 38;
@@ -163,9 +168,9 @@ fn main() {
             eprintln!("orleans: declined {} at line {}: {}", path, line, reason(what));
             std::process::exit(2);
         }
-        Ok((_, info)) if command != "stat" && target == 0 && !info.has_oracle() => {
+        Ok((_, info)) if command != "stat" && target == 0 && !by_format && !info.has_oracle() => {
             println!(
-                "declined: format {} from Lean {} is no pair that Orleans answers for (3.1 from 4.37, 3.2 from 4.38); --lean=4.37 or --lean=4.38 says whose kernel to answer for",
+                "declined: format {} from Lean {} is no pair that Orleans answers for (3.1 from 4.37, 3.2 from 4.38); --lean=4.37 or --lean=4.38 says whose kernel to answer for, --lean=format takes the format's",
                 text(&info.format),
                 text(&info.lean)
             );
