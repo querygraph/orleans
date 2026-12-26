@@ -811,6 +811,33 @@ fingerprints of seven releases. Orleans accepts each of those `Init`s in
 about 4 s. Still not run here: the five large tests themselves, but for
 cedar.
 
+**Where Orleans stands in the Arena, and two things tried, 2026-12-26.**
+The Arena's published wall times, 8 or fewer workers: `mathlib` slean
+10.8 s, AITP 8.5 s, Gruszka 19.1 s, LeanOx 21.6 s, Lean itself 649 s;
+`init` slean 0.8 s, Gruszka 0.9 s, Lean 20 s; `reachability` 0.2 to 1.6 s.
+Orleans: `init` 3.5 to 4.6 s, Mathlib by 4.37 about 100 s on 16 workers,
+`reachability` 21.5 s of processor time (accepted, 1.6 GB). K0 is Lean's
+kernel made parallel and about twice as fast a worker: several times
+faster than Lean, several times slower than the kernels over closures, and
+twenty and more times slower where a proof is a long computation
+(`decide +kernel`). The way to their times is K1, not K0.
+
+- *One term for equal operands in K0* (a table by kind and operands in
+  `Terms::make`): of the cache hits in `init`, 2.4 M of 2.5 M in the
+  `whnf_core` cache and a third elsewhere are by a term that is equal and
+  not the same, so `==` walks both. Sharing them made `init` 38% slower
+  (55.4 s to 40.3 s of processor time) and `reachability` three times
+  slower (80 s to 27 s), with a quarter less memory: the lookup for each of
+  240 M terms costs more than the walks it saves. Taken out.
+- *K1 on one declaration*: `orleans only NAME FILE` with `ORLEANS_K1` set
+  runs K1 beside K0 on it, and `ORLEANS_TRACE` prints each definition K1
+  unfolds and each pair it unfolds side by side. On
+  `Char.utf8Size_eq_three_iff._proof_1_5` (K1 190 ms, K0 1 ms; an `omega`
+  certificate) K1 unfolds `Nat.sub` 2,052 times on both sides of
+  `2047 - (x+1)` against `2048 - (x+1)`, a comparison that K0 never makes or
+  ends at once; which rule of Lean ends it is not found yet. Proofs are now
+  compared by proof irrelevance before their arguments, as Lean orders it.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

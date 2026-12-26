@@ -399,6 +399,30 @@ impl Checker {
     }
 
     /// A value's arguments, the first first.
+    /// A value in a few words, for a trace.
+    fn k1_show(&self, s: &Store, v: u32) -> String {
+        let val = self.values.look(v);
+        if val.kind == V_TERM {
+            let t = self.look(s, val.a);
+            if t.kind == NAT {
+                return format!("literal {}", t.a);
+            }
+            if t.kind == CONST {
+                return format!("constant {}", crate::check::name_text(s, t.a));
+            }
+            return format!("term of kind {}", t.kind);
+        }
+        if val.kind == V_NEU {
+            let head = self.values.look(val.a);
+            let inner = if head.kind == V_NEU { String::from("?") } else { self.k1_show(s, val.a) };
+            return format!("({} applied to {})", inner, self.k1_args(v).len());
+        }
+        if val.kind == V_FVAR {
+            return format!("variable {}", val.a);
+        }
+        format!("value of kind {}", val.kind)
+    }
+
     fn k1_args(&self, v: u32) -> Vec<u32> {
         let mut args: Vec<u32> = Vec::new();
         let val = self.values.look(v);
@@ -693,6 +717,9 @@ impl Checker {
         }
         let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
         self.k1_why[48 + 4] += 1;
+        if self.trace {
+            eprintln!("k1 unfolds {}", crate::check::name_text(s, self.look(s, c).a));
+        }
         self.k1_step(depth)?;
         let f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
         let args = self.k1_args(v);
@@ -729,14 +756,19 @@ impl Checker {
         loop {
             x = self.k1_whnf_core(s, env, x, depth)?;
             y = self.k1_whnf_core(s, env, y, depth)?;
-            if x == y || self.k1_alike(s, env, x, y, depth)? {
+            if x == y {
                 return Ok(true);
             }
+            // Lean's order: two proofs of one proposition are equal before anything in them
+            // is compared or unfolded.
             if first {
                 first = false;
                 if self.k1_proofs(s, env, x, y, depth)? {
                     return Ok(true);
                 }
+            }
+            if self.k1_alike(s, env, x, y, depth)? {
+                return Ok(true);
             }
             // Unfold: the one that can be, and of two the one that Lean's hints choose.
             let cx = self.k1_head_const(s, x);
@@ -751,6 +783,11 @@ impl Checker {
             };
             if !ux && !uy {
                 return Ok(false);
+            }
+            if self.trace {
+                let nx = match cx { Some(c) => crate::check::name_text(s, self.look(s, c).a), None => String::from("-") };
+                let ny = match cy { Some(c) => crate::check::name_text(s, self.look(s, c).a), None => String::from("-") };
+                eprintln!("k1 same at depth {}: {} {} and {} {}", depth, nx, self.k1_args(x).len(), ny, self.k1_args(y).len());
             }
             let mut left = ux;
             let mut right = uy;

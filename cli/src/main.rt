@@ -180,7 +180,16 @@ fn main() {
         Ok((mut store, info)) if command == "only" => {
             // A diagnosis: exit code 3 whatever is found, and never the word of a verdict
             // first on a line.
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1: 0, k1_fuel: 0 };
+            // With ORLEANS_K1 set, K1 runs beside K0 on it; ORLEANS_K1_FUEL as for `check`.
+            let k1 = if env::var("ORLEANS_K1").is_ok() && info.lean_4_38 { 2 } else { 0 };
+            let k1_fuel = match env::var("ORLEANS_K1_FUEL") {
+                Ok(text) => match thread_count(&text) {
+                    Some(thousands) => thousands as u64 * 1000,
+                    None => 0,
+                },
+                Err(_) => 0,
+            };
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1, k1_fuel };
             match replay(&mut store, &run, threads) {
                 Ok((outcome, checked)) => {
                     let what = match outcome {
