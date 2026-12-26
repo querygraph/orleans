@@ -111,8 +111,8 @@ const OWN: usize = 1 << 17;
 /// A file has the terms of a declaration that nothing before it has right before it. So those
 /// from `low` on are looked through in order, down from the last: a term's operands are before
 /// it, and `marks` says which are wanted. Older ones may be anywhere, and are walked to.
-fn used(store: &Store, low: usize, sc: &mut Scratch, deps: &mut Vec<u32>) -> u32 {
-    let Scratch { seen, marks, work, .. } = sc;
+fn used(store: &Store, low: usize, sc: &mut Scratch, ranks: &[u64]) -> u32 {
+    let Scratch { seen, marks, work, keys, .. } = sc;
     let mut high = low;
     let mut k = 0;
     while k < work.len() {
@@ -167,7 +167,7 @@ fn used(store: &Store, low: usize, sc: &mut Scratch, deps: &mut Vec<u32>) -> u32
             // `foldConsts` counts a projection's structure as a constant.
             let of = store.decl_of[node.a as usize];
             if of != 0 {
-                deps.push(of - 1);
+                keys.push(ranks[(of - 1) as usize]);
             }
             if kind == 7 {
                 parts[0] = node.c;
@@ -319,11 +319,7 @@ fn quick_before(store: &Store, n1: u32, n2: u32) -> bool {
 }
 
 /// `Name.quickCmp` on two declarations' names: the order in which Lean walks a `NameSet`.
-fn before(store: &Store, hashes: &[u64], ranked: bool, d1: u32, d2: u32) -> bool {
-    if ranked {
-        // The places in the order, once `plan` has them.
-        return hashes[d1 as usize] < hashes[d2 as usize];
-    }
+fn before(store: &Store, hashes: &[u64], d1: u32, d2: u32) -> bool {
     let n1 = store.decls[d1 as usize].name;
     let n2 = store.decls[d2 as usize].name;
     let h1 = hashes[n1 as usize];
@@ -332,7 +328,7 @@ fn before(store: &Store, hashes: &[u64], ranked: bool, d1: u32, d2: u32) -> bool
 }
 
 /// Sorts declarations by `before`, and leaves each once.
-fn sort_set(store: &Store, hashes: &[u64], ranked: bool, items: &mut Vec<u32>, from: usize, spare: &mut Vec<u32>) {
+fn sort_set(store: &Store, hashes: &[u64], items: &mut Vec<u32>, from: usize, spare: &mut Vec<u32>) {
     let n = items.len() - from;
     if n < 2 {
         return;
@@ -346,7 +342,7 @@ fn sort_set(store: &Store, hashes: &[u64], ranked: bool, items: &mut Vec<u32>, f
         while i < end {
             let x = items[i];
             let mut j = i;
-            while j > at && before(store, hashes, ranked, x, items[j - 1]) {
+            while j > at && before(store, hashes, x, items[j - 1]) {
                 items[j] = items[j - 1];
                 j -= 1;
             }
@@ -365,7 +361,7 @@ fn sort_set(store: &Store, hashes: &[u64], ranked: bool, items: &mut Vec<u32>, f
             let mut i = lo;
             let mut j = mid;
             while i < mid && j < hi {
-                if before(store, hashes, ranked, items[j], items[i]) {
+                if before(store, hashes, items[j], items[i]) {
                     spare.push(items[j]);
                     j += 1;
                 } else {
@@ -425,7 +421,7 @@ fn in_leans_order(store: &Store, hashes: &[u64]) -> Vec<u32> {
         }
         if to > from + 1 {
             // Names of one hash: by themselves.
-            sort_set(store, hashes, false, &mut out, from, &mut spare);
+            sort_set(store, hashes, &mut out, from, &mut spare);
         }
         from = to;
     }
@@ -441,7 +437,7 @@ struct Scratch {
     /// Which of a declaration's own terms are wanted (`used`): all 0 between two of them.
     marks: Vec<u8>,
     work: Vec<u32>,
-    spare: Vec<u32>,
+    keys: Vec<u64>,
 }
 
 /// Adds `getUsedConstantsAsSet` of declaration `d` to `list`, in the order that Lean walks the
@@ -449,7 +445,7 @@ struct Scratch {
 /// constructors or a recursor's `all`. A constructor's own name is left out, which `isTodo`
 /// refuses while the constructor is pending.
 fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut Vec<u32>) -> u32 {
-    let from = list.len();
+    sc.keys.clear();
     let decl = store.decls[d];
     sc.work.truncate(0);
     sc.work.push(decl.ty);
@@ -457,7 +453,7 @@ fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut
         sc.work.push(decl.value);
     }
     sc.seen.start();
-    let weight = used(store, sc.low, sc, list);
+    let weight = used(store, sc.low, sc, ranks);
     let m = decl.more as usize;
     let (at, n) = if decl.kind == DeclKind::Induct {
         (m + 4 + store.lists[m + 3] as usize + 1, store.lists[m + 4 + store.lists[m + 3] as usize] as usize)
@@ -470,11 +466,21 @@ fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut
     while k < n {
         let of = store.decl_of[store.lists[at + k] as usize];
         if of != 0 {
-            list.push(of - 1);
+            sc.keys.push(ranks[(of - 1) as usize]);
         }
         k += 1;
     }
-    sort_set(store, ranks, true, list, from, &mut sc.spare);
+    // Sorting the keys directly avoids a rank lookup on every comparison.
+    // The low word recovers the declaration. Ranks are unique, including
+    // for declarations whose names have the same hash.
+    sc.keys.sort_unstable();
+    k = 0;
+    while k < sc.keys.len() {
+        if k == 0 || sc.keys[k] != sc.keys[k - 1] {
+            list.push(sc.keys[k] as u32);
+        }
+        k += 1;
+    }
     weight
 }
 
@@ -498,7 +504,7 @@ fn past(store: &Store, d: usize, low: usize) -> usize {
 }
 
 fn gather(store: &Store, ranks: &[u64], todo: &[u8], next: &AtomicUsize) -> Vec<Part> {
-    let mut sc = Scratch { seen: Seen::new(), low: 0, marks: Vec::new(), work: Vec::new(), spare: Vec::new() };
+    let mut sc = Scratch { seen: Seen::new(), low: 0, marks: Vec::new(), work: Vec::new(), keys: Vec::new() };
     let mut parts: Vec<Part> = Vec::new();
     loop {
         let from = next.fetch_add(SPAN, Ordering::Relaxed);
@@ -604,13 +610,9 @@ struct Walk {
 
 /// Adds declaration `d`'s set to `deps`.
 fn add_set(w: &mut Walk, d: usize) -> u32 {
-    let mut k = w.uses.at[d] as usize;
+    let from = w.uses.at[d] as usize;
     let end = w.uses.at[d + 1] as usize;
-    while k < end {
-        let used = w.uses.list[k];
-        w.deps.push(used);
-        k += 1;
-    }
+    w.deps.extend_from_slice(&w.uses.list[from..end]);
     w.uses.weights[d]
 }
 
@@ -814,7 +816,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
     let mut roots: Vec<u32> = Vec::new();
     d = 0;
     while d < every.len() {
-        ranks[every[d] as usize] = d as u64;
+        ranks[every[d] as usize] = ((d as u64) << 32) | every[d] as u64;
         if todo[every[d] as usize] == 1 {
             roots.push(every[d]);
         }

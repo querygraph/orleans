@@ -48,7 +48,8 @@ pub enum Tag {
     Sort,
     /// `a`: the name. `b`, `c`: the levels' start and count in the batch's words.
     Const,
-    /// `a`: the function. `b`: the argument.
+    /// `a`: the function. `b`: the argument. In read-ahead mode the next
+    /// `d` applications have consecutive ids and operands at `c` in `pairs`.
     App,
     /// `a`: the name. `b`: the type. `c`: the body. `d`: the binder's info.
     Lam,
@@ -93,6 +94,8 @@ pub struct Record {
 #[derive(Drop)]
 pub struct Batch {
     pub records: Vec<Record>,
+    /// Additional applications in runs. Empty for the in-order reader.
+    pub pairs: Vec<(u32, u32)>,
     pub words: Vec<u32>,
     pub text: Vec<u8>,
     /// Lists, while their object is still being read.
@@ -112,11 +115,12 @@ pub struct Batch {
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
+        Batch { records: Vec::new(), pairs: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
     }
 
     pub fn clear(&mut self) {
         self.records.clear();
+        self.pairs.clear();
         self.words.clear();
         self.text.clear();
         self.lists.clear();
@@ -968,27 +972,26 @@ fn closes(scan: &mut Scan) -> bool {
 
 /// `{"app":{"arg":N,"fn":N},"ie":N}`, whose first eight bytes are known.
 #[inline(always)]
-fn application(scan: &mut Scan, batch: &mut Batch) -> bool {
+fn application(scan: &mut Scan) -> Option<Record> {
     if scan.eight(6) != eight(b":{\"arg\":") {
-        return false;
+        return None;
     }
     scan.at += 14;
-    let Some(argument) = scan.quick() else { return false };
+    let Some(argument) = scan.quick() else { return None };
     if scan.eight(0) & SIX != eight(b",\"fn\":\0\0") {
-        return false;
+        return None;
     }
     scan.at += 6;
-    let Some(function) = scan.quick() else { return false };
+    let Some(function) = scan.quick() else { return None };
     if scan.eight(0) & SEVEN != eight(b"},\"ie\":\0") {
-        return false;
+        return None;
     }
     scan.at += 7;
-    let Some(id) = scan.quick() else { return false };
+    let Some(id) = scan.quick() else { return None };
     if !closes(scan) {
-        return false;
+        return None;
     }
-    batch.records.push(Record { tag: Tag::App, id, a: function, b: argument, c: 0, d: 0 });
-    true
+    Some(Record { tag: Tag::App, id, a: function, b: argument, c: 0, d: 0 })
 }
 
 /// `{"binderInfo":"WORD","body":N,"name":N,"type":N}`, into a record without its id.
@@ -1166,13 +1169,36 @@ fn constant(scan: &mut Scan, batch: &mut Batch) -> bool {
 }
 
 #[inline(always)]
-fn usual(scan: &mut Scan, batch: &mut Batch) -> bool {
+fn usual(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
     if !scan.room(ROOM) {
         return false;
     }
     let first = scan.eight(0);
     if first == eight(b"{\"app\":{") {
-        return application(scan, batch);
+        let Some(mut first) = application(scan) else { return false };
+        if runs {
+            // Only the first line needs a full record. Check every following
+            // line before inferring its id. A miss leaves the newline in place
+            // so the outer decoder can try the next line from the start.
+            let from = batch.pairs.len();
+            first.c = from as u32;
+            while scan.room(ROOM + 1) && scan.eight(1) == eight(b"{\"app\":{") {
+                let newline = scan.at;
+                scan.at += 1;
+                if let Some(r) = application(scan) {
+                    let offset = batch.pairs.len() - from + 1;
+                    if r.id as usize == first.id as usize + offset {
+                        batch.pairs.push((r.a, r.b));
+                        continue;
+                    }
+                }
+                scan.at = newline;
+                break;
+            }
+            first.d = (batch.pairs.len() - from) as u32;
+        }
+        batch.records.push(first);
+        return true;
     }
     if first == eight(b"{\"forall") {
         return function_type(scan, batch);
@@ -1192,25 +1218,35 @@ fn usual(scan: &mut Scan, batch: &mut Batch) -> bool {
 /// Decodes whole lines into `batch`, after what it holds. `bytes` must end in a newline.
 /// On an error, `batch.line` and `batch.refused` say where and why, and the result is `false`.
 pub fn decode(bytes: &[u8], batch: &mut Batch) -> bool {
+    decode_lines(bytes, batch, false)
+}
+
+/// `batch` is empty. Restrict the chunk so all pair offsets and line
+/// numbers fit in a u32. A larger chunk goes through the in-order reader.
+pub fn decode_runs(bytes: &[u8], batch: &mut Batch) -> bool {
+    bytes.len() <= 0xffff_ffff && decode_lines(bytes, batch, true)
+}
+
+fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
     let mut scan = Scan::new(bytes, 0);
     let mut line = 0;
     loop {
         let start = scan.at;
-        if !usual(&mut scan, batch) {
+        if !usual(&mut scan, batch, runs) {
             scan.at = start;
             scan.fault = false;
             if let Err(what) = general(&mut scan, batch) {
-                batch.line = line;
+                batch.line = line + batch.pairs.len();
                 batch.refused = Some(what);
                 batch.fault = scan.fault;
                 if scan.dirty && batch.dirty == 0 {
-                    batch.dirty = line + 1;
+                    batch.dirty = line + batch.pairs.len() + 1;
                 }
                 return false;
             }
         }
         if scan.dirty && batch.dirty == 0 {
-            batch.dirty = line + 1;
+            batch.dirty = line + batch.pairs.len() + 1;
         }
         if !scan.next_line() {
             return true;

@@ -26,7 +26,7 @@
 //!    file's order, so the first that isn't done waits for none.
 
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
-use crate::record::{Batch, Record, Tag, decode};
+use crate::record::{Batch, Record, Tag, decode_runs};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
 use orleans_term::Store;
@@ -265,11 +265,12 @@ impl Chunk {
         if first > last {
             return true;
         }
-        if !decode(&buffer[first..end + 1], &mut self.batch) || self.batch.strict && self.batch.dirty != 0 {
+        if !decode_runs(&buffer[first..end + 1], &mut self.batch) || self.batch.strict && self.batch.dirty != 0 {
             return false;
         }
         // The id of the chunk's first row, if it has one, by its own word.
         let mut first_id = 0;
+        let mut extra = 0;
         let mut k = 0;
         while k < self.batch.records.len() {
             let r = self.batch.records[k];
@@ -277,22 +278,26 @@ impl Chunk {
                 first_id = r.id as usize;
             }
             match r.tag {
-                Tag::App | Tag::Lam | Tag::Pi | Tag::Let | Tag::LetNondep | Tag::Proj | Tag::MData => self.rows += 1,
+                Tag::App => {
+                    extra += r.d as usize;
+                    self.rows += 1 + r.d as usize;
+                }
+                Tag::Lam | Tag::Pi | Tag::Let | Tag::LetNondep | Tag::Proj | Tag::MData => self.rows += 1,
                 Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
                     self.rows += 1;
-                    self.alone.push(Alone { at: k as u32, hash: 0, record: r });
+                    self.alone.push(Alone { at: (k + extra) as u32, hash: 0, record: r });
                 }
                 Tag::NameStr => {
                     self.names += 1;
                     let hash = hash_text(r.a, &self.batch.text[r.b as usize..r.b as usize + r.c as usize]);
-                    self.alone.push(Alone { at: k as u32, hash, record: r });
+                    self.alone.push(Alone { at: (k + extra) as u32, hash, record: r });
                 }
                 Tag::NameNum => {
                     self.names += 1;
                     let hash = hash_number(r.a, ((r.c as u64) << 32) | r.b as u64);
-                    self.alone.push(Alone { at: k as u32, hash, record: r });
+                    self.alone.push(Alone { at: (k + extra) as u32, hash, record: r });
                 }
-                _ => self.alone.push(Alone { at: k as u32, hash: 0, record: r }),
+                _ => self.alone.push(Alone { at: (k + extra) as u32, hash: 0, record: r }),
             }
             k += 1;
         }
@@ -329,18 +334,34 @@ impl Chunk {
             let r = self.batch.records[k];
             k += 1;
             if r.tag == Tag::App {
-                if r.id as usize != next || r.a >= r.id || r.b >= r.id {
+                if r.id as usize != next {
                     return false;
                 }
-                let f = rows.see(r.a);
-                let x = rows.see(r.b);
-                if f.is_none() || x.is_none() {
-                    rows.keep(next, r.a, r.b, 0);
-                    left.push(Left { id: r.id, own: Kind::App as u32 });
-                } else {
-                    rows.put(next, expr::app(r.a, r.b, f, x));
+                let (mut a, mut b) = (r.a, r.b);
+                let mut at = r.c as usize;
+                let end = at + r.d as usize;
+                loop {
+                    // Every operand still has to precede this particular row.
+                    if a as usize >= next || b as usize >= next {
+                        return false;
+                    }
+                    let f = rows.see(a);
+                    let x = rows.see(b);
+                    if f.is_none() || x.is_none() {
+                        rows.keep(next, a, b, 0);
+                        left.push(Left { id: next as u32, own: Kind::App as u32 });
+                    } else {
+                        rows.put(next, expr::app(a, b, f, x));
+                    }
+                    next += 1;
+                    if at == end {
+                        break;
+                    }
+                    let pair = self.batch.pairs[at];
+                    a = pair.0;
+                    b = pair.1;
+                    at += 1;
                 }
-                next += 1;
                 continue;
             }
             match r.tag {
@@ -536,7 +557,7 @@ impl Shelf {
                 }
                 k += 1;
             }
-            self.info.records += chunk.batch.records.len() as u64;
+            self.info.records += (chunk.batch.records.len() + chunk.batch.pairs.len()) as u64;
         }
         // A file that starts with a row, before any version.
         self.info.format.len() > 0

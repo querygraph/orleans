@@ -1,0 +1,12 @@
+RUN ranks 23:36:29 11.33 12.59 13.73
+accepted
+TIME ranks 23.70 171.70 5.72 3898704
+RUN aitp 23:36:53 10.13 12.19 13.57
+checked 820355 declaration(s)
+TIME aitp 18.91 124.73 17.97 839440
+RUN aitp 23:37:12 9.62 11.94 13.45
+checked 820355 declaration(s)
+TIME aitp 17.97 118.00 17.42 839112
+RUN ranks 23:37:31 8.60 11.56 13.30
+accepted
+TIME ranks 21.73 157.00 5.55 3921984

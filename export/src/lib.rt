@@ -243,6 +243,43 @@ mod tests {
     /// Every kind of term, over rows of lines before.
     const MORE: &[u8] = b"\n{\"const\":{\"name\":1,\"us\":[1,0]},\"ie\":7}\n{\"ie\":8,\"letE\":{\"body\":2,\"name\":2,\"nondep\":false,\"type\":0,\"value\":0}}\n{\"ie\":9,\"proj\":{\"idx\":0,\"struct\":7,\"typeName\":1}}\n{\"ie\":10,\"mdata\":{\"data\":{},\"expr\":8}}\n{\"app\":{\"arg\":9,\"fn\":7},\"ie\":11}\n{\"in\":3,\"num\":{\"i\":5,\"pre\":1}}\n{\"forallE\":{\"binderInfo\":\"instImplicit\",\"body\":11,\"name\":3,\"type\":10},\"ie\":12}\n{\"ie\":13,\"lam\":{\"binderInfo\":\"strictImplicit\",\"body\":12,\"name\":3,\"type\":8}}\n{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[2],\"name\":3,\"type\":13}}\n{\"const\":{\"name\":3,\"us\":[]},\"ie\":14}\n{\"app\":{\"arg\":13,\"fn\":14},\"ie\":15}\n{\"in\":4,\"str\":{\"pre\":3,\"str\":\"t\"}}\n{\"thm\":{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":12,\"value\":15}}\n";
 
+    /// A run crosses a power of ten and ends just before a literal.
+    /// Wrong ids and forward references in its middle must reach the
+    /// same diagnostic as in the in-order reader.
+    #[test]
+    fn application_runs_check_each_row() {
+        let path = "orleans-applications.ndjson";
+        for bad in [0u32, 1, 2, 3] {
+            let mut input: Vec<u8> = Vec::new();
+            input.extend_from_slice(META_3_2);
+            input.extend_from_slice(b"{\"ie\":0,\"sort\":0}\n");
+            let mut i = 1u32;
+            while i <= 120 {
+                let id = if i == 55 && bad == 1 { i - 1 } else { i };
+                let f = if i == 55 && bad == 2 { i } else { i - 1 };
+                let a = if i == 55 && bad == 3 { i + 1 } else { 0 };
+                let line = format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", a, f, id);
+                input.extend_from_slice(line.as_bytes());
+                i += 1;
+            }
+            input.extend_from_slice(b"{\"ie\":121,\"natVal\":\"4\"}\n");
+            let plain = read_bytes(&input, 1);
+            assert!(plain.is_ok() == (bad == 0));
+            assert!(fs::write(path, &input).is_ok());
+            for bytes in [553usize, 4096] {
+                let Ok(file) = File::open(path) else { panic!() };
+                let ahead = read_ahead(&file, input.len() as u64, 4, 0, bytes);
+                if let Some(result) = ahead {
+                    assert!(bad == 0 && agree(&Ok(result), &plain));
+                } else {
+                    assert!(bad != 0);
+                    assert!(agree(&read_file_by(path, 4, 0, bytes), &plain));
+                }
+            }
+        }
+        assert!(fs::remove_file(path).is_ok());
+    }
+
     #[test]
     fn reads_ahead_as_it_reads_in_order() {
         let path = "orleans-ahead.ndjson";

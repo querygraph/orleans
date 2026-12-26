@@ -1,0 +1,24 @@
+RUN base 23:32:00 10.27 11.69 13.82
+accepted
+TIME base 34.46 245.38 8.19 3915296
+RUN ranks 23:32:35 11.75 11.90 13.81
+accepted
+TIME ranks 31.49 227.00 7.73 3935252
+RUN aitp 23:33:06 11.96 11.94 13.76
+checked 820355 declaration(s)
+TIME aitp 30.19 179.90 25.98 837808
+RUN release 23:33:36 13.90 12.40 13.85
+accepted 820355 declarations
+TIME release 35.79 258.22 17.42 3743344
+RUN release 23:34:12 15.68 13.04 14.01
+accepted 820355 declarations
+TIME release 35.89 257.62 17.60 3719792
+RUN aitp 23:34:48 15.00 13.18 14.02
+checked 820355 declaration(s)
+TIME aitp 24.98 165.86 23.19 836820
+RUN ranks 23:35:13 14.53 13.20 14.01
+accepted
+TIME ranks 23.23 165.57 5.74 3865588
+RUN base 23:35:36 13.58 13.05 13.93
+accepted
+TIME base 24.68 175.39 6.17 3901388
