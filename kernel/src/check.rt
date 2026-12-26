@@ -966,6 +966,12 @@ impl Checker {
     }
 
     fn infer_constant(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
+        let d = self.constant_decl(s, env, e, infer_only)?;
+        self.instantiate_decl(s, d, self.decl(s, d).ty, self.look(s, e).b)
+    }
+
+    /// `infer_constant`'s checks of the constant `e`, and its declaration.
+    pub fn constant_decl(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<usize, Stop> {
         let t = self.look(s, e);
         let Some(d) = self.find(s, env, t.a) else {
             if self.trace {
@@ -992,7 +998,7 @@ impl Checker {
                 k += 1;
             }
         }
-        self.instantiate_decl(s, d, decl.ty, t.b)
+        Ok(d)
     }
 
     fn infer_lambda(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
@@ -1844,7 +1850,7 @@ impl Checker {
     }
 
     /// `is_delta`.
-    fn is_delta(&self, s: &Store, env: &Env, e: u32) -> Option<usize> {
+    pub fn is_delta(&self, s: &Store, env: &Env, e: u32) -> Option<usize> {
         let f = self.look(s, self.app_fn(s, e));
         if f.kind == CONST {
             if let Some(d) = self.find(s, env, f.a) {
@@ -3026,6 +3032,15 @@ impl Checker {
     /// `check_constant_val`: the name is new, the parameters differ, and the type is a type.
     fn check_constant_val(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
         let decl = self.decl(s, d);
+        self.take_params(s, d)?;
+        let sort = self.infer_type_core(s, env, decl.ty, false)?;
+        self.ensure_sort(s, env, sort)?;
+        Ok(())
+    }
+
+    /// The level parameters of `d`, no two of one name, are those in force from here on.
+    pub fn take_params(&mut self, s: &Store, d: usize) -> Result<(), Stop> {
+        let decl = self.decl(s, d);
         // `check_name`: the reader keeps one declaration for a name, so it is new here.
         let at = decl.params as usize;
         let n = self.word(s, at) as usize;
@@ -3042,8 +3057,6 @@ impl Checker {
         }
         self.params.truncate(0);
         self.params.extend_from_slice(&s.lists[at + 1..at + 1 + n]);
-        let sort = self.infer_type_core(s, env, decl.ty, false)?;
-        self.ensure_sort(s, env, sort)?;
         Ok(())
     }
 
@@ -3076,16 +3089,12 @@ impl Checker {
             self.soft_hit = false;
             self.terms.want_masks = true;
             self.begin(SAFE_MODE);
-            self.check_constant_val(s, env, d)?;
-            if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
-                return Err(Stop::Reject(reject::NOT_PROP));
-            }
             let asked = self.k1_budget;
             if asked == 0 {
                 self.k1_budget = K1_LONG;
             }
             let started = std::time::Instant::now();
-            let yes = self.k1_value(s, env, decl.value, decl.ty);
+            let yes = self.k1_decl(s, env, d);
             let took = started.elapsed().as_micros() as u64;
             self.k1_budget = asked;
             self.k1_tried += 1;
@@ -3106,15 +3115,11 @@ impl Checker {
         }
         let mut k1_yes = false;
         if self.k1 != 0 && self.v438 {
-            // K1 on the value, after K0 on the type; then K0 on all of it from nothing, unless
-            // K1's answer is to be taken.
+            // K1 on the type and the value; then K0 on all of it from nothing, unless K1's
+            // answer is to be taken.
             self.begin(SAFE_MODE);
-            self.check_constant_val(s, env, d)?;
-            if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
-                return Err(Stop::Reject(reject::NOT_PROP));
-            }
             let started = std::time::Instant::now();
-            k1_yes = self.k1_value(s, env, decl.value, decl.ty);
+            k1_yes = self.k1_decl(s, env, d);
             let took = started.elapsed().as_micros() as u64;
             self.k1_tried += 1;
             self.k1_last = took;

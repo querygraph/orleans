@@ -1277,6 +1277,12 @@ impl Levels {
     pub fn has_param(&self, level: u32) -> bool {
         self.classes.has_param(self.class(level))
     }
+
+    /// Whether `level` is the parameter `name`.
+    pub fn is_param(&self, store: &Store, level: u32, name: u32) -> bool {
+        let node = self.look(store, level);
+        node.kind == PARAM && node.a == name
+    }
 }
 
 #[cfg(test)]

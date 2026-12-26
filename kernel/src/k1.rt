@@ -44,15 +44,15 @@ fn key(a: u32, b: u32) -> u64 {
 }
 
 impl Checker {
-    /// Whether K1 accepts `value` as being of the type `ty`: both closed terms of a
-    /// declaration whose type K0 has checked. `false` says nothing.
-    pub fn k1_value(&mut self, s: &Store, env: &Env, value: u32, ty: u32) -> bool {
+    /// Whether K1 accepts the definition or theorem `d`: its level parameters, its type, for a
+    /// theorem that the type is a proposition, and its value. `false` says nothing.
+    pub fn k1_decl(&mut self, s: &Store, env: &Env, d: usize) -> bool {
         self.k1_fuel = if self.k1_budget != 0 { self.k1_budget } else { FUEL };
         self.k1_reason = 0;
         self.k1_open = 0;
         self.values.steps = 0;
         self.values.limit = self.k1_fuel * 8;
-        match self.k1_value_core(s, env, value, ty) {
+        match self.k1_decl_core(s, env, d) {
             Ok(yes) => {
                 if !yes {
                     self.k1_reason = 12;
@@ -68,9 +68,19 @@ impl Checker {
         }
     }
 
-    fn k1_value_core(&mut self, s: &Store, env: &Env, value: u32, ty: u32) -> Result<bool, Stop> {
-        let found = self.k1_infer(s, env, value, 0, true, 0)?;
-        let wanted = self.values.eval(s, &self.terms, ty, 0, 0)?;
+    fn k1_decl_core(&mut self, s: &Store, env: &Env, d: usize) -> Result<bool, Stop> {
+        let decl = self.decl(s, d);
+        if self.look(s, decl.ty).loose != 0 || self.look(s, decl.value).loose != 0 {
+            return Err(self.k1_fail(9));
+        }
+        self.take_params(s, d)?;
+        let sort = self.k1_infer(s, env, decl.ty, 0, true, 0)?;
+        let level = self.k1_sort_of(s, env, sort, 0)?;
+        if decl.kind == DeclKind::Thm && !self.levels.normalizes_to_zero(s, level) {
+            return Err(self.k1_fail(12));
+        }
+        let found = self.k1_infer(s, env, decl.value, 0, true, 0)?;
+        let wanted = self.values.eval(s, &mut self.terms, &mut self.levels, decl.ty, 0, 0)?;
         self.k1_same(s, env, found, wanted, 0)
     }
 
@@ -121,7 +131,7 @@ impl Checker {
     fn k1_dom(&mut self, s: &Store, w: u32, depth: u32) -> Result<u32, Stop> {
         let val = self.values.look(w);
         let t = self.look(s, val.a);
-        self.values.eval(s, &self.terms, t.a, val.b, depth + 1)
+        self.values.eval(s, &mut self.terms, &mut self.levels, t.a, val.b, depth + 1)
     }
 
     /// The result of a function type at an argument.
@@ -132,7 +142,7 @@ impl Checker {
         if val.kind == V_TLAM {
             self.k1_infer(s, env, t.b, inner, false, depth + 1)
         } else {
-            self.values.eval(s, &self.terms, t.b, inner, depth + 1)
+            self.values.eval(s, &mut self.terms, &mut self.levels, t.b, inner, depth + 1)
         }
     }
 
@@ -171,22 +181,16 @@ impl Checker {
             let sty = self.k1_val_type(s, env, val.b, depth + 1)?;
             self.k1_proj_type(s, env, sty, val.a, val.b, depth + 1)?
         } else if val.kind == V_NEU {
-            let mut ty = self.k1_val_type(s, env, val.a, depth + 1)?;
+            let ty = self.k1_val_type(s, env, val.a, depth + 1)?;
             let args = self.k1_args(v);
-            let mut i = 0;
-            while i < args.len() {
-                ty = self.k1_pi_of(s, env, ty, depth)?;
-                ty = self.k1_cod(s, env, ty, args[i], depth)?;
-                i += 1;
-            }
-            ty
+            self.k1_type_at(s, env, ty, &args, depth)?
         } else if val.kind == V_TLAM {
             // The type of a function's type: the sort of its domain and of its body's type,
             // as `infer_pi` has it.
             let lam = self.look(s, val.a);
             let st = self.k1_infer(s, env, lam.a, val.b, false, depth + 1)?;
             let u = self.k1_sort_of(s, env, st, depth)?;
-            let dom = self.values.eval(s, &self.terms, lam.a, val.b, depth + 1)?;
+            let dom = self.values.eval(s, &mut self.terms, &mut self.levels, lam.a, val.b, depth + 1)?;
             let var = self.values.var_at(self.k1_open, dom);
             self.k1_open += 1;
             let arg = self.values.arg_of_value(var);
@@ -197,7 +201,7 @@ impl Checker {
             self.k1_open -= 1;
             let level = self.levels.imax(s, u, w)?;
             let sort = self.terms.sort(s, &self.levels, level)?;
-            self.values.val(V_TERM, sort, 0)
+            self.values.leaf_value(s, &mut self.terms, &mut self.levels, sort)?
         } else {
             return Err(self.k1_fail(4));
         };
@@ -247,7 +251,7 @@ impl Checker {
                     }
                     let st = self.k1_infer(s, env, lt.a, cur_e, true, depth + 1)?;
                     self.k1_sort_of(s, env, st, depth)?;
-                    let dom = self.values.eval(s, &self.terms, lt.a, cur_e, depth + 1)?;
+                    let dom = self.values.eval(s, &mut self.terms, &mut self.levels, lt.a, cur_e, depth + 1)?;
                     let var = self.values.var_at(self.k1_open, dom);
                     self.k1_open += 1;
                     let arg = self.values.arg_of_value(var);
@@ -270,7 +274,7 @@ impl Checker {
                 }
                 let st = self.k1_infer(s, env, pt.a, cur_e, check, depth + 1)?;
                 us.push(self.k1_sort_of(s, env, st, depth)?);
-                let dom = self.values.eval(s, &self.terms, pt.a, cur_e, depth + 1)?;
+                let dom = self.values.eval(s, &mut self.terms, &mut self.levels, pt.a, cur_e, depth + 1)?;
                 let var = self.values.var_at(self.k1_open, dom);
                 self.k1_open += 1;
                 let arg = self.values.arg_of_value(var);
@@ -286,13 +290,13 @@ impl Checker {
                 r = self.levels.imax(s, us[i], r)?;
             }
             let sort = self.terms.sort(s, &self.levels, r)?;
-            self.values.val(V_TERM, sort, 0)
+            self.values.leaf_value(s, &mut self.terms, &mut self.levels, sort)?
         } else if t.kind == LET {
             if check {
                 let st = self.k1_infer(s, env, t.a, e, true, depth + 1)?;
                 self.k1_sort_of(s, env, st, depth)?;
                 let found = self.k1_infer(s, env, t.b, e, true, depth + 1)?;
-                let wanted = self.values.eval(s, &self.terms, t.a, e, depth + 1)?;
+                let wanted = self.values.eval(s, &mut self.terms, &mut self.levels, t.a, e, depth + 1)?;
                 if !self.k1_same(s, env, found, wanted, depth + 1)? {
                     return Err(self.k1_fail(6));
                 }
@@ -314,33 +318,67 @@ impl Checker {
                 head = h.a;
             }
             let mut ty = self.k1_infer(s, env, head, e, check, depth + 1)?;
+            if !check {
+                let mut args: Vec<u32> = Vec::new();
+                let mut i = spine.len();
+                while i > 0 {
+                    i -= 1;
+                    args.push(self.values.arg(s, &self.terms, spine[i], e));
+                }
+                let r = self.k1_type_at(s, env, ty, &args, depth)?;
+                self.k1_types[0].put(k, r);
+                return Ok(r);
+            }
             let mut i = spine.len();
             while i > 0 {
-                i -= 1;
-                ty = self.k1_pi_of(s, env, ty, depth)?;
-                if check {
+                let w = self.k1_pi_of(s, env, ty, depth)?;
+                let val = self.values.look(w);
+                let want = if val.kind == V_TLAM { LAM } else { PI };
+                let mut cur = val.a;
+                let mut cur_e = val.b;
+                while i > 0 {
+                    let pt = self.look(s, cur);
+                    if pt.kind != want {
+                        break;
+                    }
+                    i -= 1;
                     if self.is_eager_reduce(s, spine[i]) {
                         // `eagerReduce` changes how Lean compares: K0's.
                         return Err(self.k1_fail(7));
                     }
                     let found = self.k1_infer(s, env, spine[i], e, true, depth + 1)?;
-                    let wanted = self.k1_dom(s, ty, depth)?;
+                    let wanted = self.values.eval(s, &mut self.terms, &mut self.levels, pt.a, cur_e, depth + 1)?;
                     if !self.k1_same(s, env, found, wanted, depth + 1)? {
                         return Err(self.k1_fail(8));
                     }
+                    let arg = self.values.arg(s, &self.terms, spine[i], e);
+                    cur_e = self.values.env(cur_e, arg);
+                    cur = pt.b;
                 }
-                let arg = self.values.arg(s, &self.terms, spine[i], e);
-                ty = self.k1_cod(s, env, ty, arg, depth)?;
+                ty = if want == LAM {
+                    self.k1_infer(s, env, cur, cur_e, false, depth + 1)?
+                } else {
+                    self.values.eval(s, &mut self.terms, &mut self.levels, cur, cur_e, depth + 1)?
+                };
             }
             ty
         } else if t.kind == PROJ {
             let sty = self.k1_infer(s, env, t.c, e, check, depth + 1)?;
-            let of = self.values.eval(s, &self.terms, t.c, e, depth + 1)?;
+            let of = self.values.eval(s, &mut self.terms, &mut self.levels, t.c, e, depth + 1)?;
             self.k1_proj_type(s, env, sty, term, of, depth + 1)?
+        } else if t.kind == CONST {
+            // Its declaration's type as it stands in the store, under the levels given.
+            let root = self.values.root_env(e);
+            let c = if root != 0 && t.has_param() { self.values.leaf(s, &mut self.terms, &mut self.levels, term, root)? } else { term };
+            let d = self.constant_decl(s, env, c, !check)?;
+            let ty = self.decl(s, d).ty;
+            self.k1_eval_decl(s, d, ty, self.look(s, c).b, depth + 1)?
         } else if t.loose == 0 && (t.kind == SORT || t.kind == CONST || t.kind == NAT || t.kind == BIGNAT || t.kind == STR) {
             // A leaf: K0 infers it, with Lean's checks of it.
-            let ty = self.infer_type_core(s, env, term, !check)?;
-            self.values.eval(s, &self.terms, ty, 0, depth + 1)?
+            let root = self.values.root_env(e);
+            let c = if root != 0 && t.has_param() { self.values.leaf(s, &mut self.terms, &mut self.levels, term, root)? } else { term };
+            let ty = self.infer_type_core(s, env, c, !check)?;
+            self.values.eval(s, &mut self.terms, &mut self.levels, ty, 0, depth + 1)?
         } else {
             return Err(self.k1_fail(9));
         };
@@ -375,25 +413,50 @@ impl Checker {
         if self.param_count(s, cd) != self.terms.levels_of(s, i.b).len() {
             return Err(self.k1_fail(11));
         }
-        let cty = self.instantiate_decl(s, cd, self.decl(s, cd).ty, i.b)?;
-        let mut r = self.values.eval(s, &self.terms, cty, 0, depth + 1)?;
+        let mut r = self.k1_eval_decl(s, cd, self.decl(s, cd).ty, i.b, depth + 1)?;
+        r = self.k1_type_at(s, env, r, &args, depth)?;
         let mut k = 0;
-        while k < nparams {
-            r = self.k1_pi_of(s, env, r, depth)?;
-            r = self.k1_cod(s, env, r, args[k], depth)?;
-            k += 1;
-        }
-        k = 0;
         while k < t.b as usize {
             r = self.k1_pi_of(s, env, r, depth)?;
             let field_term = self.terms.proj(s, &self.levels, t.a, k as u32, t.c)?;
-            let field = self.values.val(V_PROJ, field_term, of);
+            let field = self.values.proj(s, &self.terms, field_term, of);
             let arg = self.values.arg_of_value(field);
             r = self.k1_cod(s, env, r, arg, depth)?;
             k += 1;
         }
         r = self.k1_pi_of(s, env, r, depth)?;
         self.k1_dom(s, r, depth)
+    }
+
+    /// The value of a type, body or rule of the declaration `d` at the levels of the list
+    /// `list`, as many as it has parameters: the store's term under those levels, which are
+    /// put in where evaluation reaches a sort or a constant and nowhere else.
+    fn k1_eval_decl(&mut self, s: &Store, d: usize, body: u32, list: u32, depth: u32) -> Result<u32, Stop> {
+        let n = self.terms.levels_of(s, list).len();
+        if n == 0 || !self.look(s, body).has_param() {
+            return self.values.eval(s, &mut self.terms, &mut self.levels, body, 0, depth);
+        }
+        let at = self.decl(s, d).params as usize;
+        if at >= s.lists.len() {
+            // A declaration of the block being added: its parameters aren't in the store.
+            let term = self.instantiate_decl(s, d, body, list)?;
+            return self.values.eval(s, &mut self.terms, &mut self.levels, term, 0, depth);
+        }
+        if self.param_count(s, d) != n {
+            return Err(Stop::Later);
+        }
+        // Parameters that stand for themselves: the term as it is.
+        let mut same = true;
+        let mut k = 0;
+        while k < n {
+            if !self.levels.is_param(s, self.terms.levels_of(s, list)[k], s.lists[at + 1 + k]) {
+                same = false;
+                break;
+            }
+            k += 1;
+        }
+        let root = if same { 0 } else { self.values.root(s, &self.terms, &self.levels, at as u32, list) };
+        self.values.eval(s, &mut self.terms, &mut self.levels, body, root, depth)
     }
 
     /// The constant at a value's head, if it is one: its term.
@@ -444,13 +507,36 @@ impl Checker {
     }
 
     fn k1_apply(&mut self, s: &Store, f: u32, args: &[u32], depth: u32) -> Result<u32, Stop> {
-        let mut f = f;
+        self.values.apply_all(s, &mut self.terms, &mut self.levels, f, args, depth + 1)
+    }
+
+    /// The type `ty` of a function at arguments, the first first: down the binders of a
+    /// function type with no value made for the types in between.
+    fn k1_type_at(&mut self, s: &Store, env: &Env, ty: u32, args: &[u32], depth: u32) -> Result<u32, Stop> {
+        let mut ty = ty;
         let mut i = 0;
         while i < args.len() {
-            f = self.values.apply(s, &self.terms, f, args[i], depth + 1)?;
-            i += 1;
+            let w = self.k1_pi_of(s, env, ty, depth)?;
+            let val = self.values.look(w);
+            let want = if val.kind == V_TLAM { LAM } else { PI };
+            let mut cur = val.a;
+            let mut e = val.b;
+            while i < args.len() {
+                let t = self.look(s, cur);
+                if t.kind != want {
+                    break;
+                }
+                e = self.values.env(e, args[i]);
+                cur = t.b;
+                i += 1;
+            }
+            ty = if want == LAM {
+                self.k1_infer(s, env, cur, e, false, depth + 1)?
+            } else {
+                self.values.eval(s, &mut self.terms, &mut self.levels, cur, e, depth + 1)?
+            };
         }
-        Ok(f)
+        Ok(ty)
     }
 
     /// `whnf_core` on a value: projections of constructors and recursors on constructors at
@@ -534,7 +620,7 @@ impl Checker {
         if at >= args.len() {
             return Ok(None);
         }
-        Ok(Some(self.values.force(s, &self.terms, args[at], depth + 1)?))
+        Ok(Some(self.values.force(s, &mut self.terms, &mut self.levels, args[at], depth + 1)?))
     }
 
     /// A recursor on a constructor: `inductive_reduce_rec` by Lean 4.38's rules, for a major
@@ -550,14 +636,14 @@ impl Checker {
             if args.len() <= mk_pos {
                 return Ok(None);
             }
-            let major = self.values.force(s, &self.terms, args[mk_pos], depth + 1)?;
+            let major = self.values.force(s, &mut self.terms, &mut self.levels, args[mk_pos], depth + 1)?;
             let mk = self.k1_whnf(s, env, major, depth + 1)?;
             let Some(mc) = self.k1_head_const(s, mk) else { return Ok(None) };
             let mk_args = self.k1_args(mk);
             if self.look(s, mc).a != self.known.quot_mk || mk_args.len() != 3 {
                 return Ok(None);
             }
-            let f = self.values.force(s, &self.terms, args[3], depth + 1)?;
+            let f = self.values.force(s, &mut self.terms, &mut self.levels, args[3], depth + 1)?;
             let r = self.k1_apply(s, f, &mk_args[2..3], depth)?;
             return Ok(Some(self.k1_apply(s, r, &args[mk_pos + 1..], depth)?));
         }
@@ -619,7 +705,7 @@ impl Checker {
                             let mut list: Vec<u32> = Vec::new();
                             list.extend_from_slice(self.terms.levels_of(s, head.b));
                             let c = self.terms.constant(s, &self.levels, ctor, &list)?;
-                            let cv = self.values.eval(s, &self.terms, c, 0, depth + 1)?;
+                            let cv = self.values.eval(s, &mut self.terms, &mut self.levels, c, 0, depth + 1)?;
                             let type_args = self.k1_args(app_type);
                             let keep = if nparams < type_args.len() { nparams } else { type_args.len() };
                             let new_app = self.k1_apply(s, cv, &type_args[..keep], depth)?;
@@ -635,20 +721,20 @@ impl Checker {
         if by_k == NONE && !never_prop && self.k1_is_prop(s, env, major_type, depth + 1)? {
             return Ok(None);
         }
-        let major = if by_k != NONE { by_k } else { self.values.force(s, &self.terms, args[major_idx], depth + 1)? };
+        let major = if by_k != NONE { by_k } else { self.values.force(s, &mut self.terms, &mut self.levels, args[major_idx], depth + 1)? };
         let mut major = if by_k != NONE { major } else { self.k1_whnf(s, env, major, depth + 1)? };
         let mv = self.values.look(major);
         if mv.kind == V_TERM {
             let kind = self.look(s, mv.a).kind;
             if kind == NAT || kind == BIGNAT {
                 let ctor = self.nat_lit_to_constructor(s, mv.a)?;
-                major = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+                major = self.values.eval(s, &mut self.terms, &mut self.levels, ctor, 0, depth + 1)?;
             }
         }
         let Some(mc) = self.k1_head_const(s, major) else { return Ok(None) };
         let ctor_name = self.look(s, mc).a;
         if self.trace {
-            let before = self.values.force(s, &self.terms, args[major_idx], depth + 1)?;
+            let before = self.values.force(s, &mut self.terms, &mut self.levels, args[major_idx], depth + 1)?;
             eprintln!("k1 iota {}: the major premise {} is {}", crate::check::name_text(s, rec_fn.a), self.k1_show(s, before), self.k1_show(s, major));
         }
         let rules = more + 5 + self.word(s, more + 4) as usize;
@@ -689,17 +775,13 @@ impl Checker {
             // A recursor of a block being added: K0's.
             return Ok(None);
         }
-        let n = self.word(s, at) as usize;
         self.k1_why[48 + 6] += 1;
         // The rule as a value, kept by the rule and the recursor's levels. (slean's `rules`.)
         let rule_key = ((rule as u64) << 32) | rec_fn.b as u64;
         let mut f = match self.k1_rules.get(rule_key) {
             Some(f) => f,
             None => {
-                let mut values: Vec<u32> = Vec::new();
-                values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
-                let rhs = self.terms.instantiate_lparams(s, &mut self.levels, rule, &s.lists[at + 1..at + 1 + n], &values)?;
-                let f = self.values.eval(s, &self.terms, rhs, 0, depth + 1)?;
+                let f = self.k1_eval_decl(s, d, rule, rec_fn.b, depth + 1)?;
                 self.k1_rules.put(rule_key, f);
                 f
             }
@@ -767,7 +849,7 @@ impl Checker {
         let mut terms: Vec<u32> = Vec::new();
         let mut i = 0;
         while i < want {
-            let x = self.values.force(s, &self.terms, args[i], depth + 1)?;
+            let x = self.values.force(s, &mut self.terms, &mut self.levels, args[i], depth + 1)?;
             let x = self.k1_whnf(s, env, x, depth + 1)?;
             let Some(x) = self.k1_nat_ext(s, x) else { return Ok(None) };
             terms.push(x);
@@ -775,7 +857,7 @@ impl Checker {
         }
         let app = self.mk_app(s, c, &terms)?;
         match self.reduce_nat(s, env, app)? {
-            Some(r) => Ok(Some(self.values.eval(s, &self.terms, r, 0, depth + 1)?)),
+            Some(r) => Ok(Some(self.values.eval(s, &mut self.terms, &mut self.levels, r, 0, depth + 1)?)),
             None => Ok(None),
         }
     }
@@ -817,9 +899,9 @@ impl Checker {
                 f
             }
             None => {
-                let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
+                let Some(d) = self.is_delta(s, env, c) else { return Ok(None) };
                 self.k1_step(depth)?;
-                let f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
+                let f = self.k1_eval_decl(s, d, self.decl(s, d).value, self.look(s, c).b, depth + 1)?;
                 self.k1_bodies.put(c as u64, f);
                 f
             }
@@ -988,14 +1070,14 @@ impl Checker {
         if sort.kind != SORT || !self.levels.is_not_zero(sort.a)? {
             return Ok(None);
         }
-        let major = self.values.force(s, &self.terms, args[major_at], depth + 1)?;
+        let major = self.values.force(s, &mut self.terms, &mut self.levels, args[major_at], depth + 1)?;
         let mut major = self.k1_whnf(s, env, major, depth + 1)?;
         let mv = self.values.look(major);
         if mv.kind == V_TERM {
             let kind = self.look(s, mv.a).kind;
             if kind == NAT || kind == BIGNAT {
                 let ctor = self.nat_lit_to_constructor(s, mv.a)?;
-                major = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+                major = self.values.eval(s, &mut self.terms, &mut self.levels, ctor, 0, depth + 1)?;
             }
         }
         let Some(mc) = self.k1_head_const(s, major) else { return Ok(None) };
@@ -1021,7 +1103,7 @@ impl Checker {
         self.k1_why[48 + 4] += 1;
         self.k1_why[48 + 6] += 1;
         self.k1_step(depth)?;
-        let minor = self.values.force(s, &self.terms, args[major_at + 1 + found], depth + 1)?;
+        let minor = self.values.force(s, &mut self.terms, &mut self.levels, args[major_at + 1 + found], depth + 1)?;
         let r = self.k1_apply(s, minor, &major_args[p..], depth)?;
         Ok(Some(self.k1_apply(s, r, &args[major_at + 1 + m..], depth)?))
     }
@@ -1056,8 +1138,8 @@ impl Checker {
         while k < nfields {
             // The projection's term names the structure and the field; what it is of is `t`.
             let pt = self.terms.proj(s, &self.levels, induct, k as u32, c)?;
-            let pv = self.values.val(V_PROJ, pt, t);
-            let field = self.values.force(s, &self.terms, u_args[nparams + k], depth + 1)?;
+            let pv = self.values.proj(s, &self.terms, pt, t);
+            let field = self.values.force(s, &mut self.terms, &mut self.levels, u_args[nparams + k], depth + 1)?;
             if !self.k1_same(s, env, pv, field, depth + 1)? {
                 return Ok(false);
             }
@@ -1151,11 +1233,11 @@ impl Checker {
                 return Ok(true);
             }
             let ux = match cx {
-                Some(c) => self.unfold_definition_core(s, env, c)?.is_some(),
+                Some(c) => self.is_delta(s, env, c).is_some(),
                 None => false,
             };
             let uy = match cy {
-                Some(c) => self.unfold_definition_core(s, env, c)?.is_some(),
+                Some(c) => self.is_delta(s, env, c).is_some(),
                 None => false,
             };
             if !ux && !uy {
@@ -1272,7 +1354,7 @@ impl Checker {
                 return Ok(false);
             }
             let ctor = self.nat_lit_to_constructor(s, lit)?;
-            let cv = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+            let cv = self.values.eval(s, &mut self.terms, &mut self.levels, ctor, 0, depth + 1)?;
             if self.k1_nat_lit(s, cv).is_some() {
                 return Ok(false);
             }
@@ -1292,7 +1374,7 @@ impl Checker {
             let (bx, by) = if fx {
                 (self.k1_cod(s, env, x, arg, depth)?, self.k1_cod(s, env, y, arg, depth)?)
             } else {
-                (self.values.apply(s, &self.terms, x, arg, depth + 1)?, self.values.apply(s, &self.terms, y, arg, depth + 1)?)
+                (self.values.apply(s, &mut self.terms, &mut self.levels, x, arg, depth + 1)?, self.values.apply(s, &mut self.terms, &mut self.levels, y, arg, depth + 1)?)
             };
             let r = self.k1_same(s, env, bx, by, depth + 1)?;
             self.k1_open -= 1;
@@ -1319,8 +1401,8 @@ impl Checker {
             let var = self.values.var_at(self.k1_open, dom);
             self.k1_open += 1;
             let arg = self.values.arg_of_value(var);
-            let bf = self.values.apply(s, &self.terms, f, arg, depth + 1)?;
-            let bo = self.values.apply(s, &self.terms, other, arg, depth + 1)?;
+            let bf = self.values.apply(s, &mut self.terms, &mut self.levels, f, arg, depth + 1)?;
+            let bo = self.values.apply(s, &mut self.terms, &mut self.levels, other, arg, depth + 1)?;
             let r = self.k1_same(s, env, bf, bo, depth + 1)?;
             self.k1_open -= 1;
             return Ok(r);
@@ -1338,8 +1420,8 @@ impl Checker {
                 let (ax, px) = self.values.spine_at(sx);
                 let (ay, py) = self.values.spine_at(sy);
                 if ax != ay {
-                    let fx = self.values.force(s, &self.terms, ax, depth + 1)?;
-                    let fy = self.values.force(s, &self.terms, ay, depth + 1)?;
+                    let fx = self.values.force(s, &mut self.terms, &mut self.levels, ax, depth + 1)?;
+                    let fy = self.values.force(s, &mut self.terms, &mut self.levels, ay, depth + 1)?;
                     if !self.k1_same(s, env, fx, fy, depth + 1)? {
                         return Ok(false);
                     }
