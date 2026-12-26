@@ -612,6 +612,25 @@ build against 71 s on a quiet VM: time it again before quoting it.
 is Lean's algorithm at twice Lean's speed; what Gruszka has beyond that is
 another algorithm, not a tighter loop.
 
+**Where K0 substitutes, counted by caller on one thread** (terms visited by
+`walk`, in millions; a temporary build):
+
+| | Init | Mathlib theorem `ct` | Mathlib theorem `ih` |
+|---|---|---|---|
+| beta in `whnf_core` | 156 | 78 | 105 |
+| the type of an application | 45 | 37 | 21 |
+| a lambda's or a Pi's body opened for inference | 26 | 7 | 8 |
+| level parameters of a constant | 25 | 20 | 18 |
+| a recursor's rule | 21 | 1 | 1 |
+| free variables abstracted | 12 | 11 | 4 |
+| projections | 2 | 21 | 4 |
+| terms made in all | 239 | 140 | 155 |
+
+Beta is 55 to 65% everywhere, 8 to 13 terms a call, and the machine tried
+inside `whnf_core` showed that it can't be had back while terms are what
+is compared. Nothing else is large enough to matter alone: this is the
+count that sends the work to K1.
+
 **Can the Arena build Orleans? Tried on 2026-12-25.** An entry is a public
 repository, a revision and a `build` command that the Arena runs in a
 checkout, with a network (other entries fetch rustup there). `rat build`
