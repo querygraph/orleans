@@ -936,6 +936,25 @@ there or on the Arena's small tests. What is left of the mismatches and the
 1,014 that run out of 20,000 steps is the next thing to read by trace
 (`ORLEANS_TRACE` prints each comparison that fails).
 
+**The Arena's large tests, the same container, 8 threads, quiet machine,
+2026-12-26** (wall time; slean at the pinned `9e2e6eb`, which is older than
+the one the Arena runs, and Gruszka `8600997`; `tools/arena/big.sh` builds
+the files):
+
+| test (its Lean) | Orleans | slean | Gruszka |
+|---|---|---|---|
+| `reachability` (4.34.1) | 9.8 s | 17.6 s | 1.9 s |
+| `navier-stokes-euler` (4.34.0-rc2, 1.6 GB) | 50.2 s, 1.5 GB | 45.8 s | 5.4 s |
+| cedar (4.36.0) | 9.0 s | 7.5 s | 2.8 s |
+| `con-leche` (4.37.0) | 6.5 s | 7.8 s | 2.2 s |
+| `init` (4.38.0-rc2) | 4.6 s | declines 4.38 | 1.3 s |
+
+Orleans accepts all five, as they do. `cslib` and `mathlib` (4.38.0-rc1)
+were not built: each builds Mathlib, and the shared disk went down to
+15 GB while `navier-stokes-euler` did (a core file of 11 GB from an
+experiment of mine was part of it; experiments now run with `ulimit -c 0`
+and a memory limit). Gruszka is 3 to 9 times ahead on every one.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
