@@ -12,8 +12,8 @@
 
 use crate::level::{Levels, Stop};
 use crate::nat;
-use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
-use orleans_term::decl::{HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
+use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};
 
 /// Why Lean rejects, in `Stop::Reject`.
@@ -51,11 +51,16 @@ pub mod reject {
     pub const NESTED_PREFIX: u32 = 31;
     pub const NESTED_LOOSE: u32 = 32;
     pub const NESTED_ILL: u32 = 33;
+    /// Lean 4.38: a flag of an inductive type that the type can't have.
+    pub const IND_FLAGS: u32 = 34;
+    /// Lean 4.38: an inductive type, or a constant of the quotient, that isn't the kernel's.
+    pub const IND_MISMATCH: u32 = 35;
+    pub const QUOT_MISMATCH: u32 = 36;
 }
 
 /// How deep the checker's functions call each other before the file is declined. Lean goes by
 /// what is left of its stack.
-const DEPTH: u32 = 2500;
+const DEPTH: u32 = 200_000;
 pub const NONE: u32 = 0xffff_ffff;
 /// `LEAN_NAT_MAX_SIZE`'s default, 128 MiB, in limbs.
 const NAT_MAX_LIMBS: usize = 32 * 1024 * 1024;
@@ -80,6 +85,12 @@ pub struct Env {
     pub pos: Vec<u32>,
     /// The place of the quotient: `is_quot_initialized` from there on.
     pub quot: u32,
+    /// For Lean 4.38, where a block is the types of an `all` wherever the file has them: for
+    /// each declaration of an inductive type `I`, one more than the stored declaration named
+    /// `I.rec`, or 0; and for each stored declaration named `I.rec_n`, three words: `I`'s
+    /// declaration, `n` and the declaration.
+    pub rec_of: Vec<u32>,
+    pub aux: Vec<u32>,
 }
 
 pub const NEVER: u32 = 0xffff_ffff;
@@ -188,6 +199,13 @@ pub struct Known {
     pub semi_out_param: u32,
     pub opt_param: u32,
     pub auto_param: u32,
+    /// For Lean 4.38's literals of byte arrays.
+    pub byte_array: u32,
+    pub uint8: u32,
+    pub uint8_of_nat: u32,
+    pub array_mk: u32,
+    pub byte_array_size: u32,
+    pub byte_array_get: u32,
 }
 
 /// Fills the store's two tables for the kernel, once, before any thread checks: the hashes of
@@ -269,7 +287,7 @@ pub fn name_text(store: &Store, id: u32) -> String {
 }
 
 /// The id of a name made of these strings, or `NONE` if the store has no such name.
-fn find_name(store: &Store, parts: &[&[u8]]) -> u32 {
+pub fn find_name(store: &Store, parts: &[&[u8]]) -> u32 {
     let mut pre = 0u32;
     let mut p = 0;
     while p < parts.len() {
@@ -301,7 +319,7 @@ const NAT_OPS: [&[u8]; 14] = [
 ];
 
 fn is_lit(kind: u32) -> bool {
-    kind == NAT || kind == BIGNAT || kind == STR
+    kind == NAT || kind == BIGNAT || kind == STR || kind == BYTES
 }
 
 /// `constant_info::get_hints`: only a definition has other than opaque.
@@ -327,7 +345,8 @@ pub struct Extra {
 pub struct Checker {
     pub levels: Levels,
     pub terms: Terms,
-    /// `m_infer_type[0]`, `m_infer_type[1]`, `m_whnf_core`, `m_whnf`, `m_unfold`.
+    /// `m_infer_type[0]`, `m_infer_type[1]`, `m_whnf_core`, `m_whnf`, `m_unfold`, and Lean 4.38's
+    /// `m_unit_like`, where 1 is false and 2 true.
     maps: Vec<Table>,
     map_hashes: Vec<Vec<u32>>,
     /// `m_success`, `m_failure`.
@@ -353,6 +372,11 @@ pub struct Checker {
     pub trace: bool,
     /// The place in the replay of the declaration being checked.
     pub limit: u32,
+    /// Lean 4.38's rules, for a file of format 3.2; Lean 4.37's otherwise. Set by `rules`.
+    pub v438: bool,
+    /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
+    /// a later declaration that names it finds nothing here, and in Lean the kernel's.
+    pub missing: bool,
 }
 
 const INFER: usize = 0;
@@ -360,6 +384,8 @@ const INFER_ONLY: usize = 1;
 const WHNF_CORE: usize = 2;
 const WHNF: usize = 3;
 const UNFOLD: usize = 4;
+const UNIT_LIKE: usize = 5;
+const MAPS: usize = 6;
 const SUCCESS: usize = 0;
 const FAILURE: usize = 1;
 
@@ -370,7 +396,7 @@ impl Checker {
         let mut maps = Vec::new();
         let mut map_hashes = Vec::new();
         let mut k = 0;
-        while k < 5 {
+        while k < MAPS {
             maps.push(Table::new());
             map_hashes.push(Vec::new());
             k += 1;
@@ -427,12 +453,26 @@ impl Checker {
                 semi_out_param: find_name(store, &[b"semiOutParam"]),
                 opt_param: find_name(store, &[b"optParam"]),
                 auto_param: find_name(store, &[b"autoParam"]),
+                byte_array: find_name(store, &[b"ByteArray"]),
+                uint8: find_name(store, &[b"UInt8"]),
+                uint8_of_nat: find_name(store, &[b"UInt8", b"ofNat"]),
+                array_mk: find_name(store, &[b"Array", b"mk"]),
+                byte_array_size: find_name(store, &[b"ByteArray", b"size"]),
+                byte_array_get: find_name(store, &[b"ByteArray", b"getAsNat!"]),
             },
             nat_ops,
             dont_care: NONE,
             trace: false,
             limit: 0,
+            v438: false,
+            missing: false,
         })
+    }
+
+    /// Which Lean's rules to check by: 4.38's, or 4.37's.
+    pub fn rules(&mut self, v438: bool) {
+        self.v438 = v438;
+        self.levels.complete = v438;
     }
 
     /// `environment::find`, in the environment that the declaration at `self.limit` is checked in.
@@ -481,6 +521,10 @@ impl Checker {
     /// `is_non_rec_structure`, for a declaration that is in the environment.
     fn is_structure(&self, s: &Store, d: usize) -> bool {
         let decl = self.decl(s, d);
+        if self.v438 {
+            // `has_eta`: the flag, which `add_inductive` checked.
+            return decl.kind == DeclKind::Induct && decl.flags & HAS_ETA != 0;
+        }
         decl.kind == DeclKind::Induct
             && self.ctor_count(s, d) == 1
             && self.word(s, decl.more as usize + 1) == 0
@@ -527,7 +571,7 @@ impl Checker {
     /// forgotten.
     pub fn renew(&mut self) {
         let mut k = 0;
-        while k < 5 {
+        while k < MAPS {
             self.maps[k].clear();
             self.map_hashes[k].truncate(0);
             k += 1;
@@ -949,7 +993,13 @@ impl Checker {
         }
         let r = if is_lit(t.kind) {
             // `infer_lit`. A file without the name can't be checked against it.
-            let name = if t.kind == STR { self.known.string } else { self.known.nat };
+            let name = if t.kind == STR {
+                self.known.string
+            } else if t.kind == BYTES {
+                self.known.byte_array
+            } else {
+                self.known.nat
+            };
             if name == NONE {
                 return Err(Stop::Later);
             }
@@ -1018,7 +1068,11 @@ impl Checker {
         let more = self.decl(s, d).more as usize;
         let nparams = self.word(s, more) as usize;
         let nindices = self.word(s, more + 1) as usize;
-        if self.ctor_count(s, d) != 1 || args.len() != nparams + nindices {
+        if self.v438 {
+            if self.decl(s, d).flags & HAS_PROJECTIONS == 0 || args.len() != nparams || self.ctor_count(s, d) != 1 {
+                return Err(Stop::Reject(reject::INVALID_PROJ));
+            }
+        } else if self.ctor_count(s, d) != 1 || args.len() != nparams + nindices {
             return Err(Stop::Reject(reject::INVALID_PROJ));
         }
         let ctor = self.ctor_at(s, d, 0);
@@ -1037,7 +1091,8 @@ impl Checker {
             r = self.terms.instantiate1(s, &mut self.levels, pi.b, args[k])?;
             k += 1;
         }
-        let is_prop_type = self.is_prop(s, env, ty)?;
+        // Lean 4.38 has no such test: a type with projections isn't impredicative.
+        let is_prop_type = if self.v438 { false } else { self.is_prop(s, env, ty)? };
         k = 0;
         while k < t.b as usize {
             r = self.whnf(s, env, r)?;
@@ -1088,6 +1143,33 @@ impl Checker {
         let succ = self.const0(s, self.known.nat_succ)?;
         let pred = self.terms.nat_limbs(s, &self.levels, &nat::sub(&v, &[1]))?;
         self.terms.app(s, &self.levels, succ, pred)
+    }
+
+    /// `byte_array_lit_data`: `Array.mk [UInt8.ofNat b, ...]`.
+    fn byte_array_lit_data(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
+        let t = self.look(s, e);
+        let k = self.known;
+        if k.list_nil == NONE || k.list_cons == NONE || k.uint8 == NONE || k.array_mk == NONE {
+            return Err(Stop::Later);
+        }
+        let uint8 = self.const0(s, k.uint8)?;
+        let of_nat = self.const0(s, k.uint8_of_nat)?;
+        let mk = self.terms.constant(s, &self.levels, k.array_mk, &[0])?;
+        let nil = self.terms.constant(s, &self.levels, k.list_nil, &[0])?;
+        let cons = self.terms.constant(s, &self.levels, k.list_cons, &[0])?;
+        let mk = self.terms.app(s, &self.levels, mk, uint8)?;
+        let nil = self.terms.app(s, &self.levels, nil, uint8)?;
+        let cons = self.terms.app(s, &self.levels, cons, uint8)?;
+        let mut r = nil;
+        let mut i = (t.a + t.b) as usize;
+        while i > t.a as usize {
+            i -= 1;
+            let lit = self.terms.nat(s, &self.levels, s.text[i] as u64)?;
+            let c = self.terms.app(s, &self.levels, of_nat, lit)?;
+            let head = self.terms.app(s, &self.levels, cons, c)?;
+            r = self.terms.app(s, &self.levels, head, r)?;
+        }
+        self.terms.app(s, &self.levels, mk, r)
     }
 
     /// `string_lit_to_constructor`: `String.ofList [Char.ofNat c, ...]`.
@@ -1142,7 +1224,22 @@ impl Checker {
     /// `reduce_proj_core`.
     fn reduce_proj_core(&mut self, s: &Store, env: &Env, c: u32, structure: u32, idx: u32) -> Result<Option<u32>, Stop> {
         let mut c = c;
-        if self.look(s, c).kind == STR {
+        let lit = self.look(s, c);
+        if self.v438 {
+            // `String` and `ByteArray` have eta, so a literal of either has its first projection.
+            if lit.kind == STR {
+                if structure == self.known.string && idx == 0 {
+                    return Ok(Some(self.terms.bytes(s, &self.levels, lit.a, lit.b)?));
+                }
+                return Ok(None);
+            }
+            if lit.kind == BYTES {
+                if structure == self.known.byte_array && idx == 0 {
+                    return Ok(Some(self.byte_array_lit_data(s, c)?));
+                }
+                return Ok(None);
+            }
+        } else if lit.kind == STR {
             let list = self.string_lit_to_constructor(s, c)?;
             c = self.whnf(s, env, list)?;
         }
@@ -1261,7 +1358,7 @@ impl Checker {
         let more = self.decl(s, rec).more as usize;
         let first = self.word(s, more + 5);
         let Some(first_d) = self.find(s, env, first) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
-        if self.param_count(s, rec) == self.param_count(s, first_d) {
+        if !self.v438 && self.param_count(s, rec) == self.param_count(s, first_d) {
             return Ok(e);
         }
         // `expand_eta_struct`.
@@ -1303,6 +1400,17 @@ impl Checker {
         let nparams = self.word(s, more) as usize;
         let first = nparams + self.word(s, more + 2) as usize + self.word(s, more + 3) as usize;
         let major_idx = first + self.word(s, more + 1) as usize;
+        if self.v438 {
+            // A type without large elimination has a recursor without rules, which never reduces.
+            if self.word(s, more + 5 + self.word(s, more + 4) as usize) == 0 {
+                return Ok(None);
+            }
+            let induct = self.major_induct(s, d, major_idx);
+            let Some(i) = self.find(s, env, induct) else { return Ok(None) };
+            if self.decl(s, i).kind != DeclKind::Induct || self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
+                return Ok(None);
+            }
+        }
         if major_idx >= rec_args.len() {
             return Ok(None);
         }
@@ -1318,7 +1426,7 @@ impl Checker {
         let kind = self.look(s, major).kind;
         if kind == NAT || kind == BIGNAT {
             major = self.nat_lit_to_constructor(s, major)?;
-        } else if kind == STR {
+        } else if kind == STR && !self.v438 {
             let list = self.string_lit_to_constructor(s, major)?;
             major = self.whnf(s, env, list)?;
         } else {
@@ -1355,15 +1463,35 @@ impl Checker {
         let n = self.word(s, at) as usize;
         let mut values: Vec<u32> = Vec::new();
         values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
-        let rule = self.word(s, found + 2);
+        let mut rule = self.word(s, found + 2);
+        if self.v438 {
+            // The rule has a lambda for each parameter, motive, minor premise and field: they are
+            // instantiated at once, where Lean 4.37 applied the rule and reduced.
+            let mut k = 0;
+            while k < first + nfields {
+                let lam = self.look(s, rule);
+                if lam.kind != LAM {
+                    return Ok(None);
+                }
+                rule = lam.b;
+                k += 1;
+            }
+        }
         let mut rhs = if at < s.lists.len() {
             self.terms.instantiate_lparams(s, &mut self.levels, rule, &s.lists[at + 1..at + 1 + n], &values)?
         } else {
             let at = at - s.lists.len();
             self.terms.instantiate_lparams(s, &mut self.levels, rule, &self.extra.words[at + 1..at + 1 + n], &values)?
         };
-        rhs = self.mk_app(s, rhs, &rec_args[..first])?;
-        rhs = self.mk_app(s, rhs, &major_args[major_args.len() - nfields..])?;
+        if self.v438 {
+            let mut rhs_args: Vec<u32> = Vec::new();
+            rhs_args.extend_from_slice(&rec_args[..first]);
+            rhs_args.extend_from_slice(&major_args[major_args.len() - nfields..]);
+            rhs = self.terms.instantiate_rev(s, &mut self.levels, rhs, &rhs_args)?;
+        } else {
+            rhs = self.mk_app(s, rhs, &rec_args[..first])?;
+            rhs = self.mk_app(s, rhs, &major_args[major_args.len() - nfields..])?;
+        }
         rhs = self.mk_app(s, rhs, &rec_args[major_idx + 1..])?;
         Ok(Some(rhs))
     }
@@ -1441,9 +1569,16 @@ impl Checker {
 
     /// `whnf_core`.
     fn whnf_core(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<u32, Stop> {
+        self.whnf_core_cached(s, env, e, cheap_rec, cheap_proj, true)
+    }
+
+    /// `whnf_core_cached` of Lean 4.38, where the term after a beta, iota or `let` step gets no
+    /// entry in the table (`update` is false); in Lean 4.37 every term gets one.
+    fn whnf_core_cached(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool, update: bool) -> Result<u32, Stop> {
         let t = self.look(s, e);
+        let after = !self.v438;
         if t.kind == MDATA {
-            return self.whnf_core(s, env, t.a, cheap_rec, cheap_proj);
+            return self.whnf_core_cached(s, env, t.a, cheap_rec, cheap_proj, update || after);
         }
         if t.kind == FVAR {
             if !self.is_let_fvar(s, e) {
@@ -1487,23 +1622,23 @@ impl Checker {
                 let body = self.look(s, f).b;
                 let inst = self.terms.instantiate(s, &mut self.levels, body, 0, &args[n - m..])?;
                 let next = self.mk_rev_app(s, inst, &args[..n - m])?;
-                self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+                self.whnf_core_cached(s, env, next, cheap_rec, cheap_proj, after)?
             } else if self.equal(s, f, f0)? {
                 let r = match self.reduce_recursor(s, env, e, cheap_rec, cheap_proj)? {
-                    Some(r) => self.whnf_core(s, env, r, cheap_rec, cheap_proj)?,
+                    Some(r) => self.whnf_core_cached(s, env, r, cheap_rec, cheap_proj, after)?,
                     None => e,
                 };
                 self.depth -= 1;
                 return Ok(r);
             } else {
                 let next = self.mk_rev_app(s, f, &args)?;
-                self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+                self.whnf_core_cached(s, env, next, cheap_rec, cheap_proj, after)?
             }
         } else {
             let next = self.terms.instantiate1(s, &mut self.levels, t.c, t.b)?;
-            self.whnf_core(s, env, next, cheap_rec, cheap_proj)?
+            self.whnf_core_cached(s, env, next, cheap_rec, cheap_proj, after)?
         };
-        if !cheap_rec && !cheap_proj {
+        if update && !cheap_rec && !cheap_proj {
             self.map_add(s, WHNF_CORE, e, r);
         }
         self.depth -= 1;
@@ -1516,7 +1651,8 @@ impl Checker {
         if f.kind == CONST {
             if let Some(d) = self.find(s, env, f.a) {
                 let kind = self.decl(s, d).kind;
-                if (kind == DeclKind::Def || kind == DeclKind::Thm)
+                // `has_value`: in Lean 4.38 a theorem has none to unfold.
+                if (kind == DeclKind::Def || kind == DeclKind::Thm && !self.v438)
                     && self.terms.levels_of(s, f.b).len() == self.param_count(s, d)
                 {
                     return Some(d);
@@ -1586,6 +1722,33 @@ impl Checker {
             return Ok(None);
         }
         let f = self.look(s, t.a);
+        if self.v438 {
+            // `reduce_byte_array_size` and `reduce_byte_array_get_as_nat`.
+            if f.kind == CONST && f.a == self.known.byte_array_size && self.terms.levels_of(s, f.b).len() == 0 {
+                let arg = self.whnf(s, env, t.b)?;
+                let lit = self.look(s, arg);
+                if lit.kind != BYTES {
+                    return Ok(None);
+                }
+                return Ok(Some(self.terms.nat(s, &self.levels, lit.b as u64)?));
+            }
+            if f.kind == APP {
+                let g = self.look(s, f.a);
+                if g.kind == CONST && g.a == self.known.byte_array_get && self.terms.levels_of(s, g.b).len() == 0 {
+                    let arg1 = self.whnf(s, env, f.b)?;
+                    let lit = self.look(s, arg1);
+                    if lit.kind != BYTES {
+                        return Ok(None);
+                    }
+                    let Some(i) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
+                    let byte = match nat::to_u64(&i) {
+                        Some(i) => if i < lit.b as u64 { s.text[lit.a as usize + i as usize] as u64 } else { 0 },
+                        None => 0,
+                    };
+                    return Ok(Some(self.terms.nat(s, &self.levels, byte)?));
+                }
+            }
+        }
         if f.kind == CONST {
             if f.a == self.known.nat_succ && self.terms.levels_of(s, f.b).len() == 0 {
                 let Some(v) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
@@ -1811,6 +1974,11 @@ impl Checker {
     /// `try_eta_expansion_core`.
     fn try_eta_expansion_core(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
         if self.look(s, t).kind != LAM || self.look(s, u).kind == LAM {
+            if self.v438 {
+                if let Some(new_u) = self.eta_expand_iota_reduce_recursor(s, env, u)? {
+                    return self.is_def_eq(s, env, t, new_u);
+                }
+            }
             return Ok(false);
         }
         let ty = self.infer_type_core(s, env, u, true)?;
@@ -1823,6 +1991,118 @@ impl Checker {
         let body = self.terms.app(s, &self.levels, u, v0)?;
         let new_u = self.terms.binder(s, &self.levels, LAM, pi.info(), pi.c, pi.a, body)?;
         self.is_def_eq(s, env, t, new_u)
+    }
+
+    /// `eta_expand_iota_reduce_recursor` of Lean 4.38: a recursor of a type with K or with eta,
+    /// applied to too few arguments to have its major premise, is given variables for the rest;
+    /// if it then reduces, the result under their lambdas.
+    fn eta_expand_iota_reduce_recursor(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.look(s, self.args_of(s, e, &mut args));
+        if f.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = self.find(s, env, f.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        let decl = self.decl(s, d);
+        if decl.kind != DeclKind::Rec {
+            return Ok(None);
+        }
+        let more = decl.more as usize;
+        let major_idx = (self.word(s, more) + self.word(s, more + 1) + self.word(s, more + 2) + self.word(s, more + 3)) as usize;
+        if args.len() > major_idx {
+            return Ok(None);
+        }
+        if decl.flags & K == 0 {
+            let induct = self.major_induct(s, d, major_idx);
+            let Some(i) = self.find(s, env, induct) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+            if !self.is_structure(s, i) {
+                return Ok(None);
+            }
+        }
+        let n_exps = major_idx + 1 - args.len();
+        let ty = self.infer_type_core(s, env, e, true)?;
+        let mut e_type = self.whnf(s, env, ty)?;
+        let mut fvars: Vec<u32> = Vec::new();
+        let mut k = 0;
+        while k < n_exps {
+            let pi = self.look(s, e_type);
+            if pi.kind != PI {
+                return Ok(None);
+            }
+            let x = self.local(s, pi.c, pi.a, NONE, pi.info())?;
+            fvars.push(x);
+            let next = self.terms.instantiate1(s, &mut self.levels, pi.b, x)?;
+            e_type = self.whnf(s, env, next)?;
+            k += 1;
+        }
+        let applied = self.mk_app(s, e, &fvars)?;
+        match self.inductive_reduce_rec(s, env, applied, false, false)? {
+            Some(r) => Ok(Some(self.mk_binding(s, LAM, &fvars, r, false)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `is_unit_like` of Lean 4.38.
+    fn is_unit_like(&mut self, s: &Store, env: &Env, t: u32) -> Result<bool, Stop> {
+        if let Some(r) = self.map_find(s, UNIT_LIKE, t)? {
+            return Ok(r == 2);
+        }
+        self.down()?;
+        let r = self.is_unit_like_core(s, env, t)?;
+        self.depth -= 1;
+        self.map_add(s, UNIT_LIKE, t, if r { 2 } else { 1 });
+        Ok(r)
+    }
+
+    /// `is_unit_like_core`: `t` is `A1 -> ... -> I As` where `I` has eta and every field of its
+    /// constructor is a proposition or of a unit-like type.
+    fn is_unit_like_core(&mut self, s: &Store, env: &Env, t: u32) -> Result<bool, Stop> {
+        let mut i = self.whnf(s, env, t)?;
+        loop {
+            let pi = self.look(s, i);
+            if pi.kind != PI {
+                break;
+            }
+            let x = self.local(s, pi.c, pi.a, NONE, pi.info())?;
+            let next = self.terms.instantiate1(s, &mut self.levels, pi.b, x)?;
+            i = self.whnf(s, env, next)?;
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.look(s, self.args_of(s, i, &mut args));
+        if head.kind != CONST {
+            return Ok(false);
+        }
+        let Some(d) = self.find(s, env, head.a) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if !self.is_structure(s, d) {
+            return Ok(false);
+        }
+        let Some(c) = self.find(s, env, self.ctor_at(s, d, 0)) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+        if self.param_count(s, c) != self.terms.levels_of(s, head.b).len() {
+            return Err(Stop::Later);
+        }
+        let mut ctor_ty = self.instantiate_decl(s, c, self.decl(s, c).ty, head.b)?;
+        let mut k = 0;
+        while k < args.len() {
+            let pi = self.look(s, ctor_ty);
+            if pi.kind != PI {
+                return Err(Stop::Later);
+            }
+            ctor_ty = pi.b;
+            k += 1;
+        }
+        ctor_ty = self.terms.instantiate_rev(s, &mut self.levels, ctor_ty, &args)?;
+        loop {
+            let pi = self.look(s, ctor_ty);
+            if pi.kind != PI {
+                return Ok(true);
+            }
+            if !self.is_prop(s, env, pi.a)? && !self.is_unit_like(s, env, pi.a)? {
+                return Ok(false);
+            }
+            let x = self.local(s, pi.c, pi.a, NONE, pi.info())?;
+            let next = self.terms.instantiate1(s, &mut self.levels, pi.b, x)?;
+            ctor_ty = self.whnf(s, env, next)?;
+        }
     }
 
     /// `try_eta_struct_core`: whether `u` is `mk t.1 ... t.n`.
@@ -2129,6 +2409,16 @@ impl Checker {
         }
         if self.try_eta_struct_core(s, env, t_n, u_n)? || self.try_eta_struct_core(s, env, u_n, t_n)? {
             return Ok(true);
+        }
+        if self.v438 {
+            // `is_def_eq_unit_like`.
+            let ty = self.infer_type_core(s, env, t_n, true)?;
+            let t_type = self.whnf(s, env, ty)?;
+            if !self.is_unit_like(s, env, t_type)? {
+                return Ok(false);
+            }
+            let u_type = self.infer_type_core(s, env, u_n, true)?;
+            return self.is_def_eq_core(s, env, t_type, u_type);
         }
         // `try_string_lit_expansion`, one way and the other.
         let mut k = 0;

@@ -22,7 +22,9 @@ fn reason(what: What) -> &'static str {
         What::Store(Fault::NoExpr) => "it names an expression that isn't defined before it",
         What::Store(Fault::TooLarge) => "it is larger than Orleans can hold",
         What::Store(Fault::NotDigits) => "a number isn't written in decimal digits",
+        What::Store(Fault::NotHex) => "a byte array isn't written in pairs of lowercase hexadecimal digits",
         What::Store(Fault::Open) => "a declaration has a loose bound variable",
+        What::Store(Fault::OpenStored) => "a declaration has a loose bound variable",
         What::Store(Fault::Redeclared) => "it declares a name again",
     }
 }
@@ -84,13 +86,18 @@ fn main() {
             eprintln!("orleans: can't read {}", path);
             std::process::exit(2);
         }
+        Err(Failure::Malformed(line, what)) => {
+            // Lean's reader refuses the file, which is Lean's rejection of it.
+            println!("rejected: line {} isn't of the format: {}", line, reason(what));
+            std::process::exit(1);
+        }
         Err(Failure::Refused(line, what)) => {
             eprintln!("orleans: declined {} at line {}: {}", path, line, reason(what));
             std::process::exit(2);
         }
-        Ok((mut store, _)) if command == "check" => {
+        Ok((mut store, info)) if command == "check" => {
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            match replay(&mut store, env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads) {
+            match replay(&mut store, info.is_3_2(), env::var("ORLEANS_TRACE").is_ok(), env::var("ORLEANS_SLOW").is_ok(), &env::var("ORLEANS_ONLY").unwrap_or(String::new()), threads) {
                 Ok(Outcome::Accepted) => println!("accepted"),
                 Ok(Outcome::Rejected(decl, why)) => {
                     println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);

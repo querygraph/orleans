@@ -26,6 +26,14 @@ pub const PARTIAL: u32 = 2;
 pub const K: u32 = 4;
 pub const IS_REC: u32 = 8;
 pub const IS_REFLEXIVE: u32 = 16;
+/// The flags that format 3.2 gives an inductive type; `K` is its `isK`. They are the file's
+/// claims, and the kernel checks each.
+pub const HAS_ETA: u32 = 32;
+pub const HAS_LARGE_ELIM: u32 = 64;
+pub const HAS_PROJECTIONS: u32 = 128;
+pub const IS_IMPREDICATIVE: u32 = 256;
+/// Set on an inductive type whose record had the flags of format 3.2, and not `isReflexive`.
+pub const OF_3_2: u32 = 512;
 
 /// A definition's hint, in `hint`: opaque, abbreviation, or a regular definition's height plus 2.
 pub const HINT_OPAQUE: u32 = 0;

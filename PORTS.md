@@ -16,8 +16,11 @@ Orleans differs on purpose, the difference is in the last column.
 | `orleans_kernel` (not started) | `engines/slean-kernel/src/{level,nbe/*,tc}.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | | |
 | `kernel/src/level.rt` | `engines/slean-kernel/src/level.rs` | `src/kernel/level.rs` | Lean v4.37.0 `src/kernel/level.cpp` | Follows Lean's file itself, function by function; order of `max` arguments by name as slean (FR106), where Gruszka goes by id and compares completely |
 
-Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), reviewed at
-v4.37.0; the export format is `~/src/lean/lean4export`, format 3.1.0.
+Lean itself: the kernel is `src/kernel` of `~/src/lean/lean4` (a sparse clone), followed at
+v4.37.0 for files of format 3.1 and at v4.38.0-rc2 for files of format 3.2; the replay is
+`src/Lean/Replay.lean` of each, and the reader's strictness for 3.2 is that of
+`src/LeanExport/Parse.lean` and `Scan/Scanner.lean` of v4.38.0-rc2. In the code a rule of 4.38
+stands under `v438`. The export format is `~/src/lean/lean4export`, 3.1.0 and 3.2.0.
 
 Reviews of the references are in `reviews/`, one file a review, named by its date. The Arena's
 checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under

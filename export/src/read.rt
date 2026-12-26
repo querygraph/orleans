@@ -7,12 +7,18 @@ use std::io::Read;
 use std::thread;
 use std::time::Instant;
 
-/// The versions of the export format that `record` decodes: 3.1, which Lean 4.35 to 4.37 write.
-/// Lean 4.38 writes 3.2, with flags on inductive types and byte array literals.
-const FORMAT_MAJOR: &[u8] = b"3.1.";
+/// The versions of the export format that `record` decodes: 3.1, which Lean 4.35 to 4.37 write,
+/// and 3.2 of Lean 4.38, with flags on inductive types and byte array literals.
+const FORMAT_3_1: &[u8] = b"3.1.";
+const FORMAT_3_2: &[u8] = b"3.2.";
 
-/// The Lean whose checker Orleans is held against for that format (DESIGN.md, section 2).
-const ORACLE_LEAN: &[u8] = b"4.37.";
+/// The Lean whose checker Orleans is held against for each format (DESIGN.md, section 2).
+const ORACLE_3_1: &[u8] = b"4.37.";
+const ORACLE_3_2: &[u8] = b"4.38.";
+
+fn starts(text: &[u8], with: &[u8]) -> bool {
+    text.len() >= with.len() && text[..with.len()] == *with
+}
 
 /// What a file said about itself, and what reading it took.
 #[derive(Drop)]
@@ -30,7 +36,13 @@ impl Info {
     /// Whether the file is of the pair of format and Lean version that Orleans is held against.
     /// A file of the format from another Lean is read, and a verdict on it has no oracle.
     pub fn has_oracle(&self) -> bool {
-        self.lean.len() >= ORACLE_LEAN.len() && self.lean[..ORACLE_LEAN.len()] == *ORACLE_LEAN
+        starts(&self.lean, if self.is_3_2() { ORACLE_3_2 } else { ORACLE_3_1 })
+    }
+
+    /// Whether the file is of format 3.2, which is checked by Lean 4.38's rules; one of 3.1 is
+    /// checked by Lean 4.37's.
+    pub fn is_3_2(&self) -> bool {
+        starts(&self.format, FORMAT_3_2)
     }
 }
 
@@ -40,6 +52,25 @@ pub enum Failure {
     Io,
     /// The file was refused at about this line, counted from 1.
     Refused(u64, What),
+    /// A file of format 3.2 that Lean 4.38's reader refuses, at this line: Lean rejects it.
+    Malformed(u64, What),
+}
+
+/// Whether Lean 4.38's reader is sure to refuse the file for this: an id out of order or not
+/// defined, a second declaration of a name, a byte array that isn't written as one. For the
+/// rest this reader may be the narrower one.
+fn sure(what: What) -> bool {
+    match what {
+        What::Order => true,
+        What::Store(Fault::NoName) => true,
+        What::Store(Fault::NoLevel) => true,
+        What::Store(Fault::NoExpr) => true,
+        What::Store(Fault::Redeclared) => true,
+        What::Store(Fault::NotHex) => true,
+        // Lean's reader takes it, and its kernel doesn't.
+        What::Store(Fault::OpenStored) => true,
+        _ => false,
+    }
 }
 
 fn stored<T>(result: Result<T, Fault>) -> Result<T, What> {
@@ -72,7 +103,7 @@ fn plain(words: &[u32], at: usize, kind: DeclKind, store: &mut Store) -> Result<
     stored(store.plain(kind, words[at + 3], words[at + 4], words[at], params, words[at + 1], words[at + 2], all, block))
 }
 
-fn inductive(words: &[u32], start: usize, store: &mut Store) -> Result<(), What> {
+fn inductive(words: &[u32], start: usize, store: &mut Store, of_3_2: bool) -> Result<(), What> {
     let block = store.block();
     let mut at = start + 3;
     let mut parts = 0;
@@ -86,6 +117,9 @@ fn inductive(words: &[u32], start: usize, store: &mut Store) -> Result<(), What>
             let ty = words[at + 1];
             let flags = words[at + 2];
             if part == 0 {
+                if (flags & orleans_term::decl::OF_3_2 != 0) != of_3_2 {
+                    return Err(if of_3_2 { What::Missing } else { What::Syntax });
+                }
                 let numbers = [words[at + 3], words[at + 4], words[at + 5]];
                 let (params, next) = span(words, at + 6);
                 let (all, next) = span(words, next);
@@ -163,6 +197,14 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
             let id = stored(store.string(&text[from..to]))?;
             placed(record, next, id)
         }
+        Tag::Bytes => {
+            if !info.is_3_2() {
+                return Err(What::Syntax);
+            }
+            let next = store.nodes.len();
+            let id = stored(store.bytes(&text[from..to]))?;
+            placed(record, next, id)
+        }
         Tag::MData => {
             let next = store.nodes.len();
             let id = stored(store.mdata(record.a))?;
@@ -199,13 +241,13 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
         Tag::Thm => plain(words, record.a as usize, DeclKind::Thm, store),
         Tag::Opaque => plain(words, record.a as usize, DeclKind::Opaque, store),
         Tag::Quot => plain(words, record.a as usize, DeclKind::Quot, store),
-        Tag::Inductive => inductive(words, record.a as usize, store),
+        Tag::Inductive => inductive(words, record.a as usize, store, info.is_3_2()),
         Tag::Meta => {
             if info.format.len() > 0 {
                 return Err(What::Syntax);
             }
             let format = &text[record.a as usize..(record.a + record.b) as usize];
-            if format.len() < FORMAT_MAJOR.len() || format[..FORMAT_MAJOR.len()] != *FORMAT_MAJOR {
+            if !starts(format, FORMAT_3_1) && !starts(format, FORMAT_3_2) {
                 return Err(What::Version);
             }
             info.format.extend_from_slice(format);
@@ -296,10 +338,21 @@ impl Reading {
         let start = Instant::now();
         for batch in self.batches.iter() {
             // The records before a refused line are sound, and one of them may be refused first.
-            if let Err((at, what)) = resolve(batch, &mut self.store, &mut self.info) {
+            let resolved = resolve(batch, &mut self.store, &mut self.info);
+            let strict = self.info.is_3_2();
+            if strict && batch.dirty != 0 {
+                return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
+            }
+            if let Err((at, what)) = resolved {
+                if strict && sure(what) {
+                    return Err(Failure::Malformed(self.line + at as u64, what));
+                }
                 return Err(Failure::Refused(self.line + at as u64, what));
             }
             if let Some(what) = batch.refused {
+                if strict && batch.fault {
+                    return Err(Failure::Malformed(self.line + batch.line as u64, what));
+                }
                 return Err(Failure::Refused(self.line + batch.line as u64, what));
             }
             self.line += batch.records.len() as u64;

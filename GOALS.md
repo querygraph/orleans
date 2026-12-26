@@ -377,6 +377,65 @@ record and a name number above 32 bits.
   never writes: a name written twice under two ids, and a number in a name of
   2^63 or more, are declined.
 
+### Format 3.2 and Lean 4.38, 2026-12-25
+
+The pair the Arena runs: lean4export 3.2 files, held against `leanchecker` of
+Lean 4.38.0-rc2 (the Arena pins rc1; the kernel is the same). A file's format
+picks the rules (`Checker::rules`): 3.1 keeps Lean 4.37's, 3.2 gets 4.38's.
+
+- **Reader**: the five flags of an inductive type (`hasEta`, `hasLargeElim`,
+  `hasProjections`, `isImpredicative`, `isK`; no `isReflexive`), byte array
+  literals, and a string checked as Lean's scanner checks it (UTF-8, no control
+  byte, no lone surrogate). What Lean's reader is sure to refuse is a
+  rejection (`Failure::Malformed`): an id out of order or not defined, a name
+  declared twice, a byte array not in lowercase hex, such a string; and a
+  loose variable in a declaration the replay gives the kernel. Other refusals
+  stay declines, since this reader may be the narrower one.
+- **Levels**: `is_equivalent` and `is_geq` fall back to the complete normal
+  form of 4.38 (`Levels::complete`).
+- **Checker**: projections by the flag; `String` and `ByteArray` literals
+  through their first field; `whnf_core_cached`; `ByteArray.size` and
+  `getAsNat!`; theorems never unfold; eta for a recursor short of its major
+  premise; unit-like types by `is_unit_like`; rules instantiated at once.
+- **Inductive types**: the flags are claims and are checked; constructors are
+  checked with the types as axioms; no rules without large elimination; the
+  nested occurrences are checked before the constructors are restored; a
+  block is the types of an `all`, wherever the file has them, and the kernel
+  makes a recursor that the file lacks.
+- **Replay**: `String`, `ByteArray`, `UInt8.ofNat` first; `all` has to hold
+  the type and stored types with stored constructors; a type, a constructor
+  and the quotient's four are compared with the kernel's.
+- **Depth**: 200,000 calls of the checker and 500,000 of a traversal, on the
+  1 GB stacks, where 2,500 and 20,000 declined eight of the Arena's `perf`
+  tests.
+
+Measured against Lean 4.38.0-rc2 in `orleans-bench`:
+
+| Input | Agree | Wrong | Declined |
+| --- | --- | --- | --- |
+| `Lean438.ndjson` (export of `Lean`) | accepted | | |
+| The Arena's 505 tests (`tools/arena.sh`) | 501 | 0 | 4 |
+| The 157 crafted files of format 3.2 | 48 | 0 | 109 |
+
+- The four: two files that say format 3.1 with ids out of order (`either` in
+  the Arena), a byte array written as a number, and
+  `perf/discarded-argument-chain`, which Lean doesn't finish in 15 minutes
+  either.
+- Of the 109, 96 are from a pre-release exporter and have `isReflexive`
+  beside the flags: Lean rejects them as unknown keys and this reader
+  declines them. Nine turn on the name of a `let` inside the parameters of a
+  nested occurrence, which a term here doesn't keep, and four give one name
+  two ids.
+- **The Arena expects more than Lean on 21 tests** (`bad-prelude`): files
+  that redefine `Nat`, its operations or `String` wrongly and then use
+  literals. Lean's kernel accepts them and the Arena's entry for it declines
+  the group. Orleans follows Lean and accepts; to score there it has to
+  check the prelude's definitions before it trusts a literal. Open.
+- Slow there: `perf/unit-like-eta-fail` 77 s and `bugs/bvar-index-overflow`
+  31 s on one thread.
+- The 4.37 pair is as it was: `Lean.ndjson` accepted, 17 of 19 oracle cases,
+  no wrong verdict on the 553 crafted files of format 3.1.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
@@ -384,9 +443,10 @@ record and a name number above 32 bits.
    the first id, the count and the largest need of each kind, and builds the
    loose bound and mask for terms whose children are built; the rest (45%
    in 4 MiB chunks) in file order after.
-2. **Format 3.2 and Lean 4.38** (`reviews/2026-12-25-lean-4.38-format.md`):
-   the flags, byte arrays, UTF-8 checked; an export of `Lean` by 4.38 to test
-   with. The Arena needs this.
+2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
+   refused line (RFC 8259 and the schema), so every malformed file is a
+   rejection; names with two ids; the name of a `let`; the prelude check the
+   Arena wants; the two slow tests.
 3. **Store**: 16 or 8 bytes a term with cold fields beside; proofs' terms
    apart from the rest, so they can be dropped when their theorem is checked.
 4. **Kernel** (G9.2), in `kernel/`: levels are in, by 4.37's rules (4.38's

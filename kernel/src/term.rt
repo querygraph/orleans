@@ -30,8 +30,10 @@ pub const NAT: u32 = 8;
 pub const BIGNAT: u32 = 9;
 pub const STR: u32 = 10;
 pub const MDATA: u32 = 11;
+/// A byte array literal, as `STR`.
+pub const BYTES: u32 = 12;
 /// A free variable. `a`: its number, which no other variable of the checker has.
-pub const FVAR: u32 = 12;
+pub const FVAR: u32 = 13;
 
 pub const HAS_PARAM: u32 = 1;
 pub const HAS_FVAR: u32 = 2;
@@ -42,7 +44,7 @@ pub const INFO_SHIFT: u32 = 3;
 const CARRIED: u32 = HAS_PARAM | HAS_FVAR;
 
 /// How deep a traversal goes before the file is declined. Lean has no such number.
-const DEPTH: u32 = 20_000;
+const DEPTH: u32 = 500_000;
 const LIMIT: usize = 0xffff_ffff;
 
 /// A term, with the fields of the store's node: see `orleans_term::expr::Kind`.
@@ -389,7 +391,7 @@ impl Terms {
                 k += 1;
             }
             h
-        } else if kind == STR {
+        } else if kind == STR || kind == BYTES {
             bytes_hash(h, &store.text[a as usize..(a + b) as usize])
         } else {
             mix(h, self.hash_at(store, a))
@@ -539,6 +541,10 @@ impl Terms {
         let at = self.pool.len() as u32;
         self.pool.extend_from_slice(limbs);
         self.make(store, levels, BIGNAT, at, limbs.len() as u32, 0, 0, 0)
+    }
+
+    pub fn bytes(&mut self, store: &Store, levels: &Levels, start: u32, len: u32) -> Result<u32, Stop> {
+        self.make(store, levels, BYTES, start, len, 0, 0, 0)
     }
 
     pub fn mdata(&mut self, store: &Store, levels: &Levels, of: u32) -> Result<u32, Stop> {
@@ -793,6 +799,41 @@ impl Terms {
         self.equal_at(store, levels, x, y, 0)
     }
 
+    /// `is_equal(x, y, true)` of Lean 4.38: `==` where binders' names and marks count too. The
+    /// name of a `let` isn't kept, so it isn't compared.
+    pub fn equal_binders(&mut self, store: &Store, levels: &Levels, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        if x == y {
+            return Ok(true);
+        }
+        let s = self.look(store, x);
+        let t = self.look(store, y);
+        if s.hash != t.hash || s.kind != t.kind {
+            return Ok(false);
+        }
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        if s.kind == LAM || s.kind == PI {
+            Ok(s.c == t.c
+                && s.info() == t.info()
+                && self.equal_binders(store, levels, s.a, t.a, depth + 1)?
+                && self.equal_binders(store, levels, s.b, t.b, depth + 1)?)
+        } else if s.kind == APP {
+            Ok(self.equal_binders(store, levels, s.b, t.b, depth + 1)? && self.equal_binders(store, levels, s.a, t.a, depth + 1)?)
+        } else if s.kind == LET {
+            Ok((s.bits & NONDEP) == (t.bits & NONDEP)
+                && self.equal_binders(store, levels, s.a, t.a, depth + 1)?
+                && self.equal_binders(store, levels, s.b, t.b, depth + 1)?
+                && self.equal_binders(store, levels, s.c, t.c, depth + 1)?)
+        } else if s.kind == PROJ {
+            Ok(s.a == t.a && s.b == t.b && self.equal_binders(store, levels, s.c, t.c, depth + 1)?)
+        } else if s.kind == MDATA {
+            self.equal_binders(store, levels, s.a, t.a, depth + 1)
+        } else {
+            self.equal(store, levels, x, y)
+        }
+    }
+
     fn equal_at(&mut self, store: &Store, levels: &Levels, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
         if x == y {
             return Ok(true);
@@ -840,7 +881,7 @@ impl Terms {
             s.a == t.a && s.b == t.b
         } else if s.kind == BIGNAT {
             s.b == t.b && self.pool[s.a as usize..(s.a + s.b) as usize] == self.pool[t.a as usize..(t.a + t.b) as usize]
-        } else if s.kind == STR {
+        } else if s.kind == STR || s.kind == BYTES {
             s.b == t.b && store.text[s.a as usize..(s.a + s.b) as usize] == store.text[t.a as usize..(t.a + t.b) as usize]
         } else {
             self.equal_at(store, levels, s.a, t.a, depth + 1)?

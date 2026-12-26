@@ -24,7 +24,9 @@ Rattle.
   with someone's uncommitted work is skipped and has to be looked at by hand. LeanOx's `tools/pull-references.sh` updates the same
   `slean` and `gruszka` clones.
 - Kernel inputs: `~/src/lean/exports/Lean.ndjson` (0.8 GB) and
-  `Mathlib.ndjson` (6.5 GB), lean4export 3.1.0 from Lean 4.37.0.
+  `Mathlib.ndjson` (6.5 GB), lean4export 3.1.0 from Lean 4.37.0. In the bench container only:
+  `/work/exports/Lean438.ndjson`, format 3.2.0 from Lean 4.38.0-rc2, which is the pair the
+  Arena runs.
 - Rattle: `~/src/rattle` (`rattle/` the language, `antt/` the prover). Read
   `~/src/rattle/skills/rattle/SKILL.md` and `rattle/docs/GUIDE.md` before
   writing `.rt` or `.antt`.
@@ -39,6 +41,8 @@ Rattle.
 
 - `rat build --release` writes `cli/.rat/orleans`, a static x86-64 Linux
   executable. `rat test` runs the tests in rat's container.
+- `tools/arena.sh sync|build|lean|check` builds the Lean Kernel Arena's tests in the container
+  with Lean 4.38.0-rc2, asks Lean about each, and compares Orleans with both.
 - `tools/bench.sh sync` builds slean and Gruszka in the container
   `orleans-bench`; `tools/bench.sh read` builds Orleans, copies it there and
   times all three on `/work/exports/Lean.ndjson`.

@@ -1,4 +1,5 @@
-//! Inductive types and the quotient, after `inductive.cpp` and `quot.cpp` of Lean 4.37.0:
+//! Inductive types and the quotient, after `inductive.cpp` and `quot.cpp` of Lean 4.37.0, and
+//! of Lean 4.38.0-rc2 where `v438` is set (a file of format 3.2):
 //! `environment::add_inductive` with `elim_nested_inductive_fn`, `add_inductive_fn` and
 //! `restore_nested`, and `environment::add_quot`.
 //!
@@ -14,10 +15,10 @@
 //! says otherwise is declined, since later declarations are checked against the file's. So is a
 //! record that lacks a recursor that Lean would make.
 
-use crate::check::{reject, Checker, Env, NONE, SAFE_MODE};
+use crate::check::{find_name, reject, Checker, Env, NONE, SAFE_MODE};
 use crate::level::Stop;
 use crate::term::{Tm, APP, BVAR, CONST, LAM, LET, MDATA, NONDEP, PI, PROJ};
-use orleans_term::decl::{IS_REC, K, UNSAFE};
+use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, IS_IMPREDICATIVE, IS_REC, K, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};
 
 const NO_DECL: usize = 0xffff_ffff_ffff;
@@ -45,6 +46,9 @@ struct Type {
     /// applied to its parameters, over `Block::nest_params` (`m_nested_aux`).
     source: usize,
     nested: u32,
+    /// Lean 4.38's flags of the type, as the file gives them, or as `elim_nested` gives them to
+    /// an auxiliary type.
+    flags: u32,
 }
 
 /// The fields of `elim_nested_inductive_fn` and of `add_inductive_fn`, and where the file has
@@ -62,6 +66,10 @@ struct Block {
     /// `m_ind_types`: the block's own types, `norig` of them, then the auxiliary ones.
     types: Vec<Type>,
     norig: usize,
+    /// Each type's recursor's name: the file's, or one made here if the file has no such name.
+    rec_names: Vec<u32>,
+    /// Lean 4.38: the file lacks a recursor that the kernel makes.
+    missing: bool,
     /// The file's declarations of the block's own types and of their constructors, and of each
     /// type's recursor, the auxiliary ones too.
     ftypes: Vec<usize>,
@@ -80,6 +88,11 @@ struct Block {
     nindices: Vec<usize>,
     result_level: u32,
     is_not_zero: bool,
+    /// Lean 4.38: `m_is_impredicative`, `m_has_large_elim`, `m_has_projs`, `m_has_eta`.
+    impredicative: bool,
+    large_elim: bool,
+    has_projs: Vec<bool>,
+    has_eta: Vec<bool>,
     is_rec: bool,
     params: Vec<u32>,
     ind_cnsts: Vec<u32>,
@@ -93,6 +106,48 @@ struct Block {
     /// What was declared: each type's constructors and its recursor.
     ctor_decls: Vec<Vec<usize>>,
     rec_decls: Vec<usize>,
+}
+
+fn empty_block(from: usize, to: usize, params_at: u32, nparams: usize, count: usize, file_ctors: usize, file_recs: usize) -> Block {
+    Block {
+        from,
+        to,
+        lparams: Vec::new(),
+        params_at,
+        levels: Vec::new(),
+        nparams,
+        types: Vec::new(),
+        norig: count,
+        rec_names: Vec::new(),
+        missing: false,
+        ftypes: Vec::new(),
+        fctors: Vec::new(),
+        frecs: Vec::new(),
+        file_ctors,
+        file_recs,
+        nest_params: Vec::new(),
+        virt_base: 0,
+        virt_type: Vec::new(),
+        virt_ctor: Vec::new(),
+        nindices: Vec::new(),
+        result_level: 0,
+        is_not_zero: false,
+        impredicative: false,
+        large_elim: false,
+        has_projs: Vec::new(),
+        has_eta: Vec::new(),
+        is_rec: false,
+        params: Vec::new(),
+        ind_cnsts: Vec::new(),
+        elim_level: 0,
+        k_target: false,
+        infos: Vec::new(),
+        rec_lparams: Vec::new(),
+        rec_params_at: 0,
+        rec_levels: Vec::new(),
+        ctor_decls: Vec::new(),
+        rec_decls: Vec::new(),
+    }
 }
 
 /// Whether a name is this string under this prefix.
@@ -537,7 +592,20 @@ impl Checker {
         let iparams = self.replace_params(s, b, ias, as_)?;
         let mut k = b.norig;
         while k < b.types.len() {
-            if self.equal(s, b.types[k].nested, iparams)? {
+            let same = if self.v438 {
+                self.terms.equal_binders(s, &self.levels, b.types[k].nested, iparams, 0)?
+            } else {
+                self.equal(s, b.types[k].nested, iparams)?
+            };
+            if same && self.v438 {
+                // Lean 4.38 compares the names of `let`s here too, and a term keeps none: with a
+                // `let` in the parameters, whether Lean finds the two the same isn't known.
+                let mut budget = 100_000u32;
+                if self.has_let(s, iparams, &mut budget)? {
+                    return Err(Stop::Later);
+                }
+            }
+            if same {
                 let aux = self.terms.constant(s, &self.levels, b.types[k].name, &b.levels)?;
                 let aux = self.mk_app(s, aux, as_)?;
                 return Ok(Some(self.mk_app(s, aux, &args[i_nparams..args.len()])?));
@@ -589,10 +657,33 @@ impl Checker {
                 ctor_tys.push(ty);
                 c += 1;
             }
-            b.types.push(Type { name: aux_name, ty: aux_ty, ctor_names, ctor_tys, source: jd, nested });
+            // Lean 4.38: an auxiliary type is impredicative and eliminates as the block's first
+            // type does, has the K rule and projections as the type it copies, and has no eta.
+            let flags = (b.types[0].flags & (IS_IMPREDICATIVE | HAS_LARGE_ELIM)) | (jdecl.flags & (K | HAS_PROJECTIONS));
+            b.types.push(Type { name: aux_name, ty: aux_ty, ctor_names, ctor_tys, source: jd, nested, flags });
             jn += 1;
         }
         Ok(result)
+    }
+
+    /// Whether a term has a `let`. A walk of the tree, for a small term: `Later` past the budget.
+    fn has_let(&self, s: &Store, e: u32, budget: &mut u32) -> Result<bool, Stop> {
+        if *budget == 0 {
+            return Err(Stop::Later);
+        }
+        *budget -= 1;
+        let t = self.look(s, e);
+        if t.kind == LET {
+            Ok(true)
+        } else if t.kind == APP || t.kind == LAM || t.kind == PI {
+            Ok(self.has_let(s, t.a, budget)? || self.has_let(s, t.b, budget)?)
+        } else if t.kind == PROJ {
+            self.has_let(s, t.c, budget)
+        } else if t.kind == MDATA {
+            self.has_let(s, t.a, budget)
+        } else {
+            Ok(false)
+        }
     }
 
     /// `replace_all_nested`.
@@ -765,39 +856,7 @@ impl Checker {
         if count != inducts {
             return Err(Stop::Given);
         }
-        let mut b = Block {
-            from,
-            to,
-            lparams: Vec::new(),
-            params_at: head.params,
-            levels: Vec::new(),
-            nparams,
-            types: Vec::new(),
-            norig: count,
-            ftypes: Vec::new(),
-            fctors: Vec::new(),
-            frecs: Vec::new(),
-            file_ctors,
-            file_recs,
-            nest_params: Vec::new(),
-            virt_base: 0,
-            virt_type: Vec::new(),
-            virt_ctor: Vec::new(),
-            nindices: Vec::new(),
-            result_level: 0,
-            is_not_zero: false,
-            is_rec: false,
-            params: Vec::new(),
-            ind_cnsts: Vec::new(),
-            elim_level: 0,
-            k_target: false,
-            infos: Vec::new(),
-            rec_lparams: Vec::new(),
-            rec_params_at: 0,
-            rec_levels: Vec::new(),
-            ctor_decls: Vec::new(),
-            rec_decls: Vec::new(),
-        };
+        let mut b = empty_block(from, to, head.params, nparams, count, file_ctors, file_recs);
         let at = head.params as usize;
         let n = s.lists[at] as usize;
         b.lparams.extend_from_slice(&s.lists[at + 1..at + 1 + n]);
@@ -815,7 +874,10 @@ impl Checker {
             let decl = s.decls[d];
             let dm = decl.more as usize;
             if s.lists[dm] as usize != nparams || !same_list(s, dm + 3, m + 3) || !same_list(s, decl.params as usize, at) {
-                return Err(Stop::Given);
+                // Lean 4.38's replay compares each type of `all` with the kernel's, which has
+                // the first one's parameters and `all`: "Invalid inductive type", if the kernel
+                // takes the block at all.
+                return Err(if self.v438 { Stop::Reject(reject::IND_MISMATCH) } else { Stop::Given });
             }
             let mut list: Vec<usize> = Vec::new();
             let mut ctor_names: Vec<u32> = Vec::new();
@@ -837,7 +899,7 @@ impl Checker {
                 ctor_tys.push(s.decls[c].ty);
                 j += 1;
             }
-            b.types.push(Type { name, ty: decl.ty, ctor_names, ctor_tys, source: d, nested: NONE });
+            b.types.push(Type { name, ty: decl.ty, ctor_names, ctor_tys, source: d, nested: NONE, flags: decl.flags });
             b.ftypes.push(d);
             b.fctors.push(list);
             i += 1;
@@ -848,8 +910,11 @@ impl Checker {
     /// The file's recursor of each type of the declaration: `I.rec` for a type of the block,
     /// and `I.rec_1`, `I.rec_2` and so on under the first type for the auxiliary ones
     /// (`mk_aux_rec_name_map`).
-    fn file_recs(&self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+    fn file_recs(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
         let mut i = 0;
+        if self.v438 {
+            return self.file_recs_all(s, env, b);
+        }
         while i < b.types.len() {
             let pre = if i < b.norig { b.types[i].name } else { b.types[0].name };
             let text = if i < b.norig { numbered(b"rec", 0) } else { numbered(b"rec_", (i - b.norig + 1) as u64) };
@@ -865,9 +930,147 @@ impl Checker {
                 return Err(Stop::Given);
             }
             b.frecs.push(found);
+            b.rec_names.push(s.decls[found].name);
             i += 1;
         }
         Ok(())
+    }
+
+    /// Lean 4.38's replay compares a recursor that the file has with the kernel's of that name,
+    /// wherever the file has it, and the kernel makes the ones that the file lacks.
+    fn file_recs_all(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
+        let nnested = b.types.len() - b.norig;
+        let first = b.ftypes[0] as u32;
+        let mut i = 0;
+        while i < b.types.len() {
+            let mut found = 0u32;
+            if i < b.norig {
+                found = env.rec_of[b.ftypes[i]];
+            } else {
+                let mut k = 0;
+                while k + 2 < env.aux.len() {
+                    if env.aux[k] == first && env.aux[k + 1] as usize == i - b.norig + 1 {
+                        found = env.aux[k + 2] + 1;
+                    }
+                    k += 3;
+                }
+            }
+            if found == 0 {
+                // No stored declaration has the name: is it a name of the file at all?
+                let pre = if i < b.norig { b.types[i].name } else { b.types[0].name };
+                let text = if i < b.norig { numbered(b"rec", 0) } else { numbered(b"rec_", (i - b.norig + 1) as u64) };
+                let mut name = NONE;
+                let mut k = 1;
+                while k < s.names.nodes.len() {
+                    if name_is(s, k as u32, pre, &text) {
+                        name = k as u32;
+                        break;
+                    }
+                    k += 1;
+                }
+                if name != NONE && s.decl_of[name as usize] != 0 {
+                    // An unsafe one, which Lean's map hasn't: the kernel's stands under its name.
+                    name = NONE;
+                }
+                if name == NONE {
+                    name = self.fresh_name(s);
+                }
+                b.frecs.push(NO_DECL);
+                b.rec_names.push(name);
+                b.missing = true;
+            } else {
+                let d = (found - 1) as usize;
+                if s.decls[d].kind != DeclKind::Rec {
+                    // "constant has already been declared", here or where the other is added.
+                    return Err(Stop::Reject(reject::DECLARED));
+                }
+                b.frecs.push(d);
+                b.rec_names.push(s.decls[d].name);
+            }
+            i += 1;
+        }
+        // A stored `I.rec_n` that the kernel doesn't make: "No such recursor".
+        let mut k = 0;
+        while k + 2 < env.aux.len() {
+            if env.aux[k] == first && env.aux[k + 1] as usize > nnested && s.decls[env.aux[k + 2] as usize].kind == DeclKind::Rec {
+                return Err(Stop::Reject(reject::REC_MISMATCH));
+            }
+            k += 3;
+        }
+        Ok(())
+    }
+
+    /// Lean 4.38: the block of the inductive type `d`, which is the types of its `all` wherever
+    /// the file has them, each with the constructors that it lists.
+    fn shape_all(&self, s: &Store, d: usize) -> Result<Block, Stop> {
+        let no = Err(Stop::Reject(reject::IND_MISMATCH));
+        let head = s.decls[d];
+        let m = head.more as usize;
+        let nparams = s.lists[m] as usize;
+        let count = s.lists[m + 3] as usize;
+        let mut b = empty_block(d, d + 1, head.params, nparams, count, 0, 0);
+        let at = head.params as usize;
+        let n = s.lists[at] as usize;
+        b.lparams.extend_from_slice(&s.lists[at + 1..at + 1 + n]);
+        let mut i = 0;
+        while i < count {
+            let name = s.lists[m + 4 + i];
+            let of = s.decl_of[name as usize];
+            if of == 0 {
+                return no;
+            }
+            let o = (of - 1) as usize;
+            let decl = s.decls[o];
+            if decl.kind != DeclKind::Induct || decl.flags & UNSAFE != 0 {
+                return no;
+            }
+            if self.is_block_type(&b, name) {
+                return Err(Stop::Reject(reject::DECLARED));
+            }
+            let dm = decl.more as usize;
+            // The kernel's type has the first one's parameters and `all`: "Invalid inductive
+            // type" otherwise, if the kernel takes the block.
+            if s.lists[dm] as usize != nparams || !same_list(s, dm + 3, m + 3) || !same_list(s, decl.params as usize, at) {
+                return no;
+            }
+            let mut list: Vec<usize> = Vec::new();
+            let mut ctor_names: Vec<u32> = Vec::new();
+            let mut ctor_tys: Vec<u32> = Vec::new();
+            let ctors = dm + 4 + count;
+            let mut j = 0;
+            while j < s.lists[ctors] as usize {
+                let c_name = s.lists[ctors + 1 + j];
+                let c = s.decl_of[c_name as usize];
+                if c == 0 {
+                    return no;
+                }
+                let c = (c - 1) as usize;
+                if s.decls[c].kind != DeclKind::Ctor || s.decls[c].flags & UNSAFE != 0 {
+                    return no;
+                }
+                list.push(c);
+                ctor_names.push(c_name);
+                ctor_tys.push(s.decls[c].ty);
+                j += 1;
+            }
+            b.types.push(Type { name, ty: decl.ty, ctor_names, ctor_tys, source: o, nested: NONE, flags: decl.flags });
+            b.ftypes.push(o);
+            b.fctors.push(list);
+            i += 1;
+        }
+        Ok(b)
+    }
+
+    /// Lean 4.38's `add_inductive` for the block of the inductive type `d`.
+    pub fn check_type(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+        let mut b = self.shape_all(s, d)?;
+        self.begin(SAFE_MODE);
+        let r = self.add_inductive(s, env, &mut b);
+        self.begin(SAFE_MODE);
+        if b.missing {
+            self.missing = true;
+        }
+        r
     }
 
     /// `environment::add_inductive` for the record `from..to` of the store, or `add_quot` if it
@@ -924,7 +1127,19 @@ impl Checker {
             i += 1;
         }
         self.elim_nested(s, env, b)?;
-        self.file_recs(s, b)?;
+        if self.v438 {
+            // Lean 4.38's replay compares the file's `numNested` with the kernel's, if the kernel
+            // takes the block: "Invalid inductive type".
+            let nnested = b.types.len() - b.norig;
+            i = 0;
+            while i < b.norig {
+                if s.lists[s.decls[b.ftypes[i]].more as usize + 2] as usize != nnested {
+                    return Err(Stop::Reject(reject::IND_MISMATCH));
+                }
+                i += 1;
+            }
+        }
+        self.file_recs(s, env, b)?;
         // `add_inductive_fn::operator()`.
         i = 0;
         while i < b.lparams.len() {
@@ -940,11 +1155,23 @@ impl Checker {
         self.params.truncate(0);
         self.params.extend_from_slice(&b.lparams);
         self.check_inductive_types(s, env, b)?;
-        self.declare_inductive_types(s, b)?;
-        self.check_constructors(s, env, b)?;
-        self.declare_constructors(s, b)?;
-        self.init_elim_level(s, env, b)?;
-        self.init_k_target(s, b);
+        if self.v438 {
+            self.init_projs_eta(s, b)?;
+            self.init_k_target_flag(s, b)?;
+            self.check_large_elim(b)?;
+            self.init_elim_level(s, env, b)?;
+            // The constructors are checked where the types are there and aren't yet inductive.
+            self.declare_types_as_axioms(s, b);
+            self.check_constructors(s, env, b)?;
+            self.declare_inductive_types(s, b)?;
+            self.declare_constructors(s, b)?;
+        } else {
+            self.declare_inductive_types(s, b)?;
+            self.check_constructors(s, env, b)?;
+            self.declare_constructors(s, b)?;
+            self.init_elim_level(s, env, b)?;
+            self.init_k_target(s, b);
+        }
         self.mk_rec_infos(s, env, b)?;
         self.declare_recursors(s, env, b)?;
         self.check_recursors(s, env, b)?;
@@ -995,8 +1222,21 @@ impl Checker {
             if idx == 0 {
                 b.result_level = level;
                 b.is_not_zero = self.levels.is_not_zero(level)?;
-            } else if !self.levels.is_equivalent(s, level, b.result_level)? {
-                return Err(Stop::Reject(reject::IND_UNIVERSE));
+                b.large_elim = b.types[0].flags & HAS_LARGE_ELIM != 0;
+                b.impredicative = b.types[0].flags & IS_IMPREDICATIVE != 0;
+                if self.v438 && b.impredicative && !self.levels.normalizes_to_zero(s, level) {
+                    return Err(Stop::Reject(reject::IND_FLAGS));
+                }
+            } else {
+                if !self.levels.is_equivalent(s, level, b.result_level)? {
+                    return Err(Stop::Reject(reject::IND_UNIVERSE));
+                }
+                if self.v438
+                    && ((b.types[idx].flags & IS_IMPREDICATIVE != 0) != b.impredicative
+                        || (b.types[idx].flags & HAS_LARGE_ELIM != 0) != b.large_elim)
+                {
+                    return Err(Stop::Reject(reject::IND_FLAGS));
+                }
             }
             let c = self.terms.constant(s, &self.levels, b.types[idx].name, &b.levels)?;
             b.ind_cnsts.push(c);
@@ -1030,6 +1270,126 @@ impl Checker {
         Ok(false)
     }
 
+    /// Lean 4.38's `init_projs_eta`: the flags `hasProjections` and `hasEta` are claims.
+    fn init_projs_eta(&mut self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+        let no = Err(Stop::Reject(reject::IND_FLAGS));
+        let mut idx = 0;
+        while idx < b.types.len() {
+            let flags = b.types[idx].flags;
+            if flags & HAS_PROJECTIONS == 0 {
+                if flags & HAS_ETA != 0 {
+                    return no;
+                }
+                b.has_projs.push(false);
+                b.has_eta.push(false);
+                idx += 1;
+                continue;
+            }
+            if b.types[idx].ctor_tys.len() != 1 || b.nindices[idx] != 0 || b.impredicative {
+                return no;
+            }
+            b.has_projs.push(true);
+            if flags & HAS_ETA != 0 {
+                if self.is_rec(s, b)? {
+                    return no;
+                }
+                b.has_eta.push(true);
+            } else {
+                b.has_eta.push(false);
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    /// Lean 4.38's `init_K_target`: the flag `isK` is a claim.
+    fn init_k_target_flag(&mut self, s: &Store, b: &mut Block) -> Result<(), Stop> {
+        let no = Err(Stop::Reject(reject::IND_FLAGS));
+        b.k_target = b.types[0].flags & K != 0;
+        if !b.k_target {
+            let mut i = 1;
+            while i < b.types.len() {
+                if b.types[i].flags & K != 0 {
+                    return no;
+                }
+                i += 1;
+            }
+            return Ok(());
+        }
+        if b.types.len() != 1 || !self.levels.normalizes_to_zero(s, b.result_level) || b.types[0].ctor_tys.len() != 1 {
+            return no;
+        }
+        let rest = self.under_pis(s, b.types[0].ctor_tys[0], b.nparams);
+        if rest != NONE && self.look(s, rest).kind == PI {
+            return no;
+        }
+        Ok(())
+    }
+
+    /// Lean 4.38's `check_large_elim`: the flag `hasLargeElim` is a claim.
+    fn check_large_elim(&mut self, b: &Block) -> Result<(), Stop> {
+        if !b.large_elim {
+            return Ok(());
+        }
+        if b.impredicative {
+            return Err(Stop::Reject(reject::IND_FLAGS));
+        }
+        if b.is_not_zero {
+            return Ok(());
+        }
+        if b.types.len() > 1 {
+            return Err(Stop::Reject(reject::IND_FLAGS));
+        }
+        let ctors = b.types[0].ctor_tys.len();
+        if ctors == 0 || ctors == 1 && (b.has_eta[0] || b.k_target) {
+            return Ok(());
+        }
+        Err(Stop::Reject(reject::IND_FLAGS))
+    }
+
+    /// Lean 4.38's `declare_inductive_types_as_axioms`.
+    fn declare_types_as_axioms(&mut self, s: &Store, b: &Block) {
+        let mut i = 0;
+        while i < b.types.len() {
+            let decl = Decl {
+                kind: DeclKind::Axiom,
+                flags: 0,
+                hint: 0,
+                name: b.types[i].name,
+                params: b.params_at,
+                ty: b.types[i].ty,
+                value: 0,
+                more: 0,
+                block: 0,
+            };
+            self.add_decl(s, decl);
+            i += 1;
+        }
+    }
+
+    /// The flags of the block's type `i` as the kernel has them.
+    fn type_flags(&self, b: &Block, i: usize) -> u32 {
+        let mut flags = if b.is_rec { IS_REC } else { 0 };
+        if self.v438 {
+            if b.impredicative {
+                flags |= IS_IMPREDICATIVE;
+            }
+            if b.k_target {
+                flags |= K;
+            }
+            if b.has_projs[i] {
+                flags |= HAS_PROJECTIONS;
+            }
+            if b.has_eta[i] {
+                flags |= HAS_ETA;
+            }
+            if b.large_elim {
+                flags |= HAS_LARGE_ELIM;
+            }
+        }
+        flags
+    }
+
     /// `declare_inductive_types`.
     fn declare_inductive_types(&mut self, s: &Store, b: &mut Block) -> Result<(), Stop> {
         b.is_rec = self.is_rec(s, b)?;
@@ -1049,7 +1409,7 @@ impl Checker {
             self.extra.words.extend_from_slice(&b.types[i].ctor_names);
             let decl = Decl {
                 kind: DeclKind::Induct,
-                flags: if b.is_rec { IS_REC } else { 0 },
+                flags: self.type_flags(b, i),
                 hint: 0,
                 name: b.types[i].name,
                 params: b.params_at,
@@ -1168,7 +1528,12 @@ impl Checker {
                         t = self.inst1(s, n.b, b.params[i])?;
                     } else {
                         let level = self.tc_ensure_type(s, env, n.a)?;
-                        if !(self.levels.is_geq(s, b.result_level, level)? || self.levels.normalizes_to_zero(s, b.result_level)) {
+                        let fits = if self.v438 {
+                            b.impredicative || self.levels.is_geq(s, b.result_level, level)?
+                        } else {
+                            self.levels.is_geq(s, b.result_level, level)? || self.levels.normalizes_to_zero(s, b.result_level)
+                        };
+                        if !fits {
                             return Err(Stop::Reject(reject::CTOR_UNIVERSE));
                         }
                         self.check_positivity(s, env, b, n.a, 0)?;
@@ -1281,15 +1646,22 @@ impl Checker {
     /// `init_elim_level`, with `get_rec_lparams` and `get_rec_levels`. The parameter's name is
     /// taken from the file's first recursor: without it there the file's recursor isn't Lean's.
     fn init_elim_level(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
-        if self.elim_only_at_universe_zero(s, env, b)? {
+        let at_zero = if self.v438 { !b.large_elim } else { self.elim_only_at_universe_zero(s, env, b)? };
+        if at_zero {
             b.elim_level = 0;
         } else {
             let text = elim_text(s, &b.lparams);
-            let at = s.decls[b.frecs[0]].params as usize;
-            if s.lists[at] == 0 || !name_is(s, s.lists[at + 1], 0, &text) {
-                return Err(Stop::Reject(reject::REC_MISMATCH));
-            }
-            let name = s.lists[at + 1];
+            let name = if b.frecs[0] == NO_DECL {
+                // The kernel's name for it, if the file has the name at all.
+                let found = find_name(s, &[&text]);
+                if found == NONE { self.fresh_name(s) } else { found }
+            } else {
+                let at = s.decls[b.frecs[0]].params as usize;
+                if s.lists[at] == 0 || !name_is(s, s.lists[at + 1], 0, &text) {
+                    return Err(Stop::Reject(reject::REC_MISMATCH));
+                }
+                s.lists[at + 1]
+            };
             b.elim_level = self.levels.param(name)?;
             b.rec_lparams.push(name);
             b.rec_levels.push(b.elim_level);
@@ -1486,6 +1858,10 @@ impl Checker {
             // `mk_rec_rules`.
             let mut rules: Vec<u32> = Vec::new();
             let mut j = 0;
+            // Lean 4.38: without large elimination a recursor has no rules.
+            if self.v438 && !b.large_elim {
+                j = b.types[d_idx].ctor_tys.len();
+            }
             while j < b.types[d_idx].ctor_tys.len() {
                 let mut b_u: Vec<u32> = Vec::new();
                 let mut u: Vec<u32> = Vec::new();
@@ -1496,7 +1872,7 @@ impl Checker {
                     let mut xs: Vec<u32> = Vec::new();
                     let mut indices: Vec<u32> = Vec::new();
                     let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
-                    let rec_name = s.decls[b.frecs[target]].name;
+                    let rec_name = b.rec_names[target];
                     let mut rec_app = self.terms.constant(s, &self.levels, rec_name, &b.rec_levels)?;
                     rec_app = self.mk_app(s, rec_app, &b.params)?;
                     rec_app = self.mk_app(s, rec_app, &cs)?;
@@ -1537,7 +1913,7 @@ impl Checker {
                 kind: DeclKind::Rec,
                 flags: if b.k_target { K } else { 0 },
                 hint: 0,
-                name: s.decls[b.frecs[d_idx]].name,
+                name: b.rec_names[d_idx],
                 params: b.rec_params_at,
                 ty: rec_ty,
                 value: 0,
@@ -1673,7 +2049,7 @@ impl Checker {
             self.extra.words.extend_from_slice(&b.types[i].ctor_names);
             let decl = Decl {
                 kind: DeclKind::Induct,
-                flags: if b.is_rec { IS_REC } else { 0 },
+                flags: self.type_flags(b, i),
                 hint: 0,
                 name: b.types[i].name,
                 params: b.params_at,
@@ -1683,6 +2059,20 @@ impl Checker {
                 block: 0,
             };
             self.add_decl(s, decl);
+            i += 1;
+        }
+        if self.v438 {
+            // Lean 4.38 checks the nested occurrences here, where the types are declared and
+            // their constructors aren't yet.
+            self.renew();
+            i = b.norig;
+            while i < b.types.len() {
+                self.infer_type_core(s, env, b.types[i].nested, false)?;
+                i += 1;
+            }
+        }
+        i = 0;
+        while i < b.norig {
             let mut j = 0;
             while j < ctor_tys[i].len() {
                 let more = self.words_at(s);
@@ -1725,7 +2115,7 @@ impl Checker {
                 kind: DeclKind::Rec,
                 flags: if b.k_target { K } else { 0 },
                 hint: 0,
-                name: s.decls[b.frecs[i]].name,
+                name: b.rec_names[i],
                 params: b.rec_params_at,
                 ty: rec_tys[i],
                 value: 0,
@@ -1737,7 +2127,7 @@ impl Checker {
         }
         // The nested occurrences, over the parameters that `elim_nested` opened.
         self.renew();
-        i = b.norig;
+        i = if self.v438 { b.types.len() } else { b.norig };
         while i < b.types.len() {
             self.infer_type_core(s, env, b.types[i].nested, false)?;
             i += 1;
@@ -1801,15 +2191,20 @@ impl Checker {
             }
             i += 1;
         }
-        if listed != b.file_ctors {
+        // In Lean 4.38 a constructor or a recursor that no block makes is the replay's to find.
+        if !self.v438 && listed != b.file_ctors {
             return Err(Stop::Reject(reject::CTOR_MISMATCH));
         }
         let no = Err(Stop::Reject(reject::REC_MISMATCH));
-        if b.file_recs != b.types.len() {
+        if !self.v438 && b.file_recs != b.types.len() {
             return no;
         }
         i = 0;
         while i < b.types.len() {
+            if b.frecs[i] == NO_DECL {
+                i += 1;
+                continue;
+            }
             let file = s.decls[b.frecs[i]];
             let made = self.decl(s, b.rec_decls[i]);
             let m = file.more as usize;
@@ -1877,7 +2272,12 @@ impl Checker {
             let file = s.decls[b.ftypes[i]];
             let m = file.more as usize;
             if s.lists[m + 1] as usize != b.nindices[i] || s.lists[m + 2] as usize != nnested || (file.flags & IS_REC != 0) != b.is_rec {
-                return Err(Stop::Given);
+                // Lean 4.38's replay compares the file's type with the kernel's; 4.37's doesn't.
+                return Err(if self.v438 { Stop::Reject(reject::IND_MISMATCH) } else { Stop::Given });
+            }
+            let all = IS_REC | K | HAS_ETA | HAS_LARGE_ELIM | HAS_PROJECTIONS | IS_IMPREDICATIVE;
+            if self.v438 && (file.flags & all) != (self.type_flags(b, i) & all) {
+                return Err(Stop::Reject(reject::IND_MISMATCH));
             }
             i += 1;
         }
@@ -1946,39 +2346,69 @@ impl Checker {
                 return Err(Stop::Reject(reject::QUOT_EQ));
             }
         }
-        // The file's `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`.
+        // The file's `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind`. Lean 4.38's replay compares
+        // each with the kernel's ("Invalid quotient constant"), and refuses a quotient constant
+        // under another name; 4.37's takes the kernel's whatever the file says.
+        let differs = if self.v438 { Stop::Reject(reject::QUOT_MISMATCH) } else { Stop::Given };
+        let names = [known.quot, known.quot_mk, known.quot_lift, known.quot_ind];
         let mut k = from;
         while k < to {
             if s.decls[k].kind != DeclKind::Quot {
                 return Err(Stop::Given);
             }
+            let name = s.decls[k].name;
+            if self.v438 && name != names[0] && name != names[1] && name != names[2] && name != names[3] {
+                return Err(differs);
+            }
             k += 1;
         }
-        let names = [known.quot, known.quot_mk, known.quot_lift, known.quot_ind];
         let mut decls: Vec<usize> = Vec::new();
         let mut h = 0;
         while h < 4 {
             if names[h] == NONE || s.decl_of[names[h] as usize] == 0 {
+                // The kernel has the four, and here a later declaration can't find this one.
+                if self.v438 {
+                    self.missing = true;
+                    decls.push(NO_DECL);
+                    h += 1;
+                    continue;
+                }
                 return Err(Stop::Given);
             }
             let found = (s.decl_of[names[h] as usize] - 1) as usize;
             let decl = s.decls[found];
-            if decl.kind != DeclKind::Quot || decl.hint as usize != h || decl.flags & UNSAFE != 0 {
+            if decl.flags & UNSAFE != 0 {
+                if self.v438 {
+                    self.missing = true;
+                    decls.push(NO_DECL);
+                    h += 1;
+                    continue;
+                }
                 return Err(Stop::Given);
+            }
+            if decl.kind != DeclKind::Quot || decl.hint as usize != h {
+                return Err(differs);
             }
             let at = decl.params as usize;
             let count = s.lists[at] as usize;
             if count != (if h == 2 { 2 } else { 1 }) || !name_is(s, s.lists[at + 1], 0, b"u") {
-                return Err(Stop::Given);
+                return Err(differs);
             }
             if h == 2 && !name_is(s, s.lists[at + 2], 0, b"v") {
-                return Err(Stop::Given);
+                return Err(differs);
             }
             decls.push(found);
             h += 1;
         }
-        let u_name = s.lists[s.decls[decls[0]].params as usize + 1];
-        let v_name = s.lists[s.decls[decls[2]].params as usize + 2];
+        // The parameters' names are `u` and `v`: the file's, or made here if it has none.
+        let mut u_name = find_name(s, &[b"u"]);
+        if u_name == NONE {
+            u_name = self.fresh_name(s);
+        }
+        let mut v_name = find_name(s, &[b"v"]);
+        if v_name == NONE {
+            v_name = self.fresh_name(s);
+        }
         let u = self.levels.param(u_name)?;
         let v = self.levels.param(v_name)?;
         let sort_u = self.terms.sort(s, &self.levels, u)?;
@@ -1989,9 +2419,16 @@ impl Checker {
         // Under α: α → α → Prop.
         let rel = self.pi(s, v1, prop)?;
         let rel = self.pi(s, v0, rel)?;
-        // Quot: {α : Sort u} → (r : α → α → Prop) → Sort u. Lean's master has `Sort (max 1 u)`
-        // here since 4.37.0: a change to follow with the next version.
-        let t = self.pi(s, rel, sort_u)?;
+        // Quot: {α : Sort u} → (r : α → α → Prop) → Sort u in Lean 4.37, and `Sort (max 1 u)`
+        // in 4.38.
+        let quot_sort = if self.v438 {
+            let one = self.levels.succ(0)?;
+            let max = self.levels.max(s, one, u)?;
+            self.terms.sort(s, &self.levels, max)?
+        } else {
+            sort_u
+        };
+        let t = self.pi(s, rel, quot_sort)?;
         let quot_ty = self.pi(s, sort_u, t)?;
         // Quot.mk: {α : Sort u} → (r : α → α → Prop) → (a : α) → @Quot.{u} α r
         let t = self.app2(s, quot, v2, v1)?;
@@ -2034,12 +2471,17 @@ impl Checker {
         let types = [quot_ty, mk_ty, lift_ty, ind_ty];
         h = 0;
         while h < 4 {
+            if decls[h] == NO_DECL {
+                h += 1;
+                continue;
+            }
             if !self.equal(s, types[h], s.decls[decls[h]].ty)? {
                 if self.trace {
                     eprintln!("the quotient's type, the file's: {}", self.show(s, s.decls[decls[h]].ty, 12));
                     eprintln!("the quotient's type, Lean's: {}", self.show(s, types[h], 12));
                 }
-                return Err(Stop::Given);
+                // Lean 4.38's replay compares the file's four with the kernel's; 4.37's doesn't.
+                return Err(if self.v438 { Stop::Reject(reject::QUOT_MISMATCH) } else { Stop::Given });
             }
             h += 1;
         }

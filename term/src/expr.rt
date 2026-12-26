@@ -27,6 +27,9 @@ pub enum Kind {
     /// Metadata around a term. `a`: the term. Lean's kernel looks through it in some places only,
     /// so it stays a term of its own (slean spec 014 FR84). An export gives no map for it.
     MData,
+    /// A byte array literal, of format 3.2. `a`: where its bytes start in the text pool. `b`: how
+    /// many.
+    Bytes,
 }
 
 pub const KIND_BITS: u32 = 4;
@@ -56,7 +59,7 @@ pub struct Node {
     pub mask: u32,
 }
 
-const KINDS: [Kind; 12] = [
+const KINDS: [Kind; 13] = [
     Kind::BVar,
     Kind::Sort,
     Kind::Const,
@@ -69,6 +72,7 @@ const KINDS: [Kind; 12] = [
     Kind::BigNat,
     Kind::Str,
     Kind::MData,
+    Kind::Bytes,
 ];
 
 impl Node {

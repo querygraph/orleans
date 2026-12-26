@@ -16,8 +16,12 @@ pub enum Fault {
     TooLarge,
     /// A natural number's text that isn't decimal digits.
     NotDigits,
+    /// A byte array's text that isn't pairs of lowercase hexadecimal digits.
+    NotHex,
     /// A declaration whose type or value has a loose variable.
     Open,
+    /// The same in a declaration that Lean's replay gives its kernel, which rejects it there.
+    OpenStored,
     /// A second declaration of one name.
     Redeclared,
 }
@@ -43,6 +47,17 @@ pub struct Store {
 }
 
 const LIMIT: usize = 0xffff_ffff;
+
+/// A lowercase hexadecimal digit's value, or 16.
+fn hex_digit(byte: u8) -> u8 {
+    if byte >= b'0' && byte <= b'9' {
+        byte - b'0'
+    } else if byte >= b'a' && byte <= b'f' {
+        byte - b'a' + 10
+    } else {
+        16
+    }
+}
 
 fn lower(loose: u32) -> u32 {
     if loose > 0 { loose - 1 } else { 0 }
@@ -372,6 +387,27 @@ impl Store {
         self.push(Node { head: expr::head(Kind::Str, 0, 0), a: start, b: text.len() as u32, c: 0, mask: 0 })
     }
 
+    /// A byte array literal, from two lowercase hexadecimal digits a byte.
+    pub fn bytes(&mut self, hex: &[u8]) -> Result<u32, Fault> {
+        if hex.len() % 2 != 0 {
+            return Err(Fault::NotHex);
+        }
+        self.text_room(hex.len() / 2)?;
+        let start = self.text.len() as u32;
+        let mut k = 0;
+        while k < hex.len() {
+            let high = hex_digit(hex[k]);
+            let low = hex_digit(hex[k + 1]);
+            if high > 15 || low > 15 {
+                self.text.truncate(start as usize);
+                return Err(Fault::NotHex);
+            }
+            self.text.push(high * 16 + low);
+            k += 2;
+        }
+        self.push(Node { head: expr::head(Kind::Bytes, 0, 0), a: start, b: (hex.len() / 2) as u32, c: 0, mask: 0 })
+    }
+
     /// Metadata around a term.
     pub fn mdata(&mut self, of: u32) -> Result<u32, Fault> {
         let e = self.node(of)?;
@@ -387,13 +423,19 @@ impl Store {
         self.blocks - 1
     }
 
-    fn closed(&self, id: u32) -> Result<(), Fault> {
-        if self.node(id)?.loose() == 0 { Ok(()) } else { Err(Fault::Open) }
+    fn closed(&self, id: u32, flags: u32) -> Result<(), Fault> {
+        if self.node(id)?.loose() == 0 {
+            Ok(())
+        } else if flags & (decl::UNSAFE | decl::PARTIAL) != 0 {
+            Err(Fault::Open)
+        } else {
+            Err(Fault::OpenStored)
+        }
     }
 
     fn declare(&mut self, mut decl: Decl, params: &[u32]) -> Result<(), Fault> {
         self.name(decl.name)?;
-        self.closed(decl.ty)?;
+        self.closed(decl.ty, decl.flags)?;
         if self.decls.len() >= LIMIT - 1 {
             return Err(Fault::TooLarge);
         }
@@ -426,7 +468,7 @@ impl Store {
     ) -> Result<(), Fault> {
         let valued = kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque;
         if valued {
-            self.closed(value)?;
+            self.closed(value, flags)?;
         }
         let more = self.names_list(all)?;
         let value = if valued { value } else { 0 };
@@ -506,7 +548,7 @@ impl Store {
         let mut at = 0;
         while at + 3 <= rules.len() {
             self.name(rules[at])?;
-            self.closed(rules[at + 2])?;
+            self.closed(rules[at + 2], flags)?;
             at += 3;
         }
         self.words(&rules[..at])?;

@@ -8,6 +8,12 @@
 pub struct Scan<'a> {
     pub bytes: &'a [u8],
     pub at: usize,
+    /// A string was read that JSON doesn't allow, and was taken: it has a control byte, or it
+    /// isn't UTF-8. Lean 4.38's reader refuses such a line, and Lean 4.37's doesn't.
+    pub dirty: bool,
+    /// A string was refused for what no JSON reader takes: a lone surrogate, an escape that
+    /// isn't one, or no closing quote.
+    pub fault: bool,
 }
 
 const NEWLINE: u8 = b'\n';
@@ -25,6 +31,58 @@ fn hex(byte: u8) -> u32 {
 }
 
 /// Appends a scalar value as UTF-8. `code` is below 0x110000.
+/// Whether the bytes are UTF-8 with no control byte: no overlong form, no surrogate, nothing
+/// above U+10FFFF.
+fn clean(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b < 0x20 {
+            return false;
+        }
+        if b < 0x80 {
+            at += 1;
+            continue;
+        }
+        let more = if b >= 0xc2 && b < 0xe0 {
+            1
+        } else if b >= 0xe0 && b < 0xf0 {
+            2
+        } else if b >= 0xf0 && b < 0xf5 {
+            3
+        } else {
+            return false;
+        };
+        if at + more >= bytes.len() {
+            return false;
+        }
+        let second = bytes[at + 1];
+        let (low, high) = if b == 0xe0 {
+            (0xa0, 0xbf)
+        } else if b == 0xed {
+            (0x80, 0x9f)
+        } else if b == 0xf0 {
+            (0x90, 0xbf)
+        } else if b == 0xf4 {
+            (0x80, 0x8f)
+        } else {
+            (0x80, 0xbf)
+        };
+        if second < low || second > high {
+            return false;
+        }
+        let mut k = 2;
+        while k <= more {
+            if bytes[at + k] < 0x80 || bytes[at + k] > 0xbf {
+                return false;
+            }
+            k += 1;
+        }
+        at += more + 1;
+    }
+    true
+}
+
 fn utf8(code: u32, out: &mut Vec<u8>) {
     if code < 0x80 {
         out.push(code as u8);
@@ -46,7 +104,7 @@ fn utf8(code: u32, out: &mut Vec<u8>) {
 impl<'a> Scan<'a> {
     /// `bytes` must end in a newline, and `at` be below its length.
     pub fn new(bytes: &'a [u8], at: usize) -> Scan<'a> {
-        Scan { bytes, at }
+        Scan { bytes, at, dirty: false, fault: false }
     }
 
     #[inline(always)]
@@ -210,14 +268,30 @@ impl<'a> Scan<'a> {
         if !self.eat(b'"') {
             return false;
         }
+        let taken = self.string_rest(out);
+        if !taken {
+            self.fault = true;
+        }
+        taken
+    }
+
+    /// The string after its opening quote.
+    fn string_rest(&mut self, out: &mut Vec<u8>) -> bool {
         loop {
             let start = self.at;
+            let mut odd = false;
             loop {
                 let byte = self.peek();
                 if byte == b'"' || byte == b'\\' || byte == NEWLINE {
                     break;
                 }
+                if byte < 0x20 || byte >= 0x80 {
+                    odd = true;
+                }
                 self.at += 1;
+            }
+            if odd && !clean(&self.bytes[start..self.at]) {
+                self.dirty = true;
             }
             out.extend_from_slice(&self.bytes[start..self.at]);
             let byte = self.peek();

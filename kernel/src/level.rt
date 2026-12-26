@@ -608,6 +608,401 @@ impl Classes {
     }
 }
 
+/// One entry of Lean 4.38's canonical form of a level (`Level.Canonical.NormLevel`, after
+/// Géran's "A Canonical Form for Universe Levels in Impredicative Type Theory"): under the
+/// parameters of `path`, all not zero, the level is at least `konst` and at least each of
+/// `names[i] + offs[i]`.
+#[derive(Drop)]
+struct Entry {
+    path: Vec<u32>,
+    konst: u64,
+    names: Vec<u32>,
+    offs: Vec<u64>,
+}
+
+/// `Name.cmp`, where a name that the kernel made comes after the store's and goes by its id.
+fn name_cmp(store: &Store, a: u32, b: u32) -> i32 {
+    let n = store.names.len() as u32;
+    if a < n && b < n {
+        store.name_order(a, b)
+    } else if a == b {
+        0
+    } else if a < b {
+        -1
+    } else {
+        1
+    }
+}
+
+/// `compare` on two lists of names.
+fn path_cmp(store: &Store, a: &[u32], b: &[u32]) -> i32 {
+    let mut k = 0;
+    while k < a.len() && k < b.len() {
+        let c = name_cmp(store, a[k], b[k]);
+        if c != 0 {
+            return c;
+        }
+        k += 1;
+    }
+    if a.len() == b.len() {
+        0
+    } else if a.len() < b.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// `subset`: whether every name of `a` is in `b`, both in order.
+fn subset(store: &Store, a: &[u32], b: &[u32]) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() {
+        if j == b.len() {
+            return false;
+        }
+        let c = name_cmp(store, a[i], b[j]);
+        if c < 0 {
+            return false;
+        }
+        if c == 0 {
+            i += 1;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `orderedInsert`: the path with `v`, or nothing if it has it.
+fn ordered_insert(store: &Store, v: u32, path: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < path.len() {
+        let c = name_cmp(store, v, path[k]);
+        if c == 0 {
+            return None;
+        }
+        if c < 0 {
+            break;
+        }
+        out.push(path[k]);
+        k += 1;
+    }
+    out.push(v);
+    out.extend_from_slice(&path[k..]);
+    Some(out)
+}
+
+/// Where `path` is among the entries, which are in order, and whether it is there.
+fn place(store: &Store, norm: &Vec<Entry>, path: &[u32]) -> (usize, bool) {
+    let mut k = 0;
+    while k < norm.len() {
+        let c = path_cmp(store, path, &norm[k].path);
+        if c == 0 {
+            return (k, true);
+        }
+        if c < 0 {
+            return (k, false);
+        }
+        k += 1;
+    }
+    (k, false)
+}
+
+fn insert_entry(norm: &mut Vec<Entry>, at: usize, entry: Entry) {
+    norm.push(entry);
+    let mut k = norm.len() - 1;
+    while k > at {
+        norm.swap(k, k - 1);
+        k -= 1;
+    }
+}
+
+/// `VarNode.addVar`.
+fn add_var(store: &Store, entry: &mut Entry, v: u32, k: u64) {
+    let mut i = 0;
+    while i < entry.names.len() {
+        let c = name_cmp(store, v, entry.names[i]);
+        if c == 0 {
+            if entry.offs[i] < k {
+                entry.offs[i] = k;
+            }
+            return;
+        }
+        if c < 0 {
+            break;
+        }
+        i += 1;
+    }
+    entry.names.push(v);
+    entry.offs.push(k);
+    let mut j = entry.names.len() - 1;
+    while j > i {
+        entry.names.swap(j, j - 1);
+        entry.offs.swap(j, j - 1);
+        j -= 1;
+    }
+}
+
+/// `NormLevel.addConst`.
+fn norm_add_const(store: &Store, norm: &mut Vec<Entry>, k: u64, path: &[u32]) {
+    if k == 0 || k == 1 && path.len() > 0 {
+        return;
+    }
+    let (at, there) = place(store, norm, path);
+    if there {
+        if norm[at].konst < k {
+            norm[at].konst = k;
+        }
+    } else {
+        let mut own: Vec<u32> = Vec::new();
+        own.extend_from_slice(path);
+        insert_entry(norm, at, Entry { path: own, konst: k, names: Vec::new(), offs: Vec::new() });
+    }
+}
+
+/// `NormLevel.addNode`.
+fn norm_add_node(store: &Store, norm: &mut Vec<Entry>, v: u32, k: u64, path: &[u32]) {
+    let (at, there) = place(store, norm, path);
+    if !there {
+        let mut own: Vec<u32> = Vec::new();
+        own.extend_from_slice(path);
+        insert_entry(norm, at, Entry { path: own, konst: 0, names: Vec::new(), offs: Vec::new() });
+    }
+    add_var(store, &mut norm[at], v, k);
+}
+
+/// `NormLevel.addVar`: only where the path has an entry.
+fn norm_add_var(store: &Store, norm: &mut Vec<Entry>, v: u32, k: u64, path: &[u32]) {
+    let (at, there) = place(store, norm, path);
+    if there {
+        add_var(store, &mut norm[at], v, k);
+    }
+}
+
+/// `Node.subsumeBy` on `n1`, by a node with `konst2` and the variables given.
+fn subsume_by(store: &Store, same: bool, n1: &mut Entry, konst2: u64, names2: &[u32], offs2: &[u64]) {
+    let mut most = 0u64;
+    let mut k = 0;
+    while k < offs2.len() {
+        if offs2[k] > most {
+            most = offs2[k];
+        }
+        k += 1;
+    }
+    let keep = n1.konst == 0 || (same || n1.konst > konst2) && (names2.len() == 0 || n1.konst > most + 1);
+    if !keep {
+        n1.konst = 0;
+    }
+    if same || names2.len() == 0 {
+        return;
+    }
+    // `subsumeVars`.
+    let mut names: Vec<u32> = Vec::new();
+    let mut offs: Vec<u64> = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < n1.names.len() {
+        if j == names2.len() {
+            names.push(n1.names[i]);
+            offs.push(n1.offs[i]);
+            i += 1;
+            continue;
+        }
+        let c = name_cmp(store, n1.names[i], names2[j]);
+        if c < 0 {
+            names.push(n1.names[i]);
+            offs.push(n1.offs[i]);
+            i += 1;
+        } else if c == 0 {
+            if n1.offs[i] > offs2[j] {
+                names.push(n1.names[i]);
+                offs.push(n1.offs[i]);
+            }
+            i += 1;
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    n1.names = names;
+    n1.offs = offs;
+}
+
+fn copy_entry(e: &Entry) -> Entry {
+    let mut path: Vec<u32> = Vec::new();
+    path.extend_from_slice(&e.path);
+    let mut names: Vec<u32> = Vec::new();
+    names.extend_from_slice(&e.names);
+    let mut offs: Vec<u64> = Vec::new();
+    offs.extend_from_slice(&e.offs);
+    Entry { path, konst: e.konst, names, offs }
+}
+
+/// `NormLevel.subsumption`.
+fn subsumption(store: &Store, norm: &mut Vec<Entry>) {
+    // The fold goes over the entries as they were; each is cut by the entries as they are.
+    let mut first: Vec<Entry> = Vec::new();
+    let mut k = 0;
+    while k < norm.len() {
+        first.push(copy_entry(&norm[k]));
+        k += 1;
+    }
+    k = 0;
+    while k < first.len() {
+        let mut n = copy_entry(&first[k]);
+        let mut j = 0;
+        while j < norm.len() {
+            if subset(store, &norm[j].path, &n.path) {
+                let same = norm[j].path.len() == n.path.len();
+                subsume_by(store, same, &mut n, norm[j].konst, &norm[j].names, &norm[j].offs);
+            }
+            j += 1;
+        }
+        let (at, there) = place(store, norm, &n.path);
+        if n.konst == 0 && n.names.len() == 0 {
+            if there {
+                norm.remove(at);
+            }
+        } else if there {
+            norm[at] = n;
+        } else {
+            insert_entry(norm, at, n);
+        }
+        k += 1;
+    }
+}
+
+fn norm_eq(a: &Vec<Entry>, b: &Vec<Entry>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k].path != b[k].path || a[k].konst != b[k].konst || a[k].names != b[k].names || a[k].offs != b[k].offs {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// `NormLevel.le`.
+fn norm_le(store: &Store, l1: &Vec<Entry>, l2: &Vec<Entry>) -> bool {
+    let mut k = 0;
+    while k < l1.len() {
+        let mut n = copy_entry(&l1[k]);
+        let mut done = false;
+        let mut j = 0;
+        while j < l2.len() && !done {
+            if subset(store, &l2[j].path, &n.path) {
+                subsume_by(store, false, &mut n, l2[j].konst, &l2[j].names, &l2[j].offs);
+                done = n.konst == 0 && n.names.len() == 0;
+            }
+            j += 1;
+        }
+        if !done {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+impl Classes {
+    /// `Canonical.normalizeAux` on `level + k` under `path`.
+    fn canon_at(&self, store: &Store, level: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32) -> Result<(), Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let node = self.nodes[level as usize];
+        if node.kind == ZERO {
+            norm_add_const(store, norm, k, path);
+            Ok(())
+        } else if node.kind == SUCC {
+            self.canon_at(store, node.a, path, k + 1, norm, depth + 1)
+        } else if node.kind == MAX {
+            self.canon_at(store, node.a, path, k, norm, depth + 1)?;
+            self.canon_at(store, node.b, path, k, norm, depth + 1)
+        } else if node.kind == IMAX {
+            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1)
+        } else {
+            match ordered_insert(store, node.a, path) {
+                Some(longer) => {
+                    norm_add_const(store, norm, k, path);
+                    norm_add_node(store, norm, node.a, k, &longer);
+                }
+                None => {
+                    if k != 0 {
+                        norm_add_var(store, norm, node.a, k, path);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The same on `imax u v + k`.
+    fn canon_imax(&self, store: &Store, u: u32, v: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32) -> Result<(), Stop> {
+        if depth > DEPTH {
+            return Err(Stop::TooDeep);
+        }
+        let node = self.nodes[v as usize];
+        if node.kind == ZERO {
+            norm_add_const(store, norm, k, path);
+            Ok(())
+        } else if node.kind == SUCC {
+            self.canon_at(store, u, path, k, norm, depth + 1)?;
+            self.canon_at(store, node.a, path, k + 1, norm, depth + 1)
+        } else if node.kind == MAX {
+            self.canon_imax(store, u, node.a, path, k, norm, depth + 1)?;
+            self.canon_imax(store, u, node.b, path, k, norm, depth + 1)
+        } else if node.kind == IMAX {
+            self.canon_imax(store, u, node.b, path, k, norm, depth + 1)?;
+            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1)
+        } else {
+            match ordered_insert(store, node.a, path) {
+                Some(longer) => {
+                    norm_add_const(store, norm, k, path);
+                    norm_add_node(store, norm, node.a, k, &longer);
+                    self.canon_at(store, u, &longer, k, norm, depth + 1)
+                }
+                None => {
+                    if k != 0 {
+                        norm_add_var(store, norm, node.a, k, path);
+                    }
+                    self.canon_at(store, u, path, k, norm, depth + 1)
+                }
+            }
+        }
+    }
+
+    /// `Canonical.normalize`.
+    fn canon(&self, store: &Store, level: u32) -> Result<Vec<Entry>, Stop> {
+        let mut norm: Vec<Entry> = Vec::new();
+        self.canon_at(store, level, &[], 0, &mut norm, 0)?;
+        subsumption(store, &mut norm);
+        Ok(norm)
+    }
+
+    /// `Level.isEquiv` of Lean 4.38. Its two first tests only say "equal" early; the canonical
+    /// forms decide.
+    pub fn is_equivalent_complete(&self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
+        if l1 == l2 {
+            return Ok(true);
+        }
+        Ok(norm_eq(&self.canon(store, l1)?, &self.canon(store, l2)?))
+    }
+
+    /// `Level.geq` of Lean 4.38.
+    pub fn is_geq_complete(&self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
+        if l1 == l2 {
+            return Ok(true);
+        }
+        Ok(norm_le(store, &self.canon(store, l2)?, &self.canon(store, l1)?))
+    }
+}
+
 /// A level that the kernel made: its kind, its operands as objects, and its class.
 #[derive(Clone, Copy, Drop)]
 struct Made {
@@ -625,11 +1020,13 @@ pub struct Levels {
     /// How many levels the store has.
     base: usize,
     made: Vec<Made>,
+    /// Lean 4.38's comparison of levels, which is complete, in place of 4.37's.
+    pub complete: bool,
 }
 
 impl Levels {
     pub fn new(store: &Store) -> Result<Levels, Stop> {
-        Ok(Levels { classes: Classes::new(store)?, base: store.levels.len(), made: Vec::new() })
+        Ok(Levels { classes: Classes::new(store)?, base: store.levels.len(), made: Vec::new(), complete: false })
     }
 
     /// Takes off every level made since `new` or the last `reset`.
@@ -800,6 +1197,9 @@ impl Levels {
     pub fn is_equivalent(&mut self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
         let c1 = self.class(l1);
         let c2 = self.class(l2);
+        if self.complete {
+            return self.classes.is_equivalent_complete(store, c1, c2);
+        }
         self.classes.is_equivalent(store, c1, c2)
     }
 
@@ -807,6 +1207,9 @@ impl Levels {
     pub fn is_geq(&mut self, store: &Store, l1: u32, l2: u32) -> Result<bool, Stop> {
         let c1 = self.class(l1);
         let c2 = self.class(l2);
+        if self.complete {
+            return self.classes.is_geq_complete(store, c1, c2);
+        }
         self.classes.is_geq(store, c1, c2)
     }
 

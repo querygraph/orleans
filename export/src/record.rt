@@ -56,6 +56,8 @@ pub enum Tag {
     /// `b`, `c`: the digits' start and length in the batch's text.
     Nat,
     Str,
+    /// A byte array, of format 3.2: its hexadecimal digits, as `Str` has its text.
+    Bytes,
     /// `a`: the expression.
     MData,
     /// `a`: where the declaration starts in the batch's words: name, type, value, flags, hint,
@@ -92,11 +94,15 @@ pub struct Batch {
     /// If decoding stopped, at which of the batch's lines, from 0, and why.
     pub line: usize,
     pub refused: Option<What>,
+    /// The refused line has a string that no JSON reader takes.
+    pub fault: bool,
+    /// One more than the first line with a string that Lean 4.38's reader refuses, or 0.
+    pub dirty: usize,
 }
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None }
+        Batch { records: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -106,6 +112,8 @@ impl Batch {
         self.lists.clear();
         self.line = 0;
         self.refused = None;
+        self.fault = false;
+        self.dirty = 0;
     }
 }
 
@@ -148,7 +156,12 @@ const CTOR: usize = 34;
 const NFIELDS: usize = 35;
 const RHS: usize = 36;
 const STR: usize = 37;
-const KEYS: usize = 38;
+const HAS_ETA: usize = 38;
+const HAS_LARGE_ELIM: usize = 39;
+const HAS_PROJECTIONS: usize = 40;
+const IS_IMPREDICATIVE: usize = 41;
+const IS_K: usize = 42;
+const KEYS: usize = 43;
 const OTHER: usize = KEYS;
 /// A metadata's map, which is passed over.
 const DATA: usize = KEYS + 1;
@@ -213,6 +226,8 @@ fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
         if scan.is(range, b"induct") { return INDUCT }
         if scan.is(range, b"isRec") { return IS_REC }
         if scan.is(range, b"isReflexive") { return IS_REFLEXIVE }
+        if scan.is(range, b"isK") { return IS_K }
+        if scan.is(range, b"isImpredicative") { return IS_IMPREDICATIVE }
     } else if first == b'a' {
         if scan.is(range, b"arg") { return ARG }
         if scan.is(range, b"all") { return ALL }
@@ -224,6 +239,11 @@ fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
         if scan.is(range, b"str") { return STR }
         if scan.is(range, b"struct") { return STRUCT }
         if scan.is(range, b"safety") { return SAFETY }
+    } else if first == b'h' {
+        if scan.is(range, b"hints") { return HINTS }
+        if scan.is(range, b"hasEta") { return HAS_ETA }
+        if scan.is(range, b"hasLargeElim") { return HAS_LARGE_ELIM }
+        if scan.is(range, b"hasProjections") { return HAS_PROJECTIONS }
     } else {
         if scan.is(range, b"fn") { return FN }
         if scan.is(range, b"pre") { return PRE }
@@ -231,7 +251,6 @@ fn key_of(scan: &Scan, range: (usize, usize)) -> usize {
         if scan.is(range, b"us") { return US }
         if scan.is(range, b"expr") { return EXPR }
         if scan.is(range, b"levelParams") { return LEVEL_PARAMS }
-        if scan.is(range, b"hints") { return HINTS }
         if scan.is(range, b"kind") { return KIND }
         if scan.is(range, b"rules") { return RULES }
         if scan.is(range, b"k") { return K }
@@ -336,7 +355,7 @@ fn value(scan: &mut Scan, batch: &mut Batch, key: usize) -> Result<u64, What> {
     if key == RULES {
         return rules(scan, batch);
     }
-    if key == NONDEP || key == IS_UNSAFE || key == K || key == IS_REC || key == IS_REFLEXIVE {
+    if key == NONDEP || key == IS_UNSAFE || key == K || key == IS_REC || key == IS_REFLEXIVE || key >= HAS_ETA && key <= IS_K {
         return match scan.boolean() {
             Some(flag) => Ok(flag as u64),
             None => Err(What::Syntax),
@@ -439,6 +458,21 @@ fn flags(fields: &Fields) -> u32 {
     if fields.v[IS_REFLEXIVE] == 1 {
         flags |= orleans_term::decl::IS_REFLEXIVE;
     }
+    if fields.v[IS_K] == 1 {
+        flags |= orleans_term::decl::K;
+    }
+    if fields.v[HAS_ETA] == 1 {
+        flags |= orleans_term::decl::HAS_ETA;
+    }
+    if fields.v[HAS_LARGE_ELIM] == 1 {
+        flags |= orleans_term::decl::HAS_LARGE_ELIM;
+    }
+    if fields.v[HAS_PROJECTIONS] == 1 {
+        flags |= orleans_term::decl::HAS_PROJECTIONS;
+    }
+    if fields.v[IS_IMPREDICATIVE] == 1 {
+        flags |= orleans_term::decl::IS_IMPREDICATIVE;
+    }
     flags
 }
 
@@ -486,7 +520,22 @@ fn members(scan: &mut Scan, batch: &mut Batch, part: u32) -> Result<u32, What> {
         let common = bit(NAME) | bit(TYPE) | bit(LEVEL_PARAMS) | bit(NUM_PARAMS);
         batch.words.push(fields.id(NAME)?);
         batch.words.push(fields.id(TYPE)?);
-        batch.words.push(flags(&fields));
+        let mut flags = flags(&fields);
+        if part == 0 {
+            // Format 3.2 gives a type five flags where 3.1 gave `isReflexive`. Which of the two a
+            // file may have is known when its first line is, in `read`.
+            let five = bit(HAS_ETA) | bit(HAS_LARGE_ELIM) | bit(HAS_PROJECTIONS) | bit(IS_IMPREDICATIVE) | bit(IS_K);
+            if fields.seen & five != 0 {
+                fields.has(five | bit(NUM_NESTED) | bit(IS_REC) | bit(IS_UNSAFE))?;
+                if fields.seen & bit(IS_REFLEXIVE) != 0 {
+                    return Err(What::Syntax);
+                }
+                flags |= orleans_term::decl::OF_3_2;
+            }
+        } else if fields.seen >> HAS_ETA != 0 {
+            return Err(What::Syntax);
+        }
+        batch.words.push(flags);
         if part == 0 {
             fields.has(common | bit(NUM_INDICES) | bit(ALL) | bit(CTORS))?;
             batch.words.push(fields.id(NUM_PARAMS)?);
@@ -685,6 +734,9 @@ fn body(scan: &mut Scan, batch: &mut Batch, range: (usize, usize)) -> Result<Rec
     }
     if scan.is(range, b"strVal") {
         return literal(scan, batch, Tag::Str);
+    }
+    if scan.is(range, b"byteArrayVal") {
+        return literal(scan, batch, Tag::Bytes);
     }
     if scan.is(range, b"axiom") {
         return plain(scan, batch, Tag::Axiom);
@@ -977,11 +1029,19 @@ pub fn decode(bytes: &[u8], batch: &mut Batch) -> bool {
         let start = scan.at;
         if !usual(&mut scan, batch) {
             scan.at = start;
+            scan.fault = false;
             if let Err(what) = general(&mut scan, batch) {
                 batch.line = line;
                 batch.refused = Some(what);
+                batch.fault = scan.fault;
+                if scan.dirty && batch.dirty == 0 {
+                    batch.dirty = line + 1;
+                }
                 return false;
             }
+        }
+        if scan.dirty && batch.dirty == 0 {
+            batch.dirty = line + 1;
         }
         if !scan.next_line() {
             return true;

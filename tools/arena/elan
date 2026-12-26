@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for elan: only `elan which <tool>`, answering with the 4.38.0-rc2 toolchain.
+[ "$1" = which ] && [ -x "/work/lean/lean-4.38.0-rc2-linux/bin/$2" ] && { echo "/work/lean/lean-4.38.0-rc2-linux/bin/$2"; exit 0; }
+echo "elan shim: unsupported: $*" >&2; exit 1

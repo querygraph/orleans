@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use crate::level::Stop;
 use orleans_term::decl::{PARTIAL, UNSAFE};
-use orleans_term::{DeclKind, Store};
+use orleans_term::{DeclKind, Kind, Store};
 
 const NONE: usize = 0xffff_ffff_ffff;
 
@@ -453,6 +453,9 @@ struct Walk {
     /// The sets of the declarations on the stack.
     deps: Vec<u32>,
     stack: Vec<Frame>,
+    /// Lean 4.38: an inductive type whose `all` hasn't it, or has what isn't a stored inductive
+    /// type, or one with a constructor that isn't stored as one.
+    broken: Vec<u8>,
 }
 
 /// Adds declaration `d`'s set to `deps`.
@@ -476,6 +479,82 @@ fn enter(w: &mut Walk, d: usize) {
     let start = w.deps.len();
     let weight = add_set(w, d);
     w.stack.push(Frame { decl: d, base: start, start, end: w.deps.len(), phase: 0, weight });
+}
+
+/// Whether a term names a constant that Lean 4.38's kernel may make and the file doesn't store:
+/// `I.rec` or `I.rec_n` under a stored inductive type, or a constant of the quotient.
+fn phantom(store: &Store, todo: &[u8]) -> bool {
+    let mut names: Vec<u32> = Vec::new();
+    let mut quot = false;
+    let mut d = 0;
+    while d < store.decls.len() {
+        if store.decls[d].kind == DeclKind::Quot {
+            quot = true;
+        }
+        d += 1;
+    }
+    let mut k = 1;
+    while k < store.names.nodes.len() {
+        let of = store.decl_of[k];
+        if of != 0 && todo[(of - 1) as usize] == 1 {
+            k += 1;
+            continue;
+        }
+        let node = store.names.nodes[k];
+        if node.is_number() {
+            k += 1;
+            continue;
+        }
+        let (start, end) = node.text();
+        let text = &store.text[start..end];
+        let owner = store.decl_of[node.pre as usize];
+        let rec = text.len() >= 3 && text[0] == b'r' && text[1] == b'e' && text[2] == b'c' && (text.len() == 3 || text[3] == b'_');
+        if rec && owner != 0 && todo[(owner - 1) as usize] == 1 && store.decls[(owner - 1) as usize].kind == DeclKind::Induct {
+            names.push(k as u32);
+        }
+        if quot && node.pre == 0 && text.len() == 4 && text[0] == b'Q' && text[1] == b'u' && text[2] == b'o' && text[3] == b't' {
+            names.push(k as u32);
+        }
+        if quot && node.pre != 0 {
+            let up = store.names.nodes[node.pre as usize];
+            if up.pre == 0 && !up.is_number() {
+                let (s2, e2) = up.text();
+                let t2 = &store.text[s2..e2];
+                let is_quot = t2.len() == 4 && t2[0] == b'Q' && t2[1] == b'u' && t2[2] == b'o' && t2[3] == b't';
+                let mk = text.len() == 2 && text[0] == b'm' && text[1] == b'k';
+                let lift = text.len() == 4 && text[0] == b'l' && text[1] == b'i' && text[2] == b'f' && text[3] == b't';
+                let ind = text.len() == 3 && text[0] == b'i' && text[1] == b'n' && text[2] == b'd';
+                if is_quot && (mk || lift || ind) {
+                    names.push(k as u32);
+                }
+            }
+        }
+        k += 1;
+    }
+    if names.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < store.nodes.len() {
+        let node = store.nodes[i];
+        if node.kind() == Kind::Const {
+            let mut j = 0;
+            while j < names.len() {
+                if names[j] == node.a {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether Lean 4.38's map of constants has this declaration, as one of this kind: the map has
+/// no unsafe constant.
+fn stored(store: &Store, d: usize, kind: DeclKind) -> bool {
+    store.decls[d].kind == kind && store.decls[d].flags & UNSAFE == 0
 }
 
 fn find_decl(store: &Store, parts: &[&[u8]]) -> u32 {
@@ -518,12 +597,19 @@ pub struct Plan {
     /// A constructor or a recursor that the replay postpones and that no block declares:
     /// `checkPostponedConstructors` or `checkPostponedRecursors` fails on it at the end.
     pub orphan: usize,
+    /// For each record of `units`, whether Lean 4.38's replay refuses it before the kernel
+    /// sees it.
+    pub broken: Vec<u8>,
+    pub v438: bool,
+    /// Lean 4.38: a term of the file names a recursor or a constant of the quotient that the
+    /// file doesn't store. Lean's kernel makes it, and here nothing stands under the name.
+    pub phantom: bool,
 }
 
 /// `Lean.Kernel.Environment.replay`, without the kernel: which record is added when. Lean
 /// walks its sets of names by `Name.quickCmp`, hash first, and so does this: the order decides
 /// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
-pub fn plan(store: &Store, threads: usize) -> Plan {
+pub fn plan(store: &Store, threads: usize, v438: bool) -> Plan {
     let n = store.decls.len();
     let mut pos: Vec<u32> = Vec::new();
     pos.resize(n, NEVER);
@@ -558,17 +644,55 @@ pub fn plan(store: &Store, threads: usize) -> Plan {
         d += 1;
     }
     let uses = uses(store, &ranks, &todo, threads);
-    let mut w = Walk { todo, uses, deps: Vec::new(), stack: Vec::new() };
+    let mut w = Walk { todo, uses, deps: Vec::new(), stack: Vec::new(), broken: Vec::zeroed(n) };
     let eq = find_decl(store, &[b"Eq"]);
-    // `replayConstant ``String.ofList` and `replayConstant ``Char.ofNat` come first.
-    let first = [find_decl(store, &[b"String", b"ofList"]), find_decl(store, &[b"Char", b"ofNat"])];
+    // `replayConstant ``String.ofList` and `replayConstant ``Char.ofNat` come first; in Lean
+    // 4.38, `String`, `ByteArray` and `UInt8.ofNat`.
+    let first = if v438 {
+        [find_decl(store, &[b"String"]), find_decl(store, &[b"ByteArray"]), find_decl(store, &[b"UInt8", b"ofNat"])]
+    } else {
+        [find_decl(store, &[b"String", b"ofList"]), find_decl(store, &[b"Char", b"ofNat"]), 0]
+    };
+    let mut bad: Vec<u8> = Vec::new();
+    // Lean 4.38: the stored declarations named `I.rec` and `I.rec_n` for an inductive type `I`.
+    let mut rec_of: Vec<u32> = Vec::new();
+    let mut aux: Vec<u32> = Vec::new();
+    if v438 {
+        rec_of.resize(n, 0);
+        d = 0;
+        while d < n {
+            let node = store.names.nodes[store.decls[d].name as usize];
+            let owner = store.decl_of[node.pre as usize];
+            if w.todo[d] == 1 && !node.is_number() && owner != 0 && store.decls[(owner - 1) as usize].kind == DeclKind::Induct {
+                let (start, end) = node.text();
+                let text = &store.text[start..end];
+                if text.len() == 3 && text[0] == b'r' && text[1] == b'e' && text[2] == b'c' {
+                    rec_of[(owner - 1) as usize] = d as u32 + 1;
+                } else if text.len() > 4 && text.len() < 14 && text[0] == b'r' && text[1] == b'e' && text[2] == b'c' && text[3] == b'_' && text[4] != b'0' {
+                    let mut number = 0u32;
+                    let mut k = 4;
+                    while k < text.len() && text[k] >= b'0' && text[k] <= b'9' {
+                        number = number * 10 + (text[k] - b'0') as u32;
+                        k += 1;
+                    }
+                    if k == text.len() {
+                        aux.push(owner - 1);
+                        aux.push(number);
+                        aux.push(d as u32);
+                    }
+                }
+            }
+            d += 1;
+        }
+    }
+    let phantom = v438 && phantom(store, &w.todo);
     let mut postponed: Vec<u32> = Vec::new();
     let mut units: Vec<u32> = Vec::new();
     let mut weights: Vec<u32> = Vec::new();
     let mut quot = NEVER;
     let mut root = 0;
-    while root < roots.len() + 2 {
-        let next = if root < 2 { first[root] } else { roots[root - 2] + 1 };
+    while root < roots.len() + 3 {
+        let next = if root < 3 { first[root] } else { roots[root - 3] + 1 };
         root += 1;
         if next == 0 {
             continue;
@@ -599,6 +723,36 @@ pub fn plan(store: &Store, threads: usize) -> Plan {
                     let m = store.decls[d].more as usize;
                     let count = store.lists[m + 3] as usize;
                     let mut i = 0;
+                    if v438 {
+                        // What the replay throws for before it gives the kernel the block.
+                        let mut listed = false;
+                        while i < count {
+                            let member = store.lists[m + 4 + i];
+                            i += 1;
+                            if member == store.decls[d].name {
+                                listed = true;
+                            }
+                            let of = store.decl_of[member as usize];
+                            if of == 0 || !stored(store, (of - 1) as usize, DeclKind::Induct) {
+                                w.broken[d] = 1;
+                                continue;
+                            }
+                            let om = store.decls[(of - 1) as usize].more as usize;
+                            let ctors = om + 4 + store.lists[om + 3] as usize;
+                            let mut j = 0;
+                            while j < store.lists[ctors] as usize {
+                                let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
+                                if c == 0 || !stored(store, (c - 1) as usize, DeclKind::Ctor) {
+                                    w.broken[d] = 1;
+                                }
+                                j += 1;
+                            }
+                        }
+                        if !listed {
+                            w.broken[d] = 1;
+                        }
+                        i = 0;
+                    }
                     while i < count {
                         let of = store.decl_of[store.lists[m + 4 + i] as usize];
                         if of != 0 {
@@ -640,17 +794,69 @@ pub fn plan(store: &Store, threads: usize) -> Plan {
                 continue;
             }
             // `addDecl`.
-            let (from, to) = unit(store, d);
+            let (mut from, to) = unit(store, d);
             let place = units.len() as u32;
-            let mut k = from;
-            while k < to {
-                pos[k] = place;
-                k += 1;
+            if v438 && kind == DeclKind::Induct {
+                // What the kernel declares: the types of `all`, their constructors and their
+                // recursors, wherever the file has them. One declared before is declared twice.
+                from = d;
+                let m = store.decls[d].more as usize;
+                let count = store.lists[m + 3] as usize;
+                let mut i = 0;
+                while i < count {
+                    let of = store.decl_of[store.lists[m + 4 + i] as usize];
+                    i += 1;
+                    if of == 0 || !stored(store, (of - 1) as usize, DeclKind::Induct) {
+                        continue;
+                    }
+                    let o = (of - 1) as usize;
+                    if pos[o] != NEVER {
+                        w.broken[d] = 1;
+                    } else {
+                        pos[o] = place;
+                    }
+                    let om = store.decls[o].more as usize;
+                    let ctors = om + 4 + store.lists[om + 3] as usize;
+                    let mut j = 0;
+                    while j < store.lists[ctors] as usize {
+                        let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
+                        j += 1;
+                        if c == 0 || !stored(store, (c - 1) as usize, DeclKind::Ctor) {
+                            continue;
+                        }
+                        if pos[(c - 1) as usize] != NEVER {
+                            w.broken[d] = 1;
+                        } else {
+                            pos[(c - 1) as usize] = place;
+                        }
+                    }
+                    let r = rec_of[o];
+                    if r != 0 && store.decls[(r - 1) as usize].kind == DeclKind::Rec && pos[(r - 1) as usize] == NEVER {
+                        pos[(r - 1) as usize] = place;
+                    }
+                    if i == 1 {
+                        let mut k = 0;
+                        while k + 2 < aux.len() {
+                            let a = aux[k + 2] as usize;
+                            if aux[k] as usize == o && store.decls[a].kind == DeclKind::Rec && pos[a] == NEVER {
+                                pos[a] = place;
+                            }
+                            k += 3;
+                        }
+                    }
+                }
+            } else {
+                let mut k = from;
+                while k < to {
+                    pos[k] = place;
+                    k += 1;
+                }
             }
             if kind == DeclKind::Quot && quot == NEVER {
                 quot = place;
             }
             units.push(from as u32);
+            bad.push(w.broken[d]);
             weights.push(frame.weight);
         }
     }
@@ -704,7 +910,7 @@ pub fn plan(store: &Store, threads: usize) -> Plan {
         }
         k += 1;
     }
-    Plan { units, order, heavy, env: Env { pos, quot }, orphan }
+    Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom }
 }
 
 /// What one thread found: the first record, by its place, that isn't accepted, and the first
@@ -728,6 +934,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
         Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE },
     };
     checker.trace = trace;
+    checker.rules(plan.v438);
     loop {
         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
         if from >= plan.order.len() + plan.heavy * (CHUNK - 1) {
@@ -753,7 +960,12 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
             }
             checker.limit = place as u32;
             let started = Instant::now();
-            let checked = if is_plain(store.decls[d].kind) {
+            checker.missing = false;
+            let checked = if plan.broken[place] != 0 {
+                Err(Stop::Reject(reject::IND_MISMATCH))
+            } else if plan.v438 && store.decls[d].kind == DeclKind::Induct {
+                checker.check_type(store, &plan.env, d)
+            } else if is_plain(store.decls[d].kind) {
                 checker.check_plain(store, &plan.env, d)
             } else {
                 let (from, to) = unit(store, d);
@@ -796,10 +1008,10 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, trac
 
 /// Replays the file on this many threads. A record is checked in the environment of its place
 /// in the replay, whatever the other threads have done, so the answer is that of one thread.
-pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
+pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str, threads: usize) -> Result<Outcome, Stop> {
     prepare(store)?;
     let store: &Store = store;
-    let plan = plan(store, threads);
+    let plan = plan(store, threads, v438);
     if trace && plan.units.len() < 100 {
         let mut k = 0;
         while k < plan.units.len() {
@@ -833,12 +1045,14 @@ pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: u
         if all[k].given < given {
             given = all[k].given;
         }
+
         k += 1;
     }
     if first.place != NONE {
         if let Outcome::Rejected(d, why) = first.outcome {
-            // With an unchecked block before it, a rejection isn't Lean's yet either.
-            if given < first.place {
+            // With an unchecked block before it, a rejection isn't Lean's yet either; nor is one
+            // in a file that names a constant which only Lean's kernel has.
+            if given < first.place || plan.phantom {
                 return Ok(Outcome::Declined(d, Stop::Reject(why)));
             }
         }
