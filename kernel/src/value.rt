@@ -33,7 +33,8 @@ const DEPTH: u32 = 100_000;
 pub const V_LAM: u32 = 0;
 /// A function type: `a` its `PI` term, `b` its environment.
 pub const V_PI: u32 = 1;
-/// A term that is a value as it stands (a sort, a literal, a constant, a free variable): `a`.
+/// A term that is a value as it stands (a sort, a literal, a constant, a free variable): `a`;
+/// `b`, for a constant, which of its parameters are proofs (`proof_params`).
 pub const V_TERM: u32 = 2;
 /// A variable bound by a binder that `readback` is under: `a` counts binders from outside.
 pub const V_VAR: u32 = 3;
@@ -115,10 +116,10 @@ pub struct Values {
     spines: Vec<Link>,
     /// How many arguments each spine has.
     spine_len: Vec<u32>,
-    /// For a constant by its name, which parameters are proofs: of the file, never cleared.
-    proof_params: Side,
     /// The proof that stands for all after a head and a spine.
     proof_of: Memo,
+    /// What applications evaluated to, by term and trimmed environment.
+    evals: Memo,
     /// Each by content: the two words of a thing to its number.
     val_of: Vec<Memo>,
     /// How many free variables were made.
@@ -126,6 +127,12 @@ pub struct Values {
     /// Steps of evaluation since somebody set it to 0, and how many there may be.
     pub steps: u64,
     pub limit: u64,
+    /// How many values there may be: `VALS_MOST` more than when the declaration started.
+    most: usize,
+    /// Added to the number of every variable of this declaration, and one more than the largest
+    /// number given yet.
+    var_base: u32,
+    var_top: u32,
     /// For values, arguments, environments and spines, by their content, the
     /// number of the last one made in each of `1 << BITS` places. What is there is looked at
     /// before it is believed, so nothing is ever cleared; a thing pushed out of its place is
@@ -193,6 +200,10 @@ struct Trim {
 const VALS_MOST: usize = 4_000_000;
 /// Whether one proof stands for all in its place: see `proofs_left`.
 const ONE_PROOF: bool = true;
+/// Whether what an application evaluated to is kept.
+const KEEP_EVALS: bool = false;
+/// Whether each declaration has variables of its own.
+const FRESH: bool = true;
 /// Whether an argument on a stuck application is known by its value: see `settle`; and how
 /// deep evaluation may be when it is made so.
 const SETTLE: bool = true;
@@ -321,12 +332,15 @@ impl Values {
             jumps: Vec::new(),
             spines: Vec::new(),
             spine_len: Vec::new(),
-            proof_params: Side::new(),
             proof_of: Memo::new(),
+            evals: Memo::new(),
             val_of,
             fvars: 0,
             steps: 0,
             limit: 0xffff_ffff_ffff,
+            most: VALS_MOST,
+            var_base: 0,
+            var_top: 0,
             last: Vec::zeroed(4 << BITS),
             env_kid: Vec::new(),
             env_arg: Vec::new(),
@@ -401,6 +415,7 @@ impl Values {
         self.spine_kid.truncate(1);
         self.spine_len.truncate(1);
         self.proof_of.clear();
+        self.evals.clear();
         self.spine_val.truncate(1);
         self.env_kid[0] = 0;
         self.env_arg[0] = 0;
@@ -414,6 +429,8 @@ impl Values {
         self.jumps.truncate(1);
         self.spines.truncate(1);
         self.fvars = 0;
+        self.var_base = 0;
+        self.var_top = 0;
         self.hole = self.new_arg(NONE, 0, 0);
         // `trim`'s answers are of the declaration before: none of that age is believed.
         self.age = self.age.wrapping_add(1);
@@ -427,6 +444,19 @@ impl Values {
             self.val_of[k].clear();
             k += 1;
         }
+    }
+
+    /// Another declaration over the same values: its variables are none of those before.
+    pub fn next_declaration(&mut self) {
+        self.most = self.vals.len() + VALS_MOST;
+        if FRESH {
+            self.var_base = self.var_top;
+        }
+    }
+
+    /// How many values this declaration has made.
+    pub fn made(&self) -> usize {
+        self.vals.len() + VALS_MOST - self.most
     }
 
     pub fn len(&self) -> usize {
@@ -446,7 +476,11 @@ impl Values {
     /// The variable of the type `ty` with `number` others of that type open around it: one for
     /// each such pair. A value with a variable in it is never met outside its binder.
     pub fn var_at(&mut self, number: u32, ty: u32) -> u32 {
-        self.val(V_FVAR, number + 1, ty)
+        let at = self.var_base + number + 1;
+        if at > self.var_top {
+            self.var_top = at;
+        }
+        self.val(V_FVAR, at, ty)
     }
 
     /// The environment `i` variables out of `env`, or 0 if there are fewer: the variable `i`
@@ -504,9 +538,15 @@ impl Values {
     /// K0's terms and levels are made anew each time and never shared, so one content can have
     /// many terms: the first one met stands for all.
     pub fn leaf(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, term: u32, root: u32) -> Result<u32, Stop> {
+        let v = self.leaf_value_at(store, terms, levels, term, root)?;
+        Ok(self.vals[v as usize].a)
+    }
+
+    /// The value of `leaf`.
+    fn leaf_value_at(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, term: u32, root: u32) -> Result<u32, Stop> {
         let k = key(term, root);
-        if let Some(t) = self.leaf_of.get(k) {
-            return Ok(t);
+        if let Some(v) = self.leaf_of.get(k) {
+            return Ok(v);
         }
         let mut t = term;
         if root != 0 && terms.look(store, term).has_param() {
@@ -527,14 +567,15 @@ impl Values {
         } else if leaf.kind == NAT {
             t = first(&mut self.nat_of, key(leaf.a, leaf.b), t);
         }
-        self.leaf_of.put(k, t);
-        Ok(t)
+        let mask = if leaf.kind == CONST { proof_params(store, terms, levels, leaf.a) } else { 0 };
+        let v = self.val(V_TERM, t, mask);
+        self.leaf_of.put(k, v);
+        Ok(v)
     }
 
     /// The value of a sort, constant or literal that K0 made.
     pub fn leaf_value(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, term: u32) -> Result<u32, Stop> {
-        let t = self.leaf(store, terms, levels, term, 0)?;
-        Ok(self.val(V_TERM, t, 0))
+        self.leaf_value_at(store, terms, levels, term, 0)
     }
 
     /// A number for the content of a list of levels: 0 for none.
@@ -955,7 +996,7 @@ impl Values {
             self.eval(store, terms, levels, body, env, depth + 1)
         } else {
             let (h, sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
-            let arg = if self.proofs_left(store, terms, levels, h, sp) & 1 != 0 { self.proof_for(h, sp, arg) } else { self.settle(store, terms, levels, arg, depth)? };
+            let arg = if self.proofs_left(h, sp) & 1 != 0 { self.proof_for(h, sp, arg) } else { self.settle(store, terms, levels, arg, depth)? };
             let spine = self.spine(sp, arg);
             Ok(self.val(V_NEU, h, spine))
         }
@@ -970,29 +1011,15 @@ impl Values {
     /// first one met stands for all of them, and applications that differ in proofs alone are
     /// one value, with one memo. Nothing in K1 reads which proof it is: a recursor never
     /// reduces by what a proof is (`k1_iota`), and K by its type alone.
-    fn proofs_left(&mut self, store: &Store, terms: &Terms, levels: &Levels, h: u32, sp: u32) -> u32 {
+    fn proofs_left(&self, h: u32, sp: u32) -> u32 {
         if !ONE_PROOF {
             return 0;
         }
         let head = self.vals[h as usize];
-        if head.kind != V_TERM {
+        if head.kind != V_TERM || head.b == 0 {
             return 0;
         }
-        let c = terms.look(store, head.a);
-        if c.kind != CONST {
-            return 0;
-        }
-        let mask = match self.proof_params.get(c.a) {
-            Some(mask) => mask,
-            None => {
-                let mask = proof_params(store, terms, levels, c.a);
-                self.proof_params.put(c.a, mask);
-                mask
-            }
-        };
-        if mask == 0 {
-            return 0;
-        }
+        let mask = head.b;
         let n = self.spine_len[sp as usize];
         if n >= 31 { 0 } else { mask >> n }
     }
@@ -1030,7 +1057,7 @@ impl Values {
                 f = self.eval(store, terms, levels, body, inner, depth + 1)?;
             } else {
                 let (h, mut sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
-                let mut proofs = self.proofs_left(store, terms, levels, h, sp);
+                let mut proofs = self.proofs_left(h, sp);
                 while i < args.len() {
                     let arg = if proofs & 1 != 0 { self.proof_for(h, sp, args[i]) } else { self.settle(store, terms, levels, args[i], depth)? };
                     proofs >>= 1;
@@ -1043,8 +1070,24 @@ impl Values {
         Ok(f)
     }
 
-    /// The weak-head form of `term` in `env`, by applications of functions and `let`s.
+    /// The weak-head form of `term` in `env`, by applications of functions and `let`s. For an
+    /// application, what was found of it in an environment that agrees on what it reads: a
+    /// third of the applications evaluated in `init` had been before.
     pub fn eval(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, term: u32, env: u32, depth: u32) -> Result<u32, Stop> {
+        if !KEEP_EVALS || terms.look(store, term).kind != APP {
+            return self.eval_at(store, terms, levels, term, env, depth);
+        }
+        let env = self.trim(store, terms, term, env);
+        let k = key(term, env);
+        if let Some(v) = self.evals.get(k) {
+            return Ok(v);
+        }
+        let v = self.eval_at(store, terms, levels, term, env, depth)?;
+        self.evals.put(k, v);
+        Ok(v)
+    }
+
+    fn eval_at(&mut self, store: &Store, terms: &mut Terms, levels: &mut Levels, term: u32, env: u32, depth: u32) -> Result<u32, Stop> {
         if depth > DEPTH {
             return Err(Stop::TooDeep);
         }
@@ -1052,7 +1095,7 @@ impl Values {
         let mut env = env;
         loop {
             self.steps += 1;
-            if self.steps > self.limit || self.vals.len() > VALS_MOST {
+            if self.steps > self.limit || self.vals.len() > self.most {
                 return Err(Stop::Later);
             }
             let t = terms.look(store, term);
@@ -1105,7 +1148,7 @@ impl Values {
                     } else {
                         // A head that doesn't reduce here takes the rest at once: one value.
                         let (h, mut sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
-                        let mut proofs = self.proofs_left(store, terms, levels, h, sp);
+                        let mut proofs = self.proofs_left(h, sp);
                         while k > 0 {
                             k -= 1;
                             let arg = if proofs & 1 != 0 { self.proof_at(h, sp) } else { NONE };
@@ -1140,7 +1183,7 @@ impl Values {
             } else {
                 if t.kind == CONST || t.kind == SORT || t.kind == NAT {
                     let root = if t.has_param() { self.env_root[env as usize] } else { 0 };
-                    term = self.leaf(store, terms, levels, term, root)?;
+                    return self.leaf_value_at(store, terms, levels, term, root);
                 }
                 return Ok(self.val(V_TERM, term, 0));
             }

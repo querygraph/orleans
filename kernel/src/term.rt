@@ -85,9 +85,10 @@ impl Tm {
 /// From keys to values, emptied in time proportional to what it holds.
 #[derive(Drop)]
 pub struct Memo {
-    /// Keys plus one, 0 for an empty slot. A power of two long, at most half in use.
-    keys: Vec<u64>,
-    values: Vec<u32>,
+    /// Two words a slot, so that a key and its value are one miss of the cache and not two:
+    /// the key plus one, 0 for an empty slot, and the value. A power of two of slots, at most
+    /// half in use.
+    slots: Vec<u64>,
     used: Vec<u32>,
 }
 
@@ -129,21 +130,20 @@ const SMALL_AGAIN: usize = 1 << 16;
 
 impl Memo {
     pub fn new() -> Memo {
-        Memo { keys: Vec::zeroed(1 << 10), values: Vec::zeroed(1 << 10), used: Vec::new() }
+        Memo { slots: Vec::zeroed(2 << 10), used: Vec::new() }
     }
 
     pub fn clear(&mut self) {
-        if self.keys.len() > SMALL_AGAIN {
+        if self.slots.len() > 2 * SMALL_AGAIN {
             // A table that one large job grew is spread over more memory than the caches
             // hold, and every later lookup in it, of however small a job, misses them.
-            self.keys = Vec::zeroed(1 << 10);
-            self.values = Vec::zeroed(1 << 10);
+            self.slots = Vec::zeroed(2 << 10);
             self.used = Vec::new();
             return;
         }
         let mut k = 0;
         while k < self.used.len() {
-            self.keys[self.used[k] as usize] = 0;
+            self.slots[2 * self.used[k] as usize] = 0;
             k += 1;
         }
         self.used.truncate(0);
@@ -155,54 +155,51 @@ impl Memo {
     }
 
     pub fn get(&self, key: u64) -> Option<u32> {
-        let mask = self.keys.len() - 1;
+        let mask = self.slots.len() / 2 - 1;
         let mut slot = spread(key) & mask;
         loop {
-            let there = self.keys[slot];
+            let there = self.slots[2 * slot];
             if there == 0 {
                 return None;
             }
             if there == key + 1 {
-                return Some(self.values[slot]);
+                return Some(self.slots[2 * slot + 1] as u32);
             }
             slot = (slot + 1) & mask;
         }
     }
 
     pub fn put(&mut self, key: u64, value: u32) {
-        if (self.used.len() + 1) * 2 > self.keys.len() {
-            let size = self.keys.len() * 2;
-            let mut keys: Vec<u64> = Vec::zeroed(size);
-            let mut values: Vec<u32> = Vec::zeroed(size);
-            own_u64(&mut keys);
-            own_u32(&mut values);
+        if (self.used.len() + 1) * 4 > self.slots.len() {
+            let size = self.slots.len();
+            let mut slots: Vec<u64> = Vec::zeroed(size * 2);
+            own_u64(&mut slots);
             let mask = size - 1;
             let mut k = 0;
             while k < self.used.len() {
                 let old = self.used[k] as usize;
-                let mut slot = spread(self.keys[old] - 1) & mask;
-                while keys[slot] != 0 {
+                let mut slot = spread(self.slots[2 * old] - 1) & mask;
+                while slots[2 * slot] != 0 {
                     slot = (slot + 1) & mask;
                 }
-                keys[slot] = self.keys[old];
-                values[slot] = self.values[old];
+                slots[2 * slot] = self.slots[2 * old];
+                slots[2 * slot + 1] = self.slots[2 * old + 1];
                 self.used[k] = slot as u32;
                 k += 1;
             }
-            self.keys = keys;
-            self.values = values;
+            self.slots = slots;
         }
-        let mask = self.keys.len() - 1;
+        let mask = self.slots.len() / 2 - 1;
         let mut slot = spread(key) & mask;
-        while self.keys[slot] != 0 {
-            if self.keys[slot] == key + 1 {
-                self.values[slot] = value;
+        while self.slots[2 * slot] != 0 {
+            if self.slots[2 * slot] == key + 1 {
+                self.slots[2 * slot + 1] = value as u64;
                 return;
             }
             slot = (slot + 1) & mask;
         }
-        self.keys[slot] = key + 1;
-        self.values[slot] = value;
+        self.slots[2 * slot] = key + 1;
+        self.slots[2 * slot + 1] = value as u64;
         self.used.push(slot as u32);
     }
 }

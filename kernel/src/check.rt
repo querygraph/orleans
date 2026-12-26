@@ -415,6 +415,14 @@ pub struct Checker {
     pub k1_budget: u64,
     /// How many binders K1 has open: the next one's variable is this deep.
     pub k1_open: Vec<u32>,
+    /// K1's own terms and levels, which live as long as its session: in the places of `terms`
+    /// and `levels` while it runs.
+    pub k1_own_terms: Terms,
+    pub k1_own_levels: Levels,
+    /// K1: the types of closed terms that name no level parameter, checked in this session.
+    pub k1_checked: Memo,
+    /// The place of the last declaration K1 had.
+    pub k1_place: u32,
     /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.
     pub k1_reason: u32,
     /// K1's microseconds on the last value.
@@ -509,6 +517,9 @@ impl Checker {
     pub fn new(store: &Store) -> Result<Checker, Stop> {
         let levels = Levels::new(store)?;
         let terms = Terms::new(store, &levels);
+        let k1_own_levels = Levels::new(store)?;
+        let mut k1_own_terms = Terms::new(store, &k1_own_levels);
+        k1_own_terms.want_masks = true;
         let mut maps = Vec::new();
         let mut map_hashes = Vec::new();
         let mut k = 0;
@@ -558,6 +569,10 @@ impl Checker {
             k1_fuel: 0,
             k1_budget: 0,
             k1_open: Vec::new(),
+            k1_own_terms,
+            k1_own_levels,
+            k1_checked: Memo::new(),
+            k1_place: 0,
             k1_reason: 0,
             k1_last: 0,
             k1_tell: false,
@@ -724,19 +739,11 @@ impl Checker {
             self.terms.reset();
         }
         self.renew();
-        if self.k1 != 0 {
-            self.values.reset();
-            self.k1_types[0].clear();
-            self.k1_types[1].clear();
-            self.k1_vtypes.clear();
-            self.k1_cores.clear();
-            self.k1_unfolded.clear();
-            self.k1_bodies.clear();
-            self.k1_rules.clear();
-            self.k1_full.clear();
-            self.k1_equal.clear();
-            self.k1_unequal.clear();
-        }
+        self.fresh_context(safety);
+    }
+
+    /// No local variables, level parameters or declarations of a block in the making.
+    pub fn fresh_context(&mut self, safety: u32) {
         self.locals.truncate(0);
         self.safety = safety;
         self.params.truncate(0);
@@ -3082,16 +3089,12 @@ impl Checker {
             // on others; then K0 with no bound.
             self.soft = K0_SHARE;
             self.soft_hit = false;
-            // Masks are for K1 alone: K0 makes its terms without them.
-            self.terms.want_masks = false;
             let r = self.check_plain_k0(s, env, d);
             self.soft = 0;
             if !self.soft_hit {
                 return r;
             }
             self.soft_hit = false;
-            self.terms.want_masks = true;
-            self.begin(SAFE_MODE);
             let asked = self.k1_budget;
             if asked == 0 {
                 self.k1_budget = K1_LONG;
@@ -3111,7 +3114,6 @@ impl Checker {
             self.k1_why[w] += 1;
             self.k1_why[16 + w] += took;
             let started = std::time::Instant::now();
-            self.terms.want_masks = false;
             let r = self.check_plain_k0(s, env, d);
             self.k1_why[32 + w] += started.elapsed().as_micros() as u64;
             return r;
@@ -3120,7 +3122,6 @@ impl Checker {
         if self.k1 != 0 && self.v438 {
             // K1 on the type and the value; then K0 on all of it from nothing, unless K1's
             // answer is to be taken.
-            self.begin(SAFE_MODE);
             let started = std::time::Instant::now();
             k1_yes = self.k1_decl(s, env, d);
             let took = started.elapsed().as_micros() as u64;
@@ -3130,7 +3131,7 @@ impl Checker {
             if k1_yes {
                 self.k1_accepted += 1;
                 self.k1_won += took;
-                self.k1_vals += self.values.len() as u64;
+                self.k1_vals += self.values.made() as u64;
                 self.k1_evals += self.values.steps;
                 if self.k1 == 1 {
                     return Ok(());

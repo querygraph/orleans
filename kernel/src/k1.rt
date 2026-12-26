@@ -40,6 +40,10 @@ const FUEL: u64 = 20_000;
 const PROBE: u64 = 256;
 /// How deep K1's functions call themselves.
 const DEPTH: u32 = 20_000;
+/// How many values a session may hold when a declaration starts.
+const SESSION: usize = 1 << 16;
+/// Whether "checked" is kept for closed terms that name no level parameter.
+const KEEP_CHECKED: bool = true;
 
 fn key(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
@@ -49,6 +53,54 @@ impl Checker {
     /// Whether K1 accepts the definition or theorem `d`: its level parameters, its type, for a
     /// theorem that the type is a proposition, and its value. `false` says nothing.
     pub fn k1_decl(&mut self, s: &Store, env: &Env, d: usize) -> bool {
+        std::mem::swap(&mut self.terms, &mut self.k1_own_terms);
+        std::mem::swap(&mut self.levels, &mut self.k1_own_levels);
+        self.k1_begin();
+        let yes = self.k1_decl_at(s, env, d);
+        std::mem::swap(&mut self.terms, &mut self.k1_own_terms);
+        std::mem::swap(&mut self.levels, &mut self.k1_own_levels);
+        yes
+    }
+
+    /// The next declaration of the session, or the first of a new one.
+    ///
+    /// A session keeps what is a function of the values and of declarations that never change:
+    /// the values themselves, what they reduce and unfold to, and types inferred without
+    /// checking. What was checked, and which pairs were found equal or not, is of one
+    /// declaration: checking is what says that a constant is before this one in the file and
+    /// that a level parameter is one of this declaration's.
+    ///
+    /// It ends when it holds more than `SESSION` values, all of it together, and when a thread
+    /// goes back to an earlier declaration, for which some of the constants met don't exist.
+    fn k1_begin(&mut self) {
+        if self.values.len() > SESSION || self.terms.made_count() > 4 * SESSION || self.limit < self.k1_place {
+            self.levels.reset();
+            if self.terms.made_count() > 8 * SESSION {
+                self.terms.release();
+            } else {
+                self.terms.reset();
+            }
+            self.values.reset();
+            self.k1_types[0].clear();
+            self.k1_checked.clear();
+            self.k1_vtypes.clear();
+            self.k1_cores.clear();
+            self.k1_unfolded.clear();
+            self.k1_bodies.clear();
+            self.k1_rules.clear();
+            self.k1_full.clear();
+        }
+        self.k1_place = self.limit;
+        self.k1_types[1].clear();
+        self.k1_equal.clear();
+        self.k1_unequal.clear();
+        self.values.next_declaration();
+        // K0's tables, which K1 uses for a few leaves, are of these terms from here on.
+        self.renew();
+        self.fresh_context(crate::check::SAFE_MODE);
+    }
+
+    fn k1_decl_at(&mut self, s: &Store, env: &Env, d: usize) -> bool {
         self.k1_fuel = if self.k1_budget != 0 { self.k1_budget } else { FUEL };
         self.k1_reason = 0;
         self.k1_open.truncate(0);
@@ -255,6 +307,15 @@ impl Checker {
         if let Some(r) = self.k1_types[1].get(k) {
             return Ok(r);
         }
+        // A closed term that names no level parameter was checked for an earlier declaration of
+        // the session: it reads nothing of a declaration, and the constants that were before
+        // that one in the file are before this one, or the session would have ended.
+        let lasting = KEEP_CHECKED && t.loose == 0 && !t.has_param();
+        if lasting {
+            if let Some(r) = self.k1_checked.get(term as u64) {
+                return Ok(r);
+            }
+        }
         if !check {
             if let Some(r) = self.k1_types[0].get(k) {
                 return Ok(r);
@@ -403,7 +464,11 @@ impl Checker {
         } else {
             return Err(self.k1_fail(9));
         };
-        self.k1_types[if check { 1 } else { 0 }].put(k, r);
+        if check && lasting {
+            self.k1_checked.put(term as u64, r);
+        } else {
+            self.k1_types[if check { 1 } else { 0 }].put(k, r);
+        }
         Ok(r)
     }
 

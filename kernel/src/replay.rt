@@ -1000,7 +1000,7 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
     checker.k1 = run.k1;
-    checker.terms.want_masks = run.k1 != 0;
+    checker.k1_own_levels.complete = plan.v438;
     checker.k1_budget = run.k1_fuel;
     checker.k1_tell = run.slow;
     checker.rules(plan.v438);
