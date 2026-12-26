@@ -105,6 +105,9 @@ fn unit(store: &Store, d: usize) -> (usize, usize) {
     (from, to)
 }
 
+/// A thread's stack: address space, which costs nothing until it is touched.
+const STACK: usize = 1 << 30;
+
 const M: u64 = 0xc6a4_a793_5bd1_e995;
 
 /// `MurmurHash64A` of Lean's `runtime/hash.cpp`.
@@ -679,7 +682,8 @@ pub fn replay(store: &mut Store, trace: bool, slow: bool, only: &str, threads: u
         let mut k = 0;
         while k < threads {
             let (plan, next, stop) = (&plan, &next, &stop);
-            handles.push(scope.spawn(move || work(store, plan, next, stop, trace, slow, only)));
+            // The kernel recurses as Lean's does, and Lean's frames are smaller.
+            handles.push(scope.spawn_with_stack(STACK, move || work(store, plan, next, stop, trace, slow, only)));
             k += 1;
         }
         for handle in handles {
