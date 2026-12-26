@@ -1012,6 +1012,31 @@ tests (261 accepted, 191 rejected).
 The Arena's `mathlib` test is built: `/work/big/mathlib.ndjson`, 6.7 GB,
 Lean 4.38.0-rc1 (`tools/arena/big.sh mathlib`), not yet run.
 
+**The slean that the Arena runs, 2026-12-26.** Its entry is not `main`
+(Lean 4.36, the `slean-kcheck` this file compared with until today) but the
+branch `wip/lean-4.38.0-rc2`: a kernel by evaluation with interned terms,
+built there with profile-guided optimization. Built here without that step
+(`/work/bin/slean438`, `-C target-cpu=native`, revision `b452fd4`), 8
+threads as the Arena runs both, same container, wall and processor time:
+
+| file | slean 4.38 | Orleans | Gruszka (16 threads) |
+|---|---|---|---|
+| the Arena's `mathlib` (4.38.0-rc1, 6.7 GB) | 28.5 s, 202 s, 3.7 GB | 136 s, 939 s, 9.1 GB | 14.8 s, 157 s, 3.5 GB |
+| `init` | 2.8 s, 12 s | 4.8 s, 31 s | |
+| `std` | 3.9 s, 20 s | 7.9 s, 51 s | |
+| `Lean438.ndjson` | 5.0 s, 26 s | 9.7 s, 60 s | |
+
+Orleans at 16 threads on `mathlib`: 93.9 s, 1,163 s, 12.3 GB, accepted;
+reading alone 11 s of it (resolve 6.2 s on one thread). **Orleans does not
+beat the slean of the Arena: it takes 2.5 times its processor time on Lean
+and 4.7 times on Mathlib.** Against `main`'s `slean-kcheck` at `39adbb3`,
+16 threads: Mathlib (4.37) 116.5 s and 1,170 s against Orleans' 91 s and
+1,157 s; `navier-stokes-euler` 27.8 s against 50 s; `con-leche` 5.9 s
+against 6.5 s; `reachability` 10.6 s against 5.0 s. The profile on
+`mathlib` is the substitution kernel's: `walk` 29%, `look` 8%, `make` 7.5%,
+`map_find` 7%, `equal_at` 6%, `hash_of` 5%. `tools/references.sh` follows
+slean's `main` only; the branch is to be added to it.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
