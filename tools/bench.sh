@@ -5,6 +5,7 @@
 #   tools/bench.sh sync                    copy the references' sources in, build them, note their revisions
 #   tools/bench.sh input FILE.ndjson       copy an export into the container (Colima shares no folder)
 #   tools/bench.sh read [NAME] [ROUNDS]    time reading /work/exports/NAME.ndjson: interleaved, minimum and median
+#   tools/bench.sh check [NAME] [ROUNDS]   time each kernel's whole check on one thread and on all: the best round
 #   tools/bench.sh fuzz FILE.ndjson        run the reader over damaged copies of the file's start: none may crash
 #
 # NAME defaults to Lean and ROUNDS to 7. `read` builds Orleans first, with `rat build --release`.
@@ -70,6 +71,34 @@ read)
         for label in orleans orleans1 slean susz; do
             sort -n /tmp/bench.$label | awk -v label=$label "{ t[NR] = \$1; if (\$2 != 0) bad = 1 } END { printf \"%-9s min %5d ms  median %5d ms%s\n\", label, t[1], t[int((NR + 1) / 2)], bad ? \"  (a run failed)\" : \"\" }"
         done'
+    ;;
+check)
+    # Each kernel's whole check, on one thread and on all: wall seconds, the best of the rounds.
+    up
+    name=${2:-Lean}
+    rounds=${3:-2}
+    (cd "$root" && "$rat" build --release >/dev/null)
+    docker cp "$root/cli/.rat/orleans" "$box:/work/bin/orleans"
+    docker exec "$box" sh -ec '
+        cd /work; file=exports/'"$name"'.ndjson; rounds='"$rounds"'; all=$(nproc)
+        echo "$file, $all processors, slean $(cat src/slean.revision), gruszka $(cat src/gruszka.revision), load $(cut -d" " -f1 /proc/loadavg)"
+        run() { # label, command: prints the best wall time and what the program said
+            label=$1; shift; best=
+            round=0
+            while [ $round -lt $rounds ]; do
+                start=$(date +%s%N); said=$("$@" 2>&1 | tail -1 | cut -c1-60); end=$(date +%s%N)
+                ms=$(( (end - start) / 1000000 ))
+                if [ -z "$best" ] || [ $ms -lt $best ]; then best=$ms; fi
+                round=$((round + 1))
+            done
+            printf "%-12s %7d ms   %s\n" "$label" "$best" "$said"
+        }
+        run "orleans 1" bin/orleans check $file 1
+        run "orleans $all" bin/orleans check $file $all
+        run "slean 1" bin/slean-kcheck $file -j 1
+        run "slean $all" bin/slean-kcheck $file -j $all
+        run "gruszka 1" bin/gruszka $file 1
+        run "gruszka $all" bin/gruszka $file $all'
     ;;
 fuzz)
     up

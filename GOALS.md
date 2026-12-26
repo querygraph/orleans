@@ -288,21 +288,38 @@ record and a name number above 32 bits.
   thread and 1.5 GB.
 - **Levels with identity** (`kernel/src/level.rt`): objects over classes of
   content; the review's case holds in both directions in a unit test.
-- **K0** (`kernel/src/term.rt`, `check.rt`, `nat.rt`, `replay.rt`; `orleans
-  check FILE`; `ORLEANS_TRACE=1` says why a declaration is rejected): terms as
+- **K0** (`kernel/src/term.rt`, `check.rt`, `inductive.rt`, `nat.rt`,
+  `replay.rt`; `orleans check FILE [THREADS]`; `ORLEANS_TRACE=1` says why a
+  declaration is rejected, `ORLEANS_SLOW=1` which ones take long): terms as
   objects, Lean 4.37's type checker function by function with its five tables
   and two sets, projections, recursor and quotient reduction, eta for
-  structures, literals with numbers of any size, and replay by dependencies.
-  - Oracle cases: Lean's verdict on the 14 without an inductive type, and on
-    the other four well-formed ones the answer Lean gives, reported as a
-    decline because the block isn't checked yet.
-  - **`Lean.ndjson`: every plain declaration that Lean replays passes** (of
-    172,612; unsafe and partial ones are skipped, as Lean skips them), with
-    inductive blocks taken as the file gives them: **about 60 s on one thread,
-    11 s on eight and 9.4 to 11.8 s on sixteen, 1.2 GB** (bench container,
-    a loaded VM, single runs). Lean's checker takes 234 s there for
-    everything, slean 68 s on one thread and 10.5 s on eight, Gruszka 14 s
-    and 1.9 s. Not a comparison yet: the blocks aren't checked.
+  structures, literals with numbers of any size, inductive blocks with nested
+  types, the quotient, and replay by dependencies on many threads.
+  - **`Lean.ndjson`: accepted, Lean's verdict.** `tools/bench.sh check`, the
+    three kernels one after another in the bench container, best of two:
+
+    | | 1 thread | 16 threads |
+    |---|---|---|
+    | Orleans K0 | 54.5 s | 8.2 s |
+    | slean `9e2e6eb` | 42.8 s | 6.1 s |
+    | Gruszka `8600997` | 10.5 s | 1.7 s |
+
+    Lean's own checker takes 234 s there. K0 is the literal port, and is not
+    yet as fast as slean: G1 isn't met.
+  - Oracle cases: Lean's verdict on 17 of the 19. The other two are declined:
+    `let-name-99` (the reader), and `list-block-indices-12`, where the file
+    gives `List` twelve indices. Lean never reads that number and accepts;
+    Orleans checks the block with its own count, but later declarations read
+    the file's, so it declines.
+  - Inductive blocks (`inductive.rt`, after `inductive.cpp`): the kernel's own
+    declarations of a block (its types, constructors and recursors, and for a
+    nested block the auxiliary types, under names no file has) stand in the
+    environment while the block is added (`check::Extra`). At the end the
+    file's constructors and recursors are compared with them by `==`, after
+    `restore_nested`, as the replay does. Declined, never guessed: a record
+    that lacks a recursor Lean would make, one whose `numIndices`, `isRec` or
+    `numNested` differ from Lean's, a quotient whose four constants aren't
+    Lean's, and anything unsafe in a block.
   - Threads: a record is checked in the environment of its place in the
     replay (`Plan`), so jobs are independent; the 512 largest records go
     first. The store carries the terms' hashes and which terms have two
@@ -310,9 +327,10 @@ record and a name number above 32 bits.
   - Measured on the way: the tables' hash spread badly (65% of the time in
     one insert; fixed, 84 s to 60 s). Then `look` 19%, `walk` 15%, the
     traversal memo 13%, the tables' lookups 11%.
-  - Not built: `add_inductive` (checking a block and making its recursors,
-    `inductive.cpp`), `add_quot`, unsafe and partial definitions; so no file
-    with an inductive type is called accepted yet. Then threads.
+  - Lean's master has changed since 4.37.0: `Quot` is in `Sort (max 1 u)`
+    there. `add_quot` follows 4.37.0 and says where.
+  - Not built: unsafe and partial definitions (`add_mutual`), which Lean's
+    replay skips too.
 - **LeanOx compared** (`reviews/2026-12-25-leanox.md`): its build here differs
   from Lean 4.37 on 8 of the 19 oracle cases.
 - Reader, after the review: a `let`'s name is resolved, `decl_of` covers every
