@@ -18,7 +18,7 @@
 //! - a value of kind `NEU` has a head that isn't a `NEU` and a spine that isn't empty.
 
 use crate::level::{Levels, Stop};
-use crate::term::{Memo, Terms, APP, BVAR, CONST, FVAR, LAM, LET, MDATA, PI, PROJ};
+use crate::term::{Memo, Terms, MASK_UNKNOWN, APP, BVAR, CONST, FVAR, LAM, LET, MDATA, PI, PROJ};
 use orleans_term::Store;
 
 const NONE: u32 = 0xffff_ffff;
@@ -140,7 +140,21 @@ pub struct Values {
     spine_sib: Vec<u32>,
     arg_next: Vec<u32>,
     val_next: Vec<u32>,
+    /// The argument that stands for a variable a term doesn't read.
+    hole: u32,
+    /// `trim`'s last answers, by environment and mask.
+    trim_env: Vec<u32>,
+    trim_mask: Vec<u32>,
+    trim_to: Vec<u32>,
+    trim_age: Vec<u32>,
+    age: u32,
+    /// How many variables each environment binds.
+    env_len: Vec<u32>,
 }
+
+/// Whether environments are cut down to what a term reads.
+const TRIM: bool = true;
+const TRIM_BITS: usize = 13;
 
 /// How many of the things on one environment or spine are in its list.
 const CHAIN: u32 = 8;
@@ -184,6 +198,13 @@ impl Values {
             spine_sib: Vec::new(),
             arg_next: Vec::new(),
             val_next: Vec::new(),
+            hole: 0,
+            trim_env: Vec::zeroed(1 << TRIM_BITS),
+            trim_mask: Vec::zeroed(1 << TRIM_BITS),
+            trim_to: Vec::zeroed(1 << TRIM_BITS),
+            trim_age: Vec::zeroed(1 << TRIM_BITS),
+            age: 1,
+            env_len: Vec::new(),
         };
         values.env_sib.push(0);
         values.spine_sib.push(0);
@@ -193,8 +214,10 @@ impl Values {
         values.spine_kid.push(0);
         values.spine_val.push(0);
         values.envs.push(Link { arg: NONE, parent: 0 });
+        values.env_len.push(0);
         values.jumps.push(0);
         values.spines.push(Link { arg: NONE, parent: 0 });
+        values.hole = values.new_arg(NONE, 0, 0);
         values
     }
 
@@ -203,6 +226,7 @@ impl Values {
         self.vals.truncate(0);
         self.args.truncate(0);
         self.envs.truncate(1);
+        self.env_len.truncate(1);
         self.env_kid.truncate(1);
         self.env_arg.truncate(1);
         self.env_val.truncate(1);
@@ -220,6 +244,9 @@ impl Values {
         self.jumps.truncate(1);
         self.spines.truncate(1);
         self.fvars = 0;
+        self.hole = self.new_arg(NONE, 0, 0);
+        // `trim`'s answers are of the declaration before: none of that age is believed.
+        self.age = self.age.wrapping_add(1);
         let mut k = 0;
         while k < KINDS {
             self.val_of[k].clear();
@@ -305,6 +332,8 @@ impl Values {
     fn new_env(&mut self, parent: u32, arg: u32) -> u32 {
         let e = self.envs.len() as u32;
         self.envs.push(Link { arg, parent });
+        let len = self.env_len[parent as usize] + 1;
+        self.env_len.push(len);
         self.jumps.push(NONE);
         self.env_kid.push(0);
         self.env_sib.push(0);
@@ -375,7 +404,7 @@ impl Values {
     /// `term` in `env`, not evaluated. A term with no loose variable reads no environment, so
     /// it is one argument whatever the environment.
     pub fn arg(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
-        let env = if terms.look(store, term).loose == 0 { 0 } else { env };
+        let env = self.trim(store, terms, term, env);
         let mut at = self.env_arg[env as usize];
         let mut n = 0;
         while at != 0 {
@@ -402,6 +431,69 @@ impl Values {
         let a = self.new_arg(term, env, 0);
         self.last[at] = a;
         a
+    }
+
+    /// `env` cut down to what `term` reads: the variables past the last one it reads are
+    /// dropped and the ones it skips are a hole, so that a term in two environments that agree
+    /// on what it reads is one argument, one function, one type asked for. (slean's `trim_node`,
+    /// Gruszka's pruning.) `env` itself when the term's mask isn't known.
+    pub fn trim(&mut self, store: &Store, terms: &Terms, term: u32, env: u32) -> u32 {
+        if terms.look(store, term).loose == 0 {
+            return 0;
+        }
+        if !TRIM || env == 0 {
+            return env;
+        }
+        let mask = terms.mask_of(store, term);
+        if mask & MASK_UNKNOWN != 0 || mask == 0 {
+            return env;
+        }
+        // It reads every variable there is: most do.
+        let len = self.env_len[env as usize];
+        if len <= 32 && mask == (1u64 << len) - 1 {
+            return env;
+        }
+        let slot = (key(env, mask as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - TRIM_BITS)) as usize;
+        if self.trim_age[slot] == self.age && self.trim_env[slot] == env && self.trim_mask[slot] == mask as u32 {
+            return self.trim_to[slot];
+        }
+        // The arguments of the variables it reads, the innermost first.
+        let mut picked: [u32; 32] = [0; 32];
+        let mut top = 0;
+        let mut whole = true;
+        let mut e = env;
+        let mut i = 0;
+        while (mask >> i) != 0 {
+            if e == 0 {
+                // A variable that nothing binds: left for `eval` to refuse.
+                return env;
+            }
+            if (mask >> i) & 1 != 0 {
+                picked[i] = self.envs[e as usize].arg;
+            } else {
+                picked[i] = self.hole;
+                whole = false;
+            }
+            e = self.envs[e as usize].parent;
+            i += 1;
+            top = i;
+        }
+        let r = if whole && e == 0 {
+            env
+        } else {
+            let mut r = 0;
+            let mut k = top;
+            while k > 0 {
+                k -= 1;
+                r = self.env(r, picked[k]);
+            }
+            r
+        };
+        self.trim_age[slot] = self.age;
+        self.trim_env[slot] = env;
+        self.trim_mask[slot] = mask as u32;
+        self.trim_to[slot] = r;
+        r
     }
 
     /// An argument that is a value already.
@@ -483,6 +575,10 @@ impl Values {
         if a.value != 0 {
             return Ok(a.value - 1);
         }
+        if a.term == NONE {
+            // The hole of `trim`: nothing reads it unless a mask is wrong.
+            return Err(Stop::Later);
+        }
         let v = self.eval(store, terms, a.term, a.env, depth + 1)?;
         self.args[arg as usize].value = v + 1;
         Ok(v)
@@ -526,10 +622,10 @@ impl Values {
                 let arg = self.envs[e as usize].arg;
                 return self.force(store, terms, arg, depth);
             } else if t.kind == LAM {
-                let env = if t.loose == 0 { 0 } else { env };
+                let env = self.trim(store, terms, term, env);
                 return Ok(self.val(V_LAM, term, env));
             } else if t.kind == PI {
-                let env = if t.loose == 0 { 0 } else { env };
+                let env = self.trim(store, terms, term, env);
                 return Ok(self.val(V_PI, term, env));
             } else if t.kind == APP {
                 // The function first, then its arguments from the innermost out.

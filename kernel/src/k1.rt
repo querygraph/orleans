@@ -141,6 +141,10 @@ impl Checker {
     fn k1_arg_type(&mut self, s: &Store, env: &Env, arg: u32, depth: u32) -> Result<u32, Stop> {
         let a = self.values.arg_at(arg);
         if a.term == NONE {
+            if a.value == 0 {
+                // The hole of `trim`.
+                return Err(Stop::Later);
+            }
             self.k1_val_type(s, env, a.value - 1, depth)
         } else {
             self.k1_infer(s, env, a.term, a.env, false, depth + 1)
@@ -211,7 +215,7 @@ impl Checker {
     /// `infer_type_core` over values: the type of `term` in the environment `e`.
     fn k1_infer(&mut self, s: &Store, env: &Env, term: u32, e: u32, check: bool, depth: u32) -> Result<u32, Stop> {
         let t = self.look(s, term);
-        let e = if t.loose == 0 { 0 } else { e };
+        let e = self.values.trim(s, &self.terms, term, e);
         if t.kind == BVAR {
             let at = self.values.nth(e, t.a);
             if at == 0 {

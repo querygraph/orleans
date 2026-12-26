@@ -1037,6 +1037,29 @@ against 6.5 s; `reachability` 10.6 s against 5.0 s. The profile on
 `map_find` 7%, `equal_at` 6%, `hash_of` 5%. `tools/references.sh` follows
 the branch too now, as `slean-arena` (a second clone in `~/src/lean`).
 
+**What slean's 4.38 kernel does that K1 doesn't, and the first of it,
+2026-12-26.** Read in `~/src/lean/slean-arena/engines/slean-kernel/src/nbe`:
+a value is a term with an environment cut down to the variables the term
+reads (a 32-bit mask a term, made at load: `trim_node`), interned exactly;
+what is known of a value (its `whnf_core`, `whnf`, type, unfolding, "it
+checks") is an array read by its number and lives across declarations, a
+"session" of 2^18 values; a lambda is checked against the type expected,
+its own never built (`check_against_v`); unfolded bodies and recursor rules
+are kept as values per constant and levels; declarations go in the order of
+their namespaces; comparing arguments before unfolding has a budget. With
+K1 at its largest budget on `init`, K1 took 77 s where K0 took 35 s on the
+same 66,642 values: K1 was twice as slow as K0 on the long ones, and 46% of
+it was the interning of spines, values, environments and arguments.
+
+- **Environments cut down** (`Values::trim`, masks for made terms in
+  `Terms` while K1 runs): on `init`, 77.1 s to 50.6 s for the same values
+  accepted, none that K0 doesn't; `unfold` 30.1 M to 10.5 M, `whnf_core`
+  61 M to 32 M, `infer` 12.2 M to 9.2 M. The Arena's long computations got
+  a fifth slower by it (`magma-list-deep-n36` 47.9 s to 58.3 s in K1): to be
+  looked at. K1 beside K0 on the 506 small tests: no disagreement.
+- Next in that order: memos that outlive a declaration; lambdas against
+  the expected type; bodies and rules kept as values; exact interning.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
