@@ -380,6 +380,15 @@ pub struct Checker {
     pub k1_equal: Memo,
     pub k1_unequal: Memo,
     pub k1_fuel: u64,
+    /// The steps K1 may take on a declaration, if not its own number.
+    pub k1_budget: u64,
+    /// How many binders K1 has open: the next one's variable is this deep.
+    pub k1_open: u32,
+    /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.
+    pub k1_reason: u32,
+    /// K1's microseconds on the last value.
+    pub k1_last: u64,
+    pub k1_why: Vec<u64>,
     /// 0: K0 alone. 1: K1 first, and K0 for what K1 doesn't accept. 2: both for every
     /// declaration, and K0's answer is the one given.
     pub k1: u32,
@@ -483,6 +492,11 @@ impl Checker {
             k1_equal: Memo::new(),
             k1_unequal: Memo::new(),
             k1_fuel: 0,
+            k1_budget: 0,
+            k1_open: 0,
+            k1_reason: 0,
+            k1_last: 0,
+            k1_why: Vec::zeroed(64),
             k1: 0,
             k1_tried: 0,
             k1_accepted: 0,
@@ -2418,7 +2432,7 @@ impl Checker {
     }
 
     /// `compare` on two declarations' hints: below 0 to unfold the first, above 0 the second.
-    fn compare_hints(&self, s: &Store, d1: usize, d2: usize) -> i32 {
+    pub fn compare_hints(&self, s: &Store, d1: usize, d2: usize) -> i32 {
         let h1 = self.hint_of(s, d1);
         let h2 = self.hint_of(s, d2);
         if is_regular(h1) && is_regular(h2) {
@@ -2678,6 +2692,8 @@ impl Checker {
             k1_yes = self.k1_value(s, env, decl.value, decl.ty);
             let took = started.elapsed().as_micros() as u64;
             self.k1_tried += 1;
+            self.k1_last = took;
+            self.k1_why[55] += self.values.steps;
             if k1_yes {
                 self.k1_accepted += 1;
                 self.k1_won += took;
@@ -2688,10 +2704,21 @@ impl Checker {
                 }
             } else {
                 self.k1_lost += took;
+                let w = (self.k1_reason & 15) as usize;
+                self.k1_why[w] += 1;
+                self.k1_why[16 + w] += took;
             }
         }
         let started = std::time::Instant::now();
         let r = self.check_plain_k0(s, env, d);
+        if self.k1 != 0 && !k1_yes {
+            let w = (self.k1_reason & 15) as usize;
+            let k0_took = started.elapsed().as_micros() as u64;
+            self.k1_why[32 + w] += k0_took;
+            if self.trace && self.k1_last > 20_000 {
+                eprintln!("k1 gave up, reason {}: K1 {} ms, K0 {} ms, {}", w, self.k1_last / 1000, k0_took / 1000, name_text(s, decl.name));
+            }
+        }
         if k1_yes {
             self.k1_k0 += started.elapsed().as_micros() as u64;
             self.k1_terms += self.terms.made_count() as u64;

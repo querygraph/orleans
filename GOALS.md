@@ -702,6 +702,50 @@ K1's time on `init` went from 43.8 s to 24.7 s with it, since every lookup
 of a small declaration in a table grown by a large one missed the caches.
 K0 alone: no difference outside the noise (40.2 s and 39.4 s, two runs each).
 
+**K1 second round, 2026-12-26: more accepted, still not faster where it
+matters.** Arena `init`, one thread, both kernels on every value
+(`ORLEANS_K1=2`), a shared and noisy machine, so read K1 against K0 within a
+row only:
+
+| change, budget of K1 steps a declaration | K1 accepts of 67,867 | K1 on those | K0 on those | K1 on the rest |
+|---|---|---|---|---|
+| before, 20,000 | 58,144 | 29.4 s | 16.3 s | 27.4 s |
+| one variable for each depth and type; one value for a stuck application | 58,183 | 16.4 s | 11.9 s | 15.2 s |
+| and the sort of a function's type, string literals | 64,506 | 26.8 s | 17.0 s | 24.0 s |
+| and `Nat.succ` and `Nat.zero` in number reduction | 65,171 | 34.2 s | 23.7 s | 17.8 s |
+| and Lean's hints to choose the side to unfold | 65,168 | 27.7 s | 20.0 s | 14.5 s |
+| the same, 5,000 | 62,496 | 6.3 s | 7.5 s | 6.8 s |
+| the same, 100,000 | 65,989 | 74.7 s | 33.7 s | 26.4 s |
+
+- Values made on the first row's set went from 88.5 M to 57.0 M (K0: 98 M
+  terms) with variables by depth and whole stuck applications: K1's time
+  there fell from 1.8 to 1.4 of K0's.
+- 96% of `init`'s values are now accepted, 96% of `Lean438.ndjson`'s
+  (211,407 of 220,080) and 94% of Std's (112,486 of 119,798), with no
+  declaration that K1 accepts and K0 doesn't, there and on the Arena's 505
+  tests. What is left: the budget (1,025), an argument's type that K1
+  doesn't find equal (1,169), `eagerReduce` (162), a value whose type isn't
+  the declared one by K1 (250), a function's type that isn't one (92).
+- **The answer to "is K1 faster": on the light declarations, yes, a little
+  (6.3 s to K0's 7.5 s on the 62,496 that fit 5,000 steps); on the heavy
+  ones, no, and by more the heavier they are** (the 3,500 more that 100,000
+  steps buy cost K1 68 s and K0 26 s). The heavy ones are where the time is:
+  K0 spends 21 s of its 36 s on the 4,340 values that don't fit 5,000 steps.
+  So K1 in front of K0 loses at every budget: at 5,000 it saves 1.2 s and
+  wastes 6.8 s.
+- Why the heavy ones are slow, counted at 100,000: K1 takes 18.6 M
+  unfoldings and 22.4 M comparisons to K0's 10.2 M and 14.7 M on the same
+  file (K0's numbers include the declarations K1 gave up). K1 unfolds more
+  than Lean because it has none of Lean's shortcuts in `lazy_delta_reduction`
+  (same head: compare arguments first and remember a failure) beyond the one
+  it has, and no cache of `whnf` by term; `eval` is 27% of its time, `val`
+  11%, `Memo::put` 10%. Tried and taken out: remembering what an application
+  in an environment evaluated to (4% fewer steps, 10% slower); jumps of 8 in
+  a long environment (no difference).
+- The steps of each kind and the reason for each give-up are printed with
+  the experiment's summary; `ORLEANS_K1_FUEL` sets the budget in thousands;
+  `ORLEANS_TRACE` lists the declarations K1 gave up after 20 ms.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

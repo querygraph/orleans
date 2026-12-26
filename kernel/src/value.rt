@@ -23,6 +23,9 @@ use orleans_term::Store;
 
 const NONE: u32 = 0xffff_ffff;
 
+/// How many variables one jump in an environment goes.
+const JUMP: u32 = 8;
+
 /// How deep evaluation and reading back go before the declaration is handed to K0.
 const DEPTH: u32 = 100_000;
 
@@ -72,6 +75,9 @@ pub struct Values {
     vals: Vec<Val>,
     args: Vec<Arg>,
     envs: Vec<Link>,
+    /// For each environment, the one `JUMP` variables out, once somebody went that far: `NONE`
+    /// until then, 0 if there are fewer.
+    jumps: Vec<u32>,
     spines: Vec<Link>,
     /// Each by content: the two words of a thing to its number.
     val_of: Vec<Memo>,
@@ -101,6 +107,7 @@ impl Values {
             vals: Vec::new(),
             args: Vec::new(),
             envs: Vec::new(),
+            jumps: Vec::new(),
             spines: Vec::new(),
             val_of,
             fvars: 0,
@@ -111,6 +118,7 @@ impl Values {
             spine_of: Memo::new(),
         };
         values.envs.push(Link { arg: NONE, parent: 0 });
+        values.jumps.push(0);
         values.spines.push(Link { arg: NONE, parent: 0 });
         values
     }
@@ -120,6 +128,7 @@ impl Values {
         self.vals.truncate(0);
         self.args.truncate(0);
         self.envs.truncate(1);
+        self.jumps.truncate(1);
         self.spines.truncate(1);
         self.fvars = 0;
         let mut k = 0;
@@ -144,6 +153,39 @@ impl Values {
     pub fn fresh(&mut self, ty: u32) -> u32 {
         self.fvars += 1;
         self.val(V_FVAR, self.fvars, ty)
+    }
+
+    /// The variable of the binder opened `level` binders deep, of the type `ty`: one variable
+    /// for each such pair. Two binders open at one time are at different depths, and a value
+    /// with a variable in it is never met outside the binder that the variable was opened for.
+    pub fn var_at(&mut self, level: u32, ty: u32) -> u32 {
+        self.val(V_FVAR, level + 1, ty)
+    }
+
+    /// The environment `i` variables out of `env`, or 0 if there are fewer: the variable `i`
+    /// is its argument. A long way goes `JUMP` at a time.
+    pub fn nth(&mut self, env: u32, i: u32) -> u32 {
+        let mut e = env;
+        let mut i = i;
+        while i >= JUMP && e != 0 {
+            let mut far = self.jumps[e as usize];
+            if far == NONE {
+                far = e;
+                let mut k = 0;
+                while k < JUMP && far != 0 {
+                    far = self.envs[far as usize].parent;
+                    k += 1;
+                }
+                self.jumps[e as usize] = far;
+            }
+            e = far;
+            i -= JUMP;
+        }
+        while i > 0 && e != 0 {
+            e = self.envs[e as usize].parent;
+            i -= 1;
+        }
+        e
     }
 
     pub fn arg_at(&self, arg: u32) -> Arg {
@@ -204,6 +246,7 @@ impl Values {
         }
         let e = self.envs.len() as u32;
         self.envs.push(Link { arg, parent });
+        self.jumps.push(NONE);
         self.env_of.put(k, e);
         e
     }
@@ -260,12 +303,7 @@ impl Values {
             }
             let t = terms.look(store, term);
             if t.kind == BVAR {
-                let mut e = env;
-                let mut i = t.a;
-                while i > 0 && e != 0 {
-                    e = self.envs[e as usize].parent;
-                    i -= 1;
-                }
+                let e = self.nth(env, t.a);
                 if e == 0 {
                     // A variable that no binder in sight binds: not a term K1 is given.
                     return Err(Stop::Later);
@@ -293,9 +331,21 @@ impl Values {
                 let mut f = self.eval(store, terms, head, env, depth + 1)?;
                 let mut k = spine.len();
                 while k > 0 {
-                    k -= 1;
-                    let arg = self.arg(store, terms, spine[k], env);
-                    f = self.apply(store, terms, f, arg, depth)?;
+                    let fv = self.vals[f as usize];
+                    if fv.kind == V_LAM {
+                        k -= 1;
+                        let arg = self.arg(store, terms, spine[k], env);
+                        f = self.apply(store, terms, f, arg, depth)?;
+                    } else {
+                        // A head that doesn't reduce here takes the rest at once: one value.
+                        let (h, mut sp) = if fv.kind == V_NEU { (fv.a, fv.b) } else { (f, 0) };
+                        while k > 0 {
+                            k -= 1;
+                            let arg = self.arg(store, terms, spine[k], env);
+                            sp = self.spine(sp, arg);
+                        }
+                        f = self.val(V_NEU, h, sp);
+                    }
                 }
                 return Ok(f);
             } else if t.kind == LET {

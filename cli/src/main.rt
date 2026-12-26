@@ -179,7 +179,7 @@ fn main() {
         Ok((mut store, info)) if command == "only" => {
             // A diagnosis: exit code 3 whatever is found, and never the word of a verdict
             // first on a line.
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1: 0 };
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1: 0, k1_fuel: 0 };
             match replay(&mut store, &run, threads) {
                 Ok((outcome, checked)) => {
                     let what = match outcome {
@@ -210,11 +210,19 @@ fn main() {
                 }
                 Err(_) => 0,
             };
+            // ORLEANS_K1_FUEL: K1's steps for one declaration, in thousands.
+            let k1_fuel = match env::var("ORLEANS_K1_FUEL") {
+                Ok(text) => match thread_count(&text) {
+                    Some(thousands) => thousands as u64 * 1000,
+                    None => 0,
+                },
+                Err(_) => 0,
+            };
             if k1 != 0 && !info.lean_4_38 {
                 eprintln!("orleans: K1 is for Lean 4.38's rules only");
                 std::process::exit(2);
             }
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: "", k1 };
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: "", k1, k1_fuel };
             let outcome = replay(&mut store, &run, threads).map(|r| r.0);
             if k1 != 0 {
                 match outcome {
