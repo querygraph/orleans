@@ -315,6 +315,24 @@ impl Terms {
         self.fvars = 0;
     }
 
+    /// How many terms were made since `new` or the last `reset`.
+    pub fn made_count(&self) -> usize {
+        self.made.len()
+    }
+
+    /// `reset`, and the memory of what was made goes back: after a declaration that made very
+    /// many terms, or sixteen workers each keep the room of the largest one they ever met.
+    pub fn release(&mut self) {
+        self.reset();
+        self.made = Vec::new();
+        self.canon = Vec::new();
+        self.parents = Vec::new();
+        self.lists = Vec::new();
+        self.memo = Memo::new();
+        self.lifts = Memo::new();
+        self.equals = Memo::new();
+    }
+
     pub fn len(&self) -> usize {
         self.base + self.made.len()
     }

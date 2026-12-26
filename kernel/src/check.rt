@@ -63,6 +63,10 @@ pub mod reject {
 const DEPTH: u32 = 200_000;
 pub const NONE: u32 = 0xffff_ffff;
 /// `LEAN_NAT_MAX_SIZE_DEFAULT`: 128 MiB.
+/// A declaration that made more terms than this gives its tables' memory back when the next
+/// begins: 28 bytes a term, so 56 MiB and the tables beside.
+const RELEASE_ABOVE: usize = 1 << 21;
+
 pub const NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 /// `lean_nat_size_in_bytes` on x86-64 with GMP, of a number of this many 32-bit limbs with
@@ -567,7 +571,23 @@ impl Checker {
     /// A new `type_checker`: nothing of the last one is left.
     pub fn begin(&mut self, safety: u32) {
         self.levels.reset();
-        self.terms.reset();
+        if self.terms.made_count() > RELEASE_ABOVE {
+            self.terms.release();
+            let mut k = 0;
+            while k < MAPS {
+                self.maps[k] = Table::new();
+                self.map_hashes[k] = Vec::new();
+                k += 1;
+            }
+            k = 0;
+            while k < 2 {
+                self.pairs[k] = Table::new();
+                self.pair_hashes[k] = Vec::new();
+                k += 1;
+            }
+        } else {
+            self.terms.reset();
+        }
         self.renew();
         self.locals.truncate(0);
         self.safety = safety;

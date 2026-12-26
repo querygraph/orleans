@@ -597,6 +597,15 @@ either build). `rat pack` writes the archive; it isn't published: the den
 takes it by a pull request, which waits for a word from the user. Rox's `adc`
 for `num-bigint` is still owed.
 
+**Mathlib's memory, 21.5 GB to 12.3 GB.** A worker kept the room of the
+largest declaration it had ever checked: 28 bytes for each term made, and
+the tables beside. `Checker::begin` now gives it all back after a
+declaration that made more than 2^21 terms (`RELEASE_ABOVE`). Mathlib on 16
+threads: accepted, 12,250,656 KB at the peak against 21,516,924. The time of
+that run (141 s, 1,547 s of processor time) was taken while other containers
+loaded the VM, when `Lean.ndjson` took 90 s of processor time with either
+build against 71 s on a quiet VM: time it again before quoting it.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
