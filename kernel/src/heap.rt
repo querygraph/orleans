@@ -99,6 +99,8 @@ const ID: u32 = (1 << ID_BITS) - 1;
 const MOST: usize = 6_000_000;
 /// How deep a term may be.
 const DEPTH: u32 = 100_000;
+/// How many terms a comparison without evaluation looks at before it is left.
+const ROOM: u32 = 256;
 /// The index starts, and starts again, at this many places.
 const INDEX: usize = 1 << 12;
 /// The index of a session that grew it past this is given back.
@@ -188,6 +190,8 @@ pub struct Heap {
     /// What terms with more than one parent evaluated to in the evaluation being done.
     opens: Vec<Cell>,
     age: u32,
+    /// How many terms `is` and `is_copy` may still look at.
+    room: u32,
     pub levels: Levels,
     subs: Vec<Sub>,
     sub_of: Memo,
@@ -254,6 +258,7 @@ impl Heap {
             closed: cells(CLOSED_BITS),
             opens: cells(OPEN_BITS),
             age: 1,
+            room: 0,
             levels,
             subs: Vec::new(),
             sub_of: Memo::new(),
@@ -718,6 +723,7 @@ impl Heap {
 
     fn class_of(&self, s: &Store, d: u32) -> u32 {
         let decl = s.decls[d as usize];
+        // In Lean 4.38 a theorem has no value to unfold.
         let mut class = if decl.kind == DeclKind::Def {
             C_DEF
         } else if decl.kind == DeclKind::Ctor {
@@ -813,6 +819,157 @@ impl Heap {
         self.eval(s, env, term, 0)
     }
 
+    /// Whether a term's value in a frame is `v`, found with no value made for the term: most
+    /// types that are compared are the same one, and to look is cheaper than to make it again.
+    /// `false` says only that somebody has to evaluate it.
+    pub fn is_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32, v: u32) -> Result<bool, Stop> {
+        self.top = f.top;
+        self.sub = f.sub;
+        self.ctx += 1;
+        self.room = ROOM;
+        self.is(s, env, term, v)
+    }
+
+    fn is(&mut self, s: &Store, env: &Env, term: u32, v: u32) -> Result<bool, Stop> {
+        let t = s.nodes[term as usize];
+        let kind = t.head & 15;
+        if kind == BVAR {
+            let i = t.a as usize;
+            return Ok(i < self.top && self.env[self.top - 1 - i] == v);
+        }
+        if t.head >> expr::LOOSE_SHIFT == 0 {
+            return Ok(self.eval(s, env, term, 0)? == v);
+        }
+        if self.room == 0 {
+            // A term may be reached by very many ways, and this keeps no account of them.
+            return Ok(false);
+        }
+        self.room -= 1;
+        let val = self.vals[v as usize];
+        let tag = val.kind & TAG;
+        if kind == APP {
+            if tag != T_APP {
+                return Ok(false);
+            }
+            let at = val.b as usize;
+            let mut k = val.c as usize;
+            let mut rest = term;
+            loop {
+                let h = s.nodes[rest as usize];
+                if h.head & 15 != APP {
+                    break;
+                }
+                if k == 0 {
+                    return Ok(false);
+                }
+                k -= 1;
+                let part = self.args[at + k];
+                if !self.is(s, env, h.b, part)? {
+                    return Ok(false);
+                }
+                rest = h.a;
+            }
+            if k == 0 {
+                return self.is(s, env, rest, val.a);
+            }
+            // The head's value is an application itself, of the first `k`.
+            let h = self.eval(s, env, rest, 0)?;
+            let hv = self.vals[h as usize];
+            if hv.kind & TAG != T_APP || hv.a != val.a || hv.c as usize != k {
+                return Ok(false);
+            }
+            while k > 0 {
+                k -= 1;
+                if self.args[hv.b as usize + k] != self.args[at + k] {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if kind == LAM || kind == PI || kind == LET {
+            let want = if kind == LAM { T_LAM } else if kind == PI { T_PI } else { T_LET };
+            let sub = if t.has_param() { self.sub } else { 0 };
+            if tag != want || val.a != term || val.c != sub || t.loose() as usize > self.top {
+                return Ok(false);
+            }
+            let mut at = val.b as usize;
+            let mut i = 0;
+            while i < t.loose() as usize {
+                if !t.mask_is_exact() || (t.mask >> (i as u32)) & 1 != 0 {
+                    if self.args[at] != self.env[self.top - 1 - i] {
+                        return Ok(false);
+                    }
+                    at += 1;
+                }
+                i += 1;
+            }
+            return Ok(true);
+        }
+        if kind == PROJ {
+            return if tag == T_PROJ && val.a == t.a && val.b == t.b { self.is(s, env, t.c, val.c) } else { Ok(false) };
+        }
+        if kind == MDATA { self.is(s, env, t.a, v) } else { Ok(false) }
+    }
+
+    /// The values that a closure holds.
+    pub fn captured(&self, s: &Store, closure: Value) -> Run {
+        let t = s.nodes[closure.a as usize];
+        Run { at: closure.b, n: if t.mask_is_exact() { t.mask.count_ones() } else { t.loose() } }
+    }
+
+    /// Whether two closures of different terms are one function: the same levels and the same
+    /// captured values, and terms that differ only in where the variables they read are bound.
+    pub fn are_copies(&mut self, s: &Store, x: Value, y: Value) -> bool {
+        let tx = s.nodes[x.a as usize];
+        let ty = s.nodes[y.a as usize];
+        if x.c != y.c || !tx.mask_is_exact() || !ty.mask_is_exact() || tx.mask.count_ones() != ty.mask.count_ones() {
+            return false;
+        }
+        let mut k = tx.mask.count_ones() as usize;
+        while k > 0 {
+            k -= 1;
+            if self.args[x.b as usize + k] != self.args[y.b as usize + k] {
+                return false;
+            }
+        }
+        self.room = ROOM;
+        self.is_copy(s, x.a, y.a, 0, tx.mask, ty.mask)
+    }
+
+    /// Whether the terms `a` and `b`, below `k` binders of two terms that read the variables of
+    /// `ma` and of `mb`, are one term once each variable is known by its place among those.
+    /// The masks are exact, so no variable is past them.
+    fn is_copy(&mut self, s: &Store, a: u32, b: u32, k: u32, ma: u32, mb: u32) -> bool {
+        let ta = s.nodes[a as usize];
+        if a == b && (ta.loose() <= k || ma == mb) {
+            return true;
+        }
+        let tb = s.nodes[b as usize];
+        let kind = ta.head & 15;
+        // The file has a term once: two that read nothing from outside are two terms.
+        if self.room == 0 || kind != tb.head & 15 || ta.loose() <= k || tb.loose() <= k {
+            return false;
+        }
+        self.room -= 1;
+        if kind == BVAR {
+            let below = |mask: u32, i: u32| (mask & ((1 << i) - 1)).count_ones();
+            return below(ma, ta.a - k) == below(mb, tb.a - k);
+        }
+        if kind == APP {
+            return self.is_copy(s, ta.b, tb.b, k, ma, mb) && self.is_copy(s, ta.a, tb.a, k, ma, mb);
+        }
+        if kind == LAM || kind == PI {
+            return self.is_copy(s, ta.a, tb.a, k, ma, mb) && self.is_copy(s, ta.b, tb.b, k + 1, ma, mb);
+        }
+        if kind == LET {
+            return self.is_copy(s, ta.a, tb.a, k, ma, mb) && self.is_copy(s, ta.b, tb.b, k, ma, mb) && self.is_copy(s, ta.c, tb.c, k + 1, ma, mb);
+        }
+        if kind == PROJ {
+            return ta.a == tb.a && ta.b == tb.b && self.is_copy(s, ta.c, tb.c, k, ma, mb);
+        }
+        kind == MDATA && self.is_copy(s, ta.a, tb.a, k, ma, mb)
+    }
+
     fn eval(&mut self, s: &Store, env: &Env, term: u32, depth: u32) -> Result<u32, Stop> {
         let t = s.nodes[term as usize];
         if t.head & 15 == BVAR {
@@ -822,7 +979,7 @@ impl Heap {
             return if v != 0 { Ok(v) } else { Err(Stop::Later) };
         }
         if t.head >> expr::LOOSE_SHIFT != 0 {
-            if t.head & 15 != APP || s.shared[term as usize] == 0 {
+            if t.head & 15 != APP || t.head & expr::SHARED == 0 {
                 return self.eval_new(s, env, t, term, depth);
             }
             let slot = cell(term, 0, OPEN_BITS);

@@ -85,14 +85,20 @@ pub fn native_names(store: &Store) -> Vec<u32> {
     names
 }
 
-/// Fingerprints under one seed. Hashes of names, levels and terms are filled in the order of
-/// their ids, since an operand is made before what holds it; one that isn't counts as nothing.
+/// Fingerprints under one seed. Hashes of names and terms are made when somebody asks, with
+/// those of their parts first; levels are few and hashed all at once. An operand is made before
+/// what holds it; one that isn't counts as nothing.
 #[derive(Drop)]
 struct Prints {
     seed: u64,
     names: Vec<u64>,
     levels: Vec<u64>,
     terms: Vec<u64>,
+    /// Which names and terms have their hash.
+    name_done: Vec<u8>,
+    term_done: Vec<u8>,
+    /// Names or terms being hashed, each above what waits for it.
+    stack: Vec<u32>,
     /// For each name and each term, the last closure that reached it.
     name_seen: Vec<u32>,
     term_seen: Vec<u32>,
@@ -101,25 +107,18 @@ struct Prints {
 
 impl Prints {
     fn new(store: &Store, seed: u64) -> Prints {
-        let mut names: Vec<u64> = Vec::new();
-        let mut k = 0;
-        while k < store.names.nodes.len() {
-            let h = if k == 0 {
-                mix(seed, 1)
-            } else {
-                let node = store.names.nodes[k];
-                let pre = if (node.pre as usize) < k { names[node.pre as usize] } else { 0 };
-                if node.is_number() {
-                    mix(mix(pre, 2), node.number())
-                } else {
-                    let (start, end) = node.text();
-                    mix_bytes(mix(pre, 3), &store.text[start..end])
-                }
-            };
-            names.push(h);
-            k += 1;
-        }
-        let mut levels: Vec<u64> = Vec::new();
+        let mut prints = Prints {
+            seed,
+            names: Vec::zeroed(store.names.nodes.len()),
+            levels: Vec::new(),
+            terms: Vec::zeroed(store.nodes.len()),
+            name_done: Vec::zeroed(store.names.nodes.len()),
+            term_done: Vec::zeroed(store.nodes.len()),
+            stack: Vec::new(),
+            name_seen: Vec::zeroed(store.names.nodes.len()),
+            term_seen: Vec::zeroed(store.nodes.len()),
+            round: 0,
+        };
         let mut k = 0;
         while k < store.levels.len() {
             let node = store.levels[k];
@@ -129,53 +128,111 @@ impl Prints {
             let h = if node.kind == 0 {
                 tag
             } else if node.kind == 1 {
-                mix(tag, if a < k { levels[a] } else { 0 })
+                mix(tag, if a < k { prints.levels[a] } else { 0 })
             } else if node.kind == 4 {
-                mix(tag, if a < names.len() { names[a] } else { 0 })
+                mix(tag, prints.name(store, node.a))
             } else {
-                mix(mix(tag, if a < k { levels[a] } else { 0 }), if b < k { levels[b] } else { 0 })
+                mix(mix(tag, if a < k { prints.levels[a] } else { 0 }), if b < k { prints.levels[b] } else { 0 })
             };
-            levels.push(h);
+            prints.levels.push(h);
             k += 1;
         }
-        Prints {
-            seed,
-            names,
-            levels,
-            terms: Vec::new(),
-            name_seen: Vec::zeroed(store.names.nodes.len()),
-            term_seen: Vec::zeroed(store.nodes.len()),
-            round: 0,
-        }
+        prints
     }
 
-    fn name(&self, id: u32) -> u64 {
-        if (id as usize) < self.names.len() { self.names[id as usize] } else { 0 }
-    }
-
-    /// The hash of a term, after filling those before it.
-    fn term(&mut self, store: &Store, id: u32) -> u64 {
-        let want = id as usize;
-        if want >= store.nodes.len() {
+    /// The hash of a name.
+    fn name(&mut self, store: &Store, id: u32) -> u64 {
+        if id as usize >= self.names.len() {
             return 0;
         }
-        while self.terms.len() <= want {
-            let k = self.terms.len();
+        self.stack.truncate(0);
+        self.stack.push(id);
+        while self.stack.len() > 0 {
+            let k = self.stack[self.stack.len() - 1] as usize;
+            if self.name_done[k] != 0 {
+                self.stack.truncate(self.stack.len() - 1);
+                continue;
+            }
+            let h = if k == 0 {
+                mix(self.seed, 1)
+            } else {
+                let node = store.names.nodes[k];
+                let known = (node.pre as usize) < k;
+                if known && self.name_done[node.pre as usize] == 0 {
+                    self.stack.push(node.pre);
+                    continue;
+                }
+                let pre = if known { self.names[node.pre as usize] } else { 0 };
+                if node.is_number() {
+                    mix(mix(pre, 2), node.number())
+                } else {
+                    let (start, end) = node.text();
+                    mix_bytes(mix(pre, 3), &store.text[start..end])
+                }
+            };
+            self.names[k] = h;
+            self.name_done[k] = 1;
+        }
+        self.names[id as usize]
+    }
+
+    /// Whether the operand `part` of the term `of` waits for its hash; if so it is next.
+    fn waits(&mut self, of: usize, part: u32) -> bool {
+        let waits = (part as usize) < of && self.term_done[part as usize] == 0;
+        if waits {
+            self.stack.push(part);
+        }
+        waits
+    }
+
+    /// The hash of the operand `part` of the term `of`.
+    fn part(&self, of: usize, part: u32) -> u64 {
+        if (part as usize) < of { self.terms[part as usize] } else { 0 }
+    }
+
+    /// The hash of a term.
+    fn term(&mut self, store: &Store, id: u32) -> u64 {
+        if id as usize >= store.nodes.len() {
+            return 0;
+        }
+        if self.term_done[id as usize] != 0 {
+            return self.terms[id as usize];
+        }
+        // `name` has the stack to itself, so the terms that wait are kept here meanwhile.
+        let mut waiting: Vec<u32> = Vec::new();
+        waiting.push(id);
+        while waiting.len() > 0 {
+            let k = waiting[waiting.len() - 1] as usize;
+            if self.term_done[k] != 0 {
+                waiting.truncate(waiting.len() - 1);
+                continue;
+            }
             let node = store.nodes[k];
             let kind = node.head & 15;
+            self.stack.truncate(0);
+            let mut wait = false;
+            if kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 11 {
+                wait = self.waits(k, node.a);
+            }
+            if kind == 3 || kind == 4 || kind == 5 || kind == 6 {
+                wait = self.waits(k, node.b) || wait;
+            }
+            if kind == 6 || kind == 7 {
+                wait = self.waits(k, node.c) || wait;
+            }
+            if wait {
+                waiting.extend_from_slice(&self.stack);
+                continue;
+            }
             let tag = mix(self.seed, 32 + kind as u64);
             let a = node.a as usize;
             let b = node.b as usize;
-            let c = node.c as usize;
-            let ta = if a < k { self.terms[a] } else { 0 };
-            let tb = if b < k { self.terms[b] } else { 0 };
-            let tc = if c < k { self.terms[c] } else { 0 };
             let h = if kind == 0 {
                 mix(tag, node.a as u64)
             } else if kind == 1 {
                 mix(tag, if a < self.levels.len() { self.levels[a] } else { 0 })
             } else if kind == 2 {
-                let mut h = mix(tag, self.name(node.a));
+                let mut h = mix(tag, self.name(store, node.a));
                 if b < store.lists.len() {
                     let n = store.lists[b] as usize;
                     h = mix(h, n as u64);
@@ -188,15 +245,15 @@ impl Prints {
                 }
                 h
             } else if kind == 3 || kind == 4 || kind == 5 {
-                mix(mix(tag, ta), tb)
+                mix(mix(tag, self.part(k, node.a)), self.part(k, node.b))
             } else if kind == 6 {
-                mix(mix(mix(tag, ta), tb), tc)
+                mix(mix(mix(tag, self.part(k, node.a)), self.part(k, node.b)), self.part(k, node.c))
             } else if kind == 7 {
-                mix(mix(mix(tag, self.name(node.a)), node.b as u64), tc)
+                mix(mix(mix(tag, self.name(store, node.a)), node.b as u64), self.part(k, node.c))
             } else if kind == 8 {
                 mix(mix(tag, node.a as u64), node.b as u64)
             } else if kind == 11 {
-                mix(tag, ta)
+                mix(tag, self.part(k, node.a))
             } else {
                 // A large number, a string, a byte array: its bytes.
                 if a <= store.text.len() && b <= store.text.len() - a {
@@ -205,9 +262,10 @@ impl Prints {
                     tag
                 }
             };
-            self.terms.push(h);
+            self.terms[k] = h;
+            self.term_done[k] = 1;
         }
-        self.terms[want]
+        self.terms[id as usize]
     }
 
     /// What one declaration says, with every constant in it by name.
@@ -223,14 +281,14 @@ impl Prints {
             DeclKind::Ctor => 7,
             DeclKind::Rec => 8,
         };
-        let mut h = mix(mix(self.seed, 64 + kind), self.name(d.name));
+        let mut h = mix(mix(self.seed, 64 + kind), self.name(store, d.name));
         h = mix(h, (d.flags & (UNSAFE | PARTIAL)) as u64);
         let p = d.params as usize;
         let n = store.lists[p] as usize;
         h = mix(h, n as u64);
         let mut i = 0;
         while i < n {
-            h = mix(h, self.name(store.lists[p + 1 + i]));
+            h = mix(h, self.name(store, store.lists[p + 1 + i]));
             i += 1;
         }
         h = mix(h, self.term(store, d.ty));
@@ -250,14 +308,14 @@ impl Prints {
                 h = mix(h, n as u64);
                 let mut i = 0;
                 while i < n {
-                    h = mix(h, self.name(store.lists[at + 1 + i]));
+                    h = mix(h, self.name(store, store.lists[at + 1 + i]));
                     i += 1;
                 }
                 at += 1 + n;
                 lists += 1;
             }
         } else if d.kind == DeclKind::Ctor {
-            h = mix(h, self.name(store.lists[m]));
+            h = mix(h, self.name(store, store.lists[m]));
             h = mix(h, store.lists[m + 1] as u64);
             h = mix(h, store.lists[m + 2] as u64);
             h = mix(h, store.lists[m + 3] as u64);
@@ -320,7 +378,8 @@ impl Prints {
             let slot = if (n as usize) < store.decl_of.len() { store.decl_of[n as usize] } else { 0 };
             if slot == 0 {
                 // A name with no declaration: Lean rejects the file where it is used.
-                sum = sum.wrapping_add(mix(mix(self.seed, 99), self.name(n)));
+                let hash = self.name(store, n);
+                sum = sum.wrapping_add(mix(mix(self.seed, 99), hash));
                 continue;
             }
             let at = (slot - 1) as usize;

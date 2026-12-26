@@ -15,7 +15,12 @@ use orleans_nat as nat;
 use crate::value::Values;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
+use orleans_term::expr::SHARED;
+use orleans_term::store::Parents;
 use orleans_term::{Decl, DeclKind, Store};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Barrier;
+use std::thread;
 
 /// Why Lean rejects, in `Stop::Reject`.
 pub mod reject {
@@ -231,56 +236,119 @@ pub struct Known {
     pub byte_array_get: u32,
 }
 
-/// Fills the store's two tables for the kernel, once, before any thread checks: the hashes of
-/// its terms and which of them have more than one parent.
-pub fn prepare(store: &mut Store) -> Result<(), Stop> {
-    let levels = Levels::new(store)?;
-    let mut terms = Terms::new(store, &levels);
-    store.hashes = terms.take_hashes();
-    let n = store.nodes.len();
-    let mut shared: Vec<u8> = Vec::zeroed(n);
-    let mut parents: Vec<u8> = Vec::zeroed(n);
+/// How many terms a thread of `prepare` takes at a time.
+const STEP: usize = 1 << 16;
+
+/// One thread's part of `prepare`: tells terms of their parents, and gathers the large literals.
+fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &AtomicUsize) -> Vec<u32> {
     let mut bigs: Vec<u32> = Vec::new();
-    let mut k = 0;
-    while k < n {
-        let node = store.nodes[k];
-        let kind = node.head & 15;
-        if kind == BIGNAT {
-            bigs.push(k as u32);
+    let n = store.nodes.len();
+    // Every page is written before any is read (`Parents::touch`).
+    loop {
+        let from = next.fetch_add(STEP, Ordering::Relaxed);
+        if from >= n {
+            break;
         }
-        let (a, b, c) = if kind == APP || kind == LAM || kind == PI {
-            (node.a, node.b, NONE)
-        } else if kind == LET {
-            (node.a, node.b, node.c)
-        } else if kind == PROJ {
-            (node.c, NONE, NONE)
-        } else if kind == MDATA {
-            (node.a, NONE, NONE)
-        } else {
-            (NONE, NONE, NONE)
-        };
-        for child in [a, b, c] {
-            if child != NONE {
-                if parents[child as usize] != 0 {
-                    shared[child as usize] = 1;
-                }
-                parents[child as usize] = 1;
+        let mut k = from;
+        while k < n && k < from + STEP {
+            if k % 4096 == 0 {
+                parents[k].touch();
             }
+            store.hashes[k].touch();
+            k += 1024;
         }
-        k += 1;
     }
+    if pages.wait().is_leader() {
+        next.store(0, Ordering::Relaxed);
+    }
+    pages.wait();
+    loop {
+        let from = next.fetch_add(STEP, Ordering::Relaxed);
+        if from >= n {
+            return bigs;
+        }
+        let to = if n - from > STEP { from + STEP } else { n };
+        let mut k = from;
+        while k < to {
+            let node = store.nodes[k];
+            let kind = node.head & 15;
+            if kind == APP || kind == LAM || kind == PI {
+                parents[node.a as usize].add();
+                parents[node.b as usize].add();
+            } else if kind == LET {
+                parents[node.a as usize].add();
+                parents[node.b as usize].add();
+                parents[node.c as usize].add();
+            } else if kind == PROJ {
+                parents[node.c as usize].add();
+            } else if kind == MDATA {
+                parents[node.a as usize].add();
+            } else if kind == BIGNAT {
+                bigs.push(k as u32);
+            }
+            k += 1;
+        }
+    }
+}
+
+/// Fills the store's tables for the kernel, once, before any thread checks: which terms have
+/// more than one parent, and which are large literals; and gives it one for its terms' hashes.
+pub fn prepare(store: &mut Store, threads: usize) {
+    let n = store.nodes.len();
+    store.hashes = Vec::zeroed(n);
+    let parents: Vec<Parents> = Vec::zeroed(n);
+    let threads = if n / STEP + 1 < threads { n / STEP + 1 } else { threads };
+    let next = AtomicUsize::new(0);
+    let pages = Barrier::new(threads);
+    let mut bigs: Vec<u32> = Vec::new();
+    {
+        let store: &Store = store;
+        let (parents, pages, next, bigs) = (&parents, &pages, &next, &mut bigs);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut k = 1;
+            while k < threads {
+                handles.push(scope.spawn(move || count_parents(store, parents, pages, next)));
+                k += 1;
+            }
+            *bigs = count_parents(store, parents, pages, next);
+            for handle in handles {
+                let more = handle.join();
+                bigs.extend_from_slice(&more);
+            }
+        });
+    }
+    bigs.sort_unstable();
     // A declaration's type and value are held by the declaration too.
-    k = 0;
+    let mut k = 0;
     while k < store.decls.len() {
         let decl = store.decls[k];
-        shared[decl.ty as usize] = 1;
-        shared[decl.value as usize] = 1;
+        parents[decl.ty as usize].set_many();
+        parents[decl.value as usize].set_many();
         k += 1;
     }
-    store.shared = shared;
+    // K2 asks this of each application it evaluates, so it is in the term itself too.
+    let part = n / threads + 1;
+    let parents_of: &[Parents] = &parents;
+    thread::scope(|scope| {
+        let mut at = 0;
+        for nodes in store.nodes.chunks_mut(part) {
+            let counts = &parents_of[at..at + nodes.len()];
+            at += nodes.len();
+            scope.spawn(move || {
+                let mut k = 0;
+                while k < nodes.len() {
+                    if nodes[k].head & 15 == APP && counts[k].many() {
+                        nodes[k].head |= SHARED;
+                    }
+                    k += 1;
+                }
+            });
+        }
+    });
+    store.shared = parents;
     store.bigs = bigs;
     store.bigs_known = true;
-    Ok(())
 }
 
 /// A name as Lean writes it, for a message.
@@ -3175,7 +3243,7 @@ impl Checker {
             let w = (self.k1_reason & 15) as usize;
             let k0_took = started.elapsed().as_micros() as u64;
             self.k1_why[32 + w] += k0_took;
-            if self.k1_tell && self.k1_last > 100_000 {
+            if self.k1_tell {
                 eprintln!("k1 gave up, reason {}: K1 {} ms, K0 {} ms, {}", w, self.k1_last / 1000, k0_took / 1000, name_text(s, decl.name));
             }
         }

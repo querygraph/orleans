@@ -16,6 +16,7 @@
 use crate::level::{Levels, Stop};
 use orleans_nat as nat;
 use orleans_term::expr;
+use orleans_term::store::Hash;
 use orleans_term::Store;
 
 pub const BVAR: u32 = 0;
@@ -109,14 +110,6 @@ pub fn own_u64(v: &mut Vec<u64>) {
     while k < v.len() {
         v[k] = 0;
         k += 512;
-    }
-}
-
-pub fn own_u16(v: &mut Vec<u16>) {
-    let mut k = 0;
-    while k < v.len() {
-        v[k] = 0;
-        k += 2048;
     }
 }
 
@@ -219,6 +212,24 @@ fn bytes_hash(seed: u32, bytes: &[u8]) -> u32 {
     h
 }
 
+/// Levels that are the same by content have the same class.
+trait Classes {
+    fn class_of(&self, level: u32) -> u32;
+}
+
+impl Classes for Levels {
+    fn class_of(&self, level: u32) -> u32 {
+        self.class(level)
+    }
+}
+
+/// The store's levels alone.
+impl Classes for Vec<u32> {
+    fn class_of(&self, level: u32) -> u32 {
+        self[level as usize]
+    }
+}
+
 /// What a traversal does, the same for every term it comes to.
 #[derive(Drop)]
 struct Job<'a> {
@@ -252,8 +263,10 @@ pub struct Terms {
     base: usize,
     /// How many words the store's list pool has.
     list_base: usize,
-    /// The hashes of the store's terms, unless the store has them (`prepare`).
-    hashes: Vec<u32>,
+    /// The hashes of the store's terms, if the store has no table for them (`prepare`).
+    hashes: Vec<Hash>,
+    /// The classes of the store's levels, for those hashes.
+    classes: Vec<u32>,
     made: Vec<Tm>,
     /// For each term made, how many made terms have it as an operand, up to 2.
     parents: Vec<u8>,
@@ -281,12 +294,13 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// Hashes the store's terms: an operand is before the term that has it, so one pass does.
+    /// The store's terms are hashed when somebody asks for a hash (`hash_at`).
     pub fn new(store: &Store, levels: &Levels) -> Terms {
         let mut terms = Terms {
             base: store.nodes.len(),
             list_base: store.lists.len(),
             hashes: Vec::new(),
+            classes: Vec::new(),
             made: Vec::new(),
             parents: Vec::new(),
             masks: Vec::new(),
@@ -320,13 +334,11 @@ impl Terms {
         }
         if store.hashes.len() != store.nodes.len() {
             terms.hashes = Vec::zeroed(store.nodes.len());
-            let mut k = 0;
-            while k < store.nodes.len() {
-                let t = terms.look(store, k as u32);
-                let h = terms.hash_of(store, levels, t.kind, t.a, t.b, t.c);
-                terms.hashes[k] = h;
-                k += 1;
-            }
+        }
+        let mut k = 0;
+        while k < store.levels.len() {
+            terms.classes.push(levels.class(k as u32));
+            k += 1;
         }
         terms.pool_base = terms.pool.len();
         terms
@@ -408,35 +420,66 @@ impl Terms {
     pub fn hash_at(&self, store: &Store, id: u32) -> u32 {
         let at = id as usize;
         if at >= self.base {
-            self.made[at - self.base].hash
-        } else if self.hashes.len() > 0 {
-            self.hashes[at]
-        } else {
-            store.hashes[at]
+            return self.made[at - self.base].hash;
         }
+        let hash = self.table(store)[at].get();
+        if hash != 0 { hash } else { self.hash_stored(store, id) }
     }
 
-    /// Gives the hashes of the store's terms away, for the store to keep.
-    pub fn take_hashes(&mut self) -> Vec<u32> {
-        let mut out = Vec::new();
-        std::mem::swap(&mut out, &mut self.hashes);
-        out
+    /// The hashes of the store's terms: every thread's, which the store has, or this one's.
+    fn table<'a>(&'a self, store: &'a Store) -> &'a [Hash] {
+        if self.hashes.len() > 0 { &self.hashes } else { &store.hashes }
+    }
+
+    /// Makes the hash of a term of the store, those of its operands first.
+    #[inline(never)]
+    fn hash_stored(&self, store: &Store, id: u32) -> u32 {
+        let table = self.table(store);
+        let mut waiting: Vec<u32> = Vec::new();
+        waiting.push(id);
+        while let Some(&k) = waiting.last() {
+            if table[k as usize].get() != 0 {
+                waiting.pop();
+                continue;
+            }
+            let t = self.look(store, k);
+            let from = waiting.len();
+            let kind = t.kind;
+            if (kind == APP || kind == LAM || kind == PI || kind == LET || kind == MDATA) && table[t.a as usize].get() == 0 {
+                waiting.push(t.a);
+            }
+            if (kind == APP || kind == LAM || kind == PI || kind == LET) && table[t.b as usize].get() == 0 {
+                waiting.push(t.b);
+            }
+            if (kind == LET || kind == PROJ) && table[t.c as usize].get() == 0 {
+                waiting.push(t.c);
+            }
+            if waiting.len() == from {
+                table[k as usize].set(self.hash_of(store, &self.classes, kind, t.a, t.b, t.c));
+            }
+        }
+        table[id as usize].get()
     }
 
     /// A hash that agrees with `equal`: binders' names and marks aren't in it, and a level is in
-    /// it by its content.
-    fn hash_of(&self, store: &Store, levels: &Levels, kind: u32, a: u32, b: u32, c: u32) -> u32 {
+    /// it by its content. Never 0, which says that a term of the store isn't hashed yet.
+    fn hash_of<C: Classes>(&self, store: &Store, levels: &C, kind: u32, a: u32, b: u32, c: u32) -> u32 {
+        let h = self.hash_parts(store, levels, kind, a, b, c);
+        if h == 0 { 1 } else { h }
+    }
+
+    fn hash_parts<C: Classes>(&self, store: &Store, levels: &C, kind: u32, a: u32, b: u32, c: u32) -> u32 {
         let h = mix(0x8422_2325, kind);
         if kind == BVAR || kind == FVAR {
             mix(h, a)
         } else if kind == SORT {
-            mix(h, levels.class(a))
+            mix(h, levels.class_of(a))
         } else if kind == CONST {
             let list = self.levels_of(store, b);
             let mut h = mix(h, a);
             let mut k = 0;
             while k < list.len() {
-                h = mix(h, levels.class(list[k]));
+                h = mix(h, levels.class_of(list[k]));
                 k += 1;
             }
             h
@@ -544,7 +587,7 @@ impl Terms {
         if at >= self.base {
             self.parents[at - self.base] > 1
         } else {
-            store.shared.len() == 0 || store.shared[at] != 0
+            store.shared.len() == 0 || store.shared[at].many()
         }
     }
 

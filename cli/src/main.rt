@@ -189,7 +189,7 @@ fn main() {
                 },
                 Err(_) => 0,
             };
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1, k1_fuel, k2: env::var("ORLEANS_K2").is_ok() };
+            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1, k2: env::var("ORLEANS_K2").is_ok(), k1_fuel, tell: k1 != 0 };
             match replay(&mut store, &run, threads) {
                 Ok((outcome, checked)) => {
                     let what = match outcome {
@@ -221,6 +221,10 @@ fn main() {
             // a file of Lean's: the kernel computes with those natively (kernel/src/pins.rt).
             // Lean itself doesn't look, so `--lean=4.37` and `--lean=4.38` don't either.
             let mut unknown_prelude = 0xffff_ffffu32;
+            let slow = env::var("ORLEANS_SLOW").is_ok();
+            if slow {
+                eprintln!("phase: read in {} ms", start.elapsed().as_millis() as u64);
+            }
             if by_format {
                 let name = forged(&store);
                 if name != 0xffff_ffff {
@@ -234,11 +238,20 @@ fn main() {
                     unknown_prelude = name;
                 }
             }
+            if slow {
+                eprintln!("phase: prelude compared at {} ms", start.elapsed().as_millis() as u64);
+            }
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            // ORLEANS_K1: the experimental kernel. "1" takes its answers, "2" runs it beside K0,
-            // "3" gives it what K0 hasn't settled within a million terms.
-            // Either way what the run says is an experiment's, never the file's verdict.
-            let k1 = match env::var("ORLEANS_K1") {
+            // For a file of Lean 4.38, K2 sees each declaration first, and K0, the port of Lean's
+            // kernel, whatever K2 doesn't accept: K2 never rejects. For one of 4.37 K0 is alone,
+            // and with ORLEANS_K0 set, whatever it is, for all.
+            //
+            // For experiments, whose result is never given as the file's verdict: ORLEANS_K1 is
+            // "1" for K1 in K2's place, "2" for it with K0 after it on everything, and "3" for it
+            // on what K0 hasn't settled within a million terms; with ORLEANS_K2 set too, whatever
+            // it is, that is K2 and not K1. ORLEANS_K1_FUEL is the steps that either takes for a
+            // declaration, in thousands.
+            let asked = match env::var("ORLEANS_K1") {
                 Ok(mode) => {
                     if mode == "1" {
                         1
@@ -253,8 +266,6 @@ fn main() {
                 }
                 Err(_) => 0,
             };
-            // ORLEANS_K2, whatever it is: K2 in K1's place.
-            // ORLEANS_K1_FUEL: K1's steps for one declaration, in thousands.
             let k1_fuel = match env::var("ORLEANS_K1_FUEL") {
                 Ok(text) => match thread_count(&text) {
                     Some(thousands) => thousands as u64 * 1000,
@@ -262,16 +273,27 @@ fn main() {
                 },
                 Err(_) => 0,
             };
-            if k1 != 0 && !info.lean_4_38 {
+            if asked != 0 && !info.lean_4_38 {
                 eprintln!("orleans: K1 is for Lean 4.38's rules only");
                 std::process::exit(2);
             }
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: "", k1, k1_fuel, k2: env::var("ORLEANS_K2").is_ok() };
+            let both = asked == 0 && info.lean_4_38 && env::var("ORLEANS_K0").is_err();
+            let run = Run {
+                v438: info.lean_4_38,
+                nat_max,
+                trace: env::var("ORLEANS_TRACE").is_ok(),
+                slow,
+                only: "",
+                k1: if both { 1 } else { asked },
+                k2: both || asked != 0 && env::var("ORLEANS_K2").is_ok(),
+                k1_fuel,
+                tell: asked != 0 || slow,
+            };
             let outcome = replay(&mut store, &run, threads).map(|r| r.0);
-            if k1 != 0 {
+            if asked != 0 {
                 match outcome {
-                    Ok(Outcome::Accepted) => println!("experiment: with K1 in mode {}, every declaration passed; this is not the file's verdict", k1),
-                    _ => println!("experiment: with K1 in mode {}, not every declaration passed; this is not the file's verdict", k1),
+                    Ok(Outcome::Accepted) => println!("experiment: with K1 in mode {}, every declaration passed; this is not the file's verdict", asked),
+                    _ => println!("experiment: with K1 in mode {}, not every declaration passed; this is not the file's verdict", asked),
                 }
                 std::process::exit(3);
             }

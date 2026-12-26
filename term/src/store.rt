@@ -4,6 +4,9 @@ use crate::decl::{self, Decl, DeclKind};
 use crate::expr::{self, Kind, Node};
 use crate::level::{self, LevelNode};
 use crate::name::{MAX_NUMBER, Names};
+use std::alloc::allocate_zeroed;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::vec::Zeroable;
 
 /// Why the store refused something.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -39,15 +42,93 @@ pub struct Store {
     /// For each name, one more than the index of its declaration, or 0.
     pub decl_of: Vec<u32>,
     pub blocks: u32,
-    /// Two tables that a kernel fills once, before it checks, or leaves empty. For each term, a
-    /// hash of its content as that kernel compares it, and 1 if more than one term has it as an
-    /// operand.
-    pub hashes: Vec<u32>,
-    pub shared: Vec<u8>,
+    /// Two tables for a kernel. For each term, a hash of its content as that kernel compares it,
+    /// or 0 until a thread asks for it and makes it; and, filled once before the kernel checks,
+    /// how many terms have it as an operand.
+    pub hashes: Vec<Hash>,
+    pub shared: Vec<Parents>,
     /// The terms that are literals of 2^64 and more, once `bigs_known`: found in one pass, so
     /// that each thread needn't look through every term for them.
     pub bigs: Vec<u32>,
     pub bigs_known: bool,
+}
+
+/// A term's hash, which any thread may fill in: whoever does finds the same.
+#[derive(Drop)]
+pub struct Hash(AtomicU32);
+
+impl Hash {
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// As `Parents::touch`.
+    pub fn touch(&self) {
+        self.0.store(0, Ordering::Relaxed)
+    }
+
+    pub fn set(&self, hash: u32) {
+        self.0.store(hash, Ordering::Relaxed)
+    }
+}
+
+/// All zero, on pages that Linux gives when they are first touched.
+impl Zeroable for Hash {
+    fn zeroed() -> Hash {
+        Hash(AtomicU32::new(0))
+    }
+
+    fn zeroed_vec(len: usize) -> Vec<Hash> {
+        // SAFETY: a `Hash` is one `u32`, for which all bits zero is the value 0.
+        unsafe { Vec::from_parts(allocate_zeroed(len), len, len) }
+    }
+}
+
+/// How many terms have a term as an operand: none, one, or more. Any thread may add one.
+#[derive(Drop)]
+pub struct Parents(AtomicU8);
+
+impl Parents {
+    /// Writes the 0 that is there. A page of fresh memory that is written first is just given;
+    /// one that is read first is copied at the first write, which interrupts every thread.
+    pub fn touch(&self) {
+        self.0.store(0, Ordering::Relaxed)
+    }
+
+    /// Whether there are more than one.
+    pub fn many(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 1
+    }
+
+    /// One more.
+    pub fn add(&self) {
+        // Whoever finds another's mark, before or while it leaves its own, says that there are
+        // more; and nobody takes that back but one who then finds it, and says it again.
+        let seen = self.0.load(Ordering::Relaxed);
+        if seen > 1 {
+            // Most often: a store here would take the line from every other thread.
+            return;
+        }
+        if seen != 0 || self.0.swap(1, Ordering::Relaxed) != 0 {
+            self.set_many();
+        }
+    }
+
+    pub fn set_many(&self) {
+        self.0.store(2, Ordering::Relaxed)
+    }
+}
+
+/// All zero, on pages that Linux gives when they are first touched.
+impl Zeroable for Parents {
+    fn zeroed() -> Parents {
+        Parents(AtomicU8::new(0))
+    }
+
+    fn zeroed_vec(len: usize) -> Vec<Parents> {
+        // SAFETY: a `Parents` is one `u8`, for which all bits zero is the value 0.
+        unsafe { Vec::from_parts(allocate_zeroed(len), len, len) }
+    }
 }
 
 const LIMIT: usize = 0xffff_ffff;
