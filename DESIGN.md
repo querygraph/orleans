@@ -536,3 +536,12 @@ entry holding a term's inference with the environment it was made in. Not to ado
 proof: a binder taking the first variable of its type not in scope, a budget on comparing
 arguments, proofs not compared.
 
+**Why the first inference over values was slow, read from Gruszka (2026-12-25,
+`reviews/2026-12-25-gruszka-inference.md`).** Gruszka has the representation that K1 tried and
+found slow, a lambda's type as a closure that infers the body at each argument. It pays for it
+with three things K1 lacked: a mode that infers without checking, used for every inference
+after the first; inference remembered by the term and the part of the environment it reads;
+and a lambda that is an argument checked against the type expected of it, so that its own
+type is never made. Step 3 above is built with these from the start. What Gruszka does that
+Lean doesn't (a proof that is a major premise reduced, proofs compared before reduction,
+variables reused, budgets) stays out.
