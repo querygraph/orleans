@@ -388,6 +388,8 @@ pub struct Checker {
     pub k1_types: Vec<Memo>,
     pub k1_vtypes: crate::value::Side,
     pub k1_cores: crate::value::Side,
+    /// K1: what a value unfolded to.
+    pub k1_unfolded: crate::value::Side,
     /// K1: a definition's body as a value by the constant's term, and a recursor's rule by
     /// the rule and the recursor's levels; for one declaration.
     pub k1_bodies: crate::term::Memo,
@@ -538,6 +540,7 @@ impl Checker {
             k1_types: two_memos(),
             k1_vtypes: crate::value::Side::new(),
             k1_cores: crate::value::Side::new(),
+            k1_unfolded: crate::value::Side::new(),
             k1_bodies: crate::term::Memo::new(),
             kept_equal: crate::term::Memo::new(),
             k1_rules: crate::term::Memo::new(),
@@ -724,6 +727,7 @@ impl Checker {
             self.k1_types[1].clear();
             self.k1_vtypes.clear();
             self.k1_cores.clear();
+            self.k1_unfolded.clear();
             self.k1_bodies.clear();
             self.k1_rules.clear();
             self.k1_full.clear();

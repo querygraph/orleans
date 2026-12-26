@@ -1148,6 +1148,21 @@ when a declaration names a constant after it (slean's `check_v`); then the
 types and comparisons above. That is a change to DESIGN.md's K1 and goes
 to review first.
 
+**The Arena entry moved, and the first of the 27, 2026-12-26.** The user
+said to move the entry's revision and to work on the declarations K1 loses
+on. Pull request 606 on the Arena pins `f19ae0f` (the 505 tests, 97 cases,
+oracle, the large tests and Mathlib accepted at it); 602 was merged at
+05:29 PST with `c719498`. On `Pentagon.secondMap` the trace shows K1
+unfolding `Functor.obj` 196 thousand times and `Functor.map` 128 thousand:
+a value is unfolded again for each thing it is compared with. Kept by
+value now (`k1_unfolded`): unfoldings there 359 to 175 thousand and 3.3 s
+to 2.3 s, still given up on (K0 1.0 s);
+`commHopfAlgCatEquivCogrpCommAlgCat._proof_13` is now accepted, 1.9 s to
+K0's 0.6 s. `init` unchanged (ratio 1.00), no disagreement on the 506
+small tests. What is left there is 850 to 930 thousand comparisons and 600
+thousand types of values where K0 gets by on a second: next, the trace of
+which pairs are compared again and again, 70 deep.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

@@ -795,6 +795,12 @@ impl Checker {
             return Ok(Some(self.k1_apply(s, p, &args, depth)?));
         }
         let Some(c) = self.k1_head_const(s, v) else { return Ok(None) };
+        // What this value unfolded to before: a comparison unfolds the same application once
+        // for each thing it is compared with (slean's `unfold` memo). 196 thousand unfoldings
+        // of `Functor.obj` in one of Mathlib's proofs were of far fewer applications.
+        if let Some(r) = self.k1_unfolded.get(v) {
+            return Ok(Some(r));
+        }
         if let Some(r) = self.k1_nat(s, env, v, c, depth)? {
             return Ok(Some(r));
         }
@@ -823,7 +829,9 @@ impl Checker {
             eprintln!("k1 unfolds {}", crate::check::name_text(s, self.look(s, c).a));
         }
         let args = self.k1_args(v);
-        Ok(Some(self.k1_apply(s, f, &args, depth)?))
+        let r = self.k1_apply(s, f, &args, depth)?;
+        self.k1_unfolded.put(v, r);
+        Ok(Some(r))
     }
 
     /// Whether the definition `d` is a `casesOn` by its value, whatever its name: functions
