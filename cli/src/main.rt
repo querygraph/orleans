@@ -235,7 +235,8 @@ fn main() {
                 }
             }
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            // ORLEANS_K1: the experimental kernel. "1" takes its answers, "2" runs it beside K0.
+            // ORLEANS_K1: the experimental kernel. "1" takes its answers, "2" runs it beside K0,
+            // "3" gives it what K0 hasn't settled within a million terms.
             // Either way what the run says is an experiment's, never the file's verdict.
             let k1 = match env::var("ORLEANS_K1") {
                 Ok(mode) => {
@@ -243,8 +244,10 @@ fn main() {
                         1
                     } else if mode == "2" {
                         2
+                    } else if mode == "3" {
+                        3
                     } else {
-                        eprintln!("orleans: ORLEANS_K1 is 1 or 2");
+                        eprintln!("orleans: ORLEANS_K1 is 1, 2 or 3");
                         std::process::exit(2)
                     }
                 }

@@ -400,6 +400,10 @@ pub struct Checker {
     core_asked: u64,
     /// How many comparisons of `Nat`'s arithmetic by its arguments are open (`NAT_WAITS`).
     nat_wait: u32,
+    /// Mode 3 of K1: how many terms K0 may make on a declaration before K1 tries it, 0 for
+    /// any number, and whether that stopped it.
+    soft: usize,
+    soft_hit: bool,
     core_found: u64,
     pub k1_full: crate::value::Side,
     pub k1_equal: Memo,
@@ -479,6 +483,9 @@ const NAT_WAIT_DEPTH: u32 = 4;
 const NAT_ADD_OP: u32 = 0;
 /// How many unfoldings `unfold_alike` tries.
 const PROJ_APP_STEPS: u32 = 8;
+/// Mode 3: the terms K0 may make before K1 tries, and the steps K1 may take then.
+const K0_SHARE: usize = 1 << 20;
+const K1_LONG: u64 = 4_000_000;
 /// Whether equal pairs of the file's closed terms are remembered from one declaration to the next.
 const KEEP_EQUAL: bool = true;
 const KEPT_EQUAL_MOST: usize = 1 << 20;
@@ -537,6 +544,8 @@ impl Checker {
             k1_cases: crate::value::Side::new(),
             core_asked: 0,
             nat_wait: 0,
+            soft: 0,
+            soft_hit: false,
             core_found: 0,
             k1_full: crate::value::Side::new(),
             k1_equal: Memo::new(),
@@ -815,6 +824,11 @@ impl Checker {
 
     fn down(&mut self) -> Result<(), Stop> {
         self.depth += 1;
+        if self.soft != 0 && self.terms.made_count() > self.soft {
+            // Mode 3: K0 has made its share of terms on this declaration; K1 is to try.
+            self.soft_hit = true;
+            return Err(Stop::Later);
+        }
         if self.depth > DEPTH { Err(Stop::TooDeep) } else { Ok(()) }
     }
 
@@ -3041,6 +3055,50 @@ impl Checker {
         if decl.kind == DeclKind::Def && (unsafe_decl || decl.flags & PARTIAL != 0) {
             // An unsafe definition may name itself, and a partial one comes in `add_mutual`.
             return Err(Stop::Later);
+        }
+        if self.k1 == 3 && self.v438 {
+            // K0 up to `K0_SHARE` terms; past that K1 with `K1_LONG` steps, where it is from
+            // tens to hundreds of times faster on Mathlib's slowest proofs and slower or lost
+            // on others; then K0 with no bound.
+            self.soft = K0_SHARE;
+            self.soft_hit = false;
+            // Masks are for K1 alone: K0 makes its terms without them.
+            self.terms.want_masks = false;
+            let r = self.check_plain_k0(s, env, d);
+            self.soft = 0;
+            if !self.soft_hit {
+                return r;
+            }
+            self.soft_hit = false;
+            self.terms.want_masks = true;
+            self.begin(SAFE_MODE);
+            self.check_constant_val(s, env, d)?;
+            if decl.kind == DeclKind::Thm && !self.is_prop(s, env, decl.ty)? {
+                return Err(Stop::Reject(reject::NOT_PROP));
+            }
+            let asked = self.k1_budget;
+            if asked == 0 {
+                self.k1_budget = K1_LONG;
+            }
+            let started = std::time::Instant::now();
+            let yes = self.k1_value(s, env, decl.value, decl.ty);
+            let took = started.elapsed().as_micros() as u64;
+            self.k1_budget = asked;
+            self.k1_tried += 1;
+            if yes {
+                self.k1_accepted += 1;
+                self.k1_won += took;
+                return Ok(());
+            }
+            self.k1_lost += took;
+            let w = (self.k1_reason & 15) as usize;
+            self.k1_why[w] += 1;
+            self.k1_why[16 + w] += took;
+            let started = std::time::Instant::now();
+            self.terms.want_masks = false;
+            let r = self.check_plain_k0(s, env, d);
+            self.k1_why[32 + w] += started.elapsed().as_micros() as u64;
+            return r;
         }
         let mut k1_yes = false;
         if self.k1 != 0 && self.v438 {

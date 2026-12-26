@@ -1105,6 +1105,25 @@ the suites as before. Closed pairs are few in Mathlib, where terms are
 under binders and so are made, not the file's: the memory that would count
 is of made terms, which is K1's values kept across declarations.
 
+**Where Mathlib's time is, and mode 3, 2026-12-26.** Under K0, 167 of the
+Arena's `mathlib` test's 820,355 declarations take 388 s of the 1,170 s;
+the slowest, `IntermediateField.algHomAdjoinIntegralEquiv_symm_apply_gen`,
+46 s and 103 M terms. Alone, with K1 beside K0 (`only`, a budget of 20 M
+steps), K1 settles 12 of the 14 slowest in 13 to 964 ms each where K0 takes
+2 to 22 s: 20 to 750 times faster; the other two it gives up on at once
+(reason 8). But K1 with no bound runs past 30 GB on the file, and on the
+values it gives up on it is the slower one. `ORLEANS_K1=3` (an experiment
+as 1 and 2 are): K0 until it has made 2^20 terms on a declaration, then K1
+for 4 M steps, then K0 unbounded. On `mathlib`, 16 threads: 288
+declarations pass K0's share; K1 accepts 245 of them, and the time in slow
+declarations falls from 388 s to 172 s, but 26 run K1 out of steps at about
+5 s each, and the whole comes out level with K0 alone on the same loaded
+machine (1,431 s and 1,433 s of processor time). So the next step for K1
+is not speed on what it accepts but what it does on those 26 and the two
+kinds it gives up on; then mode 3 is the entry's gain on Mathlib. Masks for
+made terms are kept only while K1 runs: kept in K0's phases too, they cost
+K0 a fifth.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
