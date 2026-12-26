@@ -516,3 +516,29 @@ the scheduler.
 checked, section 14), and 20 s of processor time before the first declaration (hashing and
 scanning the store on every thread).
 
+**Settled by experiment since (2026-12-25).** A reduction machine inside K0's `whnf_core`,
+which read a function's body in an environment of unsubstituted arguments and built the term
+at the end, gave terms of one content with substitution on every call of Init, and was slower
+(51 s to 40 s, more terms made). Reading values back into terms gives the gain away. So K1
+isn't a reducer under K0's checker: comparison and inference work on values, and a term is
+made from a value only for a message. Point 6's order changes with it:
+
+1. `value.rt` as it is (closures, delayed arguments, heads with spines, made once), plus free
+   variables that carry their type as a value, and constants made once by content.
+2. `whnf_core` and `whnf` over values, each value's result kept with the value: projections,
+   recursors (rule K, structure eta, literals), the quotient, `Nat` operations, unfolding by
+   K0's instantiated body read in the empty environment (lazy level substitution later).
+3. `infer` as Gruszka and LeanOx have it: `infer(term, env, check)` gives a value; a bound
+   variable's type is the type of its environment's value; a lambda's type is a closure marked
+   as "the type of".
+4. `is_def_eq` over values in Lean's order: identity first (the gain), then Lean's steps.
+5. One declaration at a time through K1 with K0 as the judge of everything K1 doesn't accept,
+   and every answer of both compared on all the files before K1's is used.
+
+From Gruszka's and LeanOx's notes, to measure before adopting and not before: a call that
+walks a function's lambdas as (term, environment) pairs and makes a value only for the
+result; a `casesOn` that reduces only its major premise and the chosen alternative; one cache
+entry holding a term's inference with the environment it was made in. Not to adopt without a
+proof: a binder taking the first variable of its type not in scope, a budget on comparing
+arguments, proofs not compared.
+
