@@ -2,6 +2,8 @@
 //!
 //! Id 0 is the anonymous name. A string component's bytes live in the store's text pool.
 
+use std::thread;
+
 /// One component on top of a prefix.
 #[derive(Clone, Copy, Drop)]
 pub struct NameNode {
@@ -40,6 +42,9 @@ pub struct Names {
     /// Open addressing over the ids, 0 for an empty slot. Its length is a power of two, and at
     /// most half of it is in use.
     table: Vec<u32>,
+    /// How many names there were when the table last had them all. Names that were `push`ed
+    /// since aren't in it: whoever interns one brings them in first.
+    indexed: usize,
 }
 
 fn mix(hash: u64, word: u64) -> u64 {
@@ -50,7 +55,8 @@ fn fold(hash: u64) -> u32 {
     (((hash >> 32) ^ hash) & 0xffff_ffff) as u32
 }
 
-fn hash_text(pre: u32, text: &[u8]) -> u32 {
+/// The hash of `pre` extended by a string, for `Names::push_text`.
+pub fn hash_text(pre: u32, text: &[u8]) -> u32 {
     let mut hash = mix(0, pre as u64);
     let mut word = text.len() as u64;
     let mut at = 0;
@@ -65,7 +71,8 @@ fn hash_text(pre: u32, text: &[u8]) -> u32 {
     fold(mix(hash, word))
 }
 
-fn hash_number(pre: u32, number: u64) -> u32 {
+/// The hash of `pre` extended by a number, for `Names::push_number`.
+pub fn hash_number(pre: u32, number: u64) -> u32 {
     fold(mix(mix(1, pre as u64), number))
 }
 
@@ -75,15 +82,19 @@ impl Names {
         nodes.push(NameNode { pre: 0, a: 0, b: 0 });
         let mut hashes = Vec::new();
         hashes.push(0);
-        Names { nodes, hashes, table: Vec::zeroed(1 << 16) }
+        Names { nodes, hashes, table: Vec::zeroed(1 << 16), indexed: 1 }
     }
 
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    fn grow(&mut self) {
-        let size = self.table.len() * 2;
+    /// Makes the table of at least this many places, with every name in it.
+    fn index(&mut self, least: usize) {
+        let mut size = self.table.len();
+        while size < least {
+            size *= 2;
+        }
         let mut table: Vec<u32> = Vec::zeroed(size);
         let mask = size - 1;
         let mut id = 1;
@@ -96,6 +107,7 @@ impl Names {
             id += 1;
         }
         self.table = table;
+        self.indexed = self.nodes.len();
     }
 
     fn insert(&mut self, slot: usize, node: NameNode, hash: u32) -> u32 {
@@ -103,16 +115,116 @@ impl Names {
         self.nodes.push(node);
         self.hashes.push(hash);
         self.table[slot] = id;
+        self.indexed = self.nodes.len();
         if self.nodes.len() * 2 > self.table.len() {
-            self.grow();
+            self.index(self.table.len() * 2);
         }
         id
+    }
+
+    /// Room for this many names, so that what is there isn't copied as they come.
+    pub fn reserve(&mut self, more: usize) {
+        self.nodes.reserve(more);
+        self.hashes.reserve(more);
+    }
+
+    /// Adds `pre` extended by the string at `start` in the pool, without looking whether there is
+    /// such a name. Who adds names so has to ask `distinct` before anybody compares two ids.
+    /// `hash` is its `hash_text`. `pre` must be a name and `len` below 2^31.
+    pub fn push_text(&mut self, pre: u32, start: u32, len: u32, hash: u32) {
+        self.nodes.push(NameNode { pre, a: start, b: len << 1 });
+        self.hashes.push(hash);
+    }
+
+    /// The same for `pre` extended by a number, at most `MAX_NUMBER`, and its `hash_number`.
+    pub fn push_number(&mut self, pre: u32, number: u64, hash: u32) {
+        self.nodes.push(NameNode { pre, a: (number & 0xffff_ffff) as u32, b: (((number >> 32) as u32) << 1) | 1 });
+        self.hashes.push(hash);
+    }
+
+    /// Whether two names, not the anonymous one, are of the same prefix and component. Equal
+    /// prefixes have one id only among names that are distinct, so of two equal names the first
+    /// pair to come is found.
+    fn same(&self, pool: &[u8], x: u32, y: u32) -> bool {
+        let x = self.nodes[x as usize];
+        let y = self.nodes[y as usize];
+        if x.pre != y.pre || x.b != y.b {
+            return false;
+        }
+        if x.is_number() {
+            return x.a == y.a;
+        }
+        let (from, to) = x.text();
+        let (other_from, other_to) = y.text();
+        pool[from..to] == pool[other_from..other_to]
+    }
+
+    /// `distinct` among the names whose hashes fall to one part of `parts`.
+    fn distinct_in(&self, pool: &[u8], part: u64, parts: u64) -> bool {
+        let mut count = 0;
+        let mut id = 1;
+        while id < self.hashes.len() {
+            if (self.hashes[id] as u64 * parts) >> 32 == part {
+                count += 1;
+            }
+            id += 1;
+        }
+        let mut size = 16;
+        while size < 2 * count {
+            size *= 2;
+        }
+        let mut table: Vec<u32> = Vec::zeroed(size);
+        // A write to each page before the first read of it: a page that is read first is one of
+        // the system's zeros, which it takes back from every processor at the first write.
+        let mut k = 0;
+        while k < size {
+            table[k] = 0;
+            k += 1024;
+        }
+        let mask = size - 1;
+        id = 1;
+        while id < self.hashes.len() {
+            let hash = self.hashes[id];
+            if (hash as u64 * parts) >> 32 == part {
+                let mut slot = hash as usize & mask;
+                while table[slot] != 0 {
+                    let other = table[slot];
+                    if self.hashes[other as usize] == hash && self.same(pool, other, id as u32) {
+                        return false;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                table[slot] = id as u32;
+            }
+            id += 1;
+        }
+        true
+    }
+
+    /// Whether no name was added twice, on this many threads.
+    pub fn distinct(&self, pool: &[u8], threads: usize) -> bool {
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut part = 1;
+            while part < threads as u64 {
+                handles.push(scope.spawn(move || self.distinct_in(pool, part, threads as u64)));
+                part += 1;
+            }
+            let mut distinct = self.distinct_in(pool, 0, if threads == 0 { 1 } else { threads as u64 });
+            for handle in handles {
+                distinct &= handle.join();
+            }
+            distinct
+        })
     }
 
     /// The id of `pre` extended by the string that is the last `len` bytes of `pool`, and whether
     /// it is new. A caller that gets an old id takes those bytes off the pool again.
     /// `pre` must be a name and `len` at most the pool's length.
     pub fn intern_text(&mut self, pre: u32, pool: &[u8], len: usize) -> (u32, bool) {
+        if self.indexed < self.nodes.len() {
+            self.index(self.nodes.len() * 2);
+        }
         let start = pool.len() - len;
         let text = &pool[start..];
         let hash = hash_text(pre, text);
@@ -140,6 +252,9 @@ impl Names {
     /// The id of `pre` extended by a number, and whether it is new.
     /// `pre` must be a name and `number` at most `MAX_NUMBER`.
     pub fn intern_number(&mut self, pre: u32, number: u64) -> (u32, bool) {
+        if self.indexed < self.nodes.len() {
+            self.index(self.nodes.len() * 2);
+        }
         let hash = hash_number(pre, number);
         let mask = self.table.len() - 1;
         let mut slot = hash as usize & mask;

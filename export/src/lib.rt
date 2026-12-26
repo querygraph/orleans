@@ -4,19 +4,23 @@
 //!
 //! `scan` reads JSON in place, `record` decodes lines into records without touching a store, and
 //! `read` resolves records in the file's order, where the store checks every id. Only `record`
-//! knows the format's keys, and only `read` knows which versions of it are accepted.
+//! knows the format's keys, and only `read` knows which versions of it are accepted. `ahead` does
+//! the same work for a file of some size on many threads, and leaves every refusal to `read`.
 
+mod ahead;
 pub mod read;
 pub mod record;
 pub mod scan;
 
-pub use read::{Failure, Info, read_bytes, read_file};
+pub use read::{Failure, Info, read_bytes, read_file, read_file_by};
 pub use record::What;
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure, What, read_bytes};
-    use orleans_term::{DeclKind, Fault, Kind};
+    use super::ahead::read_ahead;
+    use super::{Failure, Info, What, read_bytes, read_file_by};
+    use orleans_term::{DeclKind, Fault, Kind, Store};
+    use std::fs::{self, File};
 
     const META: &[u8] = b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"x\",\"version\":\"4.37.0\"}}}\n";
 
@@ -185,5 +189,99 @@ mod tests {
             _ => false,
         };
         assert!(none && other && late && newer);
+    }
+
+    fn same_store(x: &Store, y: &Store) -> bool {
+        let mut same = x.nodes.len() == y.nodes.len()
+            && x.names.len() == y.names.len()
+            && x.levels.len() == y.levels.len()
+            && x.decls.len() == y.decls.len()
+            && x.lists == y.lists
+            && x.text == y.text
+            && x.decl_of == y.decl_of
+            && x.blocks == y.blocks;
+        let mut k = 0;
+        while same && k < x.nodes.len() {
+            let (a, b) = (x.nodes[k], y.nodes[k]);
+            same = a.head == b.head && a.a == b.a && a.b == b.b && a.c == b.c && a.mask == b.mask;
+            k += 1;
+        }
+        k = 0;
+        while same && k < x.names.len() {
+            let (a, b) = (x.names.nodes[k], y.names.nodes[k]);
+            same = a.pre == b.pre && a.a == b.a && a.b == b.b;
+            k += 1;
+        }
+        k = 0;
+        while same && k < x.levels.len() {
+            let (a, b) = (x.levels[k], y.levels[k]);
+            same = a.kind == b.kind && a.a == b.a && a.b == b.b && a.has_param == b.has_param;
+            k += 1;
+        }
+        k = 0;
+        while same && k < x.decls.len() {
+            let (a, b) = (x.decls[k], y.decls[k]);
+            same = a.kind == b.kind && a.flags == b.flags && a.hint == b.hint && a.name == b.name && a.params == b.params;
+            same = same && a.ty == b.ty && a.value == b.value && a.more == b.more && a.block == b.block;
+            k += 1;
+        }
+        same
+    }
+
+    /// Whether both readers took the file and made the same store of it, or refused it alike.
+    fn agree(x: &Result<(Store, Info), Failure>, y: &Result<(Store, Info), Failure>) -> bool {
+        match (x, y) {
+            (Ok((s, i)), Ok((t, j))) => {
+                same_store(s, t) && i.format == j.format && i.lean == j.lean && i.lean_4_38 == j.lean_4_38 && i.records == j.records && i.bytes == j.bytes
+            }
+            (Err(Failure::Refused(l, a)), Err(Failure::Refused(m, b))) => *l == *m && *a == *b,
+            (Err(Failure::Malformed(l, a)), Err(Failure::Malformed(m, b))) => *l == *m && *a == *b,
+            _ => false,
+        }
+    }
+
+    /// Every kind of term, over rows of lines before.
+    const MORE: &[u8] = b"\n{\"const\":{\"name\":1,\"us\":[1,0]},\"ie\":7}\n{\"ie\":8,\"letE\":{\"body\":2,\"name\":2,\"nondep\":false,\"type\":0,\"value\":0}}\n{\"ie\":9,\"proj\":{\"idx\":0,\"struct\":7,\"typeName\":1}}\n{\"ie\":10,\"mdata\":{\"data\":{},\"expr\":8}}\n{\"app\":{\"arg\":9,\"fn\":7},\"ie\":11}\n{\"in\":3,\"num\":{\"i\":5,\"pre\":1}}\n{\"forallE\":{\"binderInfo\":\"instImplicit\",\"body\":11,\"name\":3,\"type\":10},\"ie\":12}\n{\"ie\":13,\"lam\":{\"binderInfo\":\"strictImplicit\",\"body\":12,\"name\":3,\"type\":8}}\n{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[2],\"name\":3,\"type\":13}}\n{\"const\":{\"name\":3,\"us\":[]},\"ie\":14}\n{\"app\":{\"arg\":13,\"fn\":14},\"ie\":15}\n{\"in\":4,\"str\":{\"pre\":3,\"str\":\"t\"}}\n{\"thm\":{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":12,\"value\":15}}\n";
+
+    #[test]
+    fn reads_ahead_as_it_reads_in_order() {
+        let path = "orleans-ahead.ndjson";
+        for meta in [META, META_3_2] {
+            let mut all: Vec<u8> = Vec::new();
+            all.extend_from_slice(meta);
+            all.extend_from_slice(SMALL);
+            all.extend_from_slice(MORE);
+            // The whole file is read ahead, whatever the chunks and the threads.
+            assert!(fs::write(path, &all).is_ok());
+            let plain = read_bytes(&all, 1);
+            assert!(plain.is_ok());
+            for bytes in [1usize, 7, 64, 500, 100000] {
+                for threads in [1usize, 2, 5] {
+                    let Ok(file) = File::open(path) else { panic!() };
+                    let Some(ahead) = read_ahead(&file, all.len() as u64, threads, 0, bytes) else { panic!() };
+                    assert!(agree(&Ok(ahead), &plain));
+                }
+            }
+            // Cut anywhere, it is taken or refused as it is by the other reader.
+            let mut length = 0;
+            while length < all.len() {
+                assert!(fs::write(path, &all[..length]).is_ok());
+                assert!(agree(&read_file_by(path, 2, 0, 64), &read_bytes(&all[..length], 1)));
+                length += 1;
+            }
+            // And with any byte of it changed.
+            let mut at = 0;
+            while at < all.len() {
+                let byte = all[at];
+                for other in [byte ^ 1, byte.wrapping_add(2), b'0', b'\n'] {
+                    all[at] = other;
+                    assert!(fs::write(path, &all).is_ok());
+                    assert!(agree(&read_file_by(path, 2, 0, 64), &read_bytes(&all, 1)));
+                }
+                all[at] = byte;
+                at += 1;
+            }
+        }
+        assert!(fs::remove_file(path).is_ok());
     }
 }

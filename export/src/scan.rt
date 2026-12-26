@@ -112,6 +112,55 @@ impl<'a> Scan<'a> {
         self.bytes[self.at]
     }
 
+    /// Whether this many bytes are left, so that `eight` may read among them.
+    #[inline(always)]
+    pub fn room(&self, bytes: usize) -> bool {
+        self.bytes.len() - self.at >= bytes
+    }
+
+    /// Eight bytes from here plus `offset` on, the first the lowest. The caller knows by `room`
+    /// that they are there.
+    #[inline(always)]
+    pub fn eight(&self, offset: usize) -> u64 {
+        unsafe { (self.bytes.as_ptr().add(self.at + offset) as *const u64).read_unaligned() }
+    }
+
+    /// `id` for a number of at most ten digits, with sixteen bytes of room.
+    #[inline(always)]
+    pub fn quick(&mut self) -> Option<u32> {
+        // A digit's byte becomes its value, and any other byte one above 9, which has one of its
+        // high four bits set, or gets one by adding 6. A carry goes only to bytes after it.
+        let digits = self.eight(0) ^ 0x3030_3030_3030_3030;
+        let other = (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0;
+        // Eight times the count of digits at the start, 64 if all are.
+        let bits = other.trailing_zeros() & 120;
+        if bits == 0 {
+            return None;
+        }
+        // The last digit goes to the highest byte, and zeros come before the first.
+        let ones = digits << (64 - bits);
+        let pairs = ones.wrapping_mul(10).wrapping_add(ones >> 8) & 0x00ff_00ff_00ff_00ff;
+        let fours = pairs.wrapping_mul(100).wrapping_add(pairs >> 16) & 0x0000_ffff_0000_ffff;
+        let mut value = fours.wrapping_mul(10000).wrapping_add(fours >> 32) & 0xffff_ffff;
+        self.at += (bits >> 3) as usize;
+        if bits == 64 {
+            let mut count = 8;
+            loop {
+                let digit = self.peek().wrapping_sub(b'0');
+                if digit > 9 {
+                    break;
+                }
+                if count == 10 {
+                    return None;
+                }
+                value = value * 10 + digit as u64;
+                count += 1;
+                self.at += 1;
+            }
+        }
+        if value <= 0xffff_ffff { Some(value as u32) } else { None }
+    }
+
     /// Whether the line ends here.
     pub fn done(&self) -> bool {
         self.peek() == NEWLINE

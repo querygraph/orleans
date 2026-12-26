@@ -3,7 +3,7 @@
 //! `orleans stat FILE`: read an export, and say what it holds and what reading took.
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 
-use orleans_export::{Failure, What, read_file};
+use orleans_export::{Failure, What, read_file, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
 use orleans_kernel::{Outcome, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store};
@@ -65,6 +65,47 @@ fn name_of(store: &Store, id: u32) -> String {
         }
     }
     out
+}
+
+/// All that a reader puts into a store, in one number: two readers that give the same for a file
+/// made the same store of it.
+fn digest(store: &Store) -> u64 {
+    fn mix(hash: u64, word: u64) -> u64 {
+        (hash.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+    fn two(a: u32, b: u32) -> u64 {
+        ((a as u64) << 32) | b as u64
+    }
+    let mut h = mix(store.nodes.len() as u64, store.blocks as u64);
+    for node in &store.nodes {
+        h = mix(mix(mix(h, two(node.head, node.a)), two(node.b, node.c)), node.mask as u64);
+    }
+    h = mix(h, store.names.len() as u64);
+    for name in &store.names.nodes {
+        h = mix(mix(h, two(name.pre, name.a)), name.b as u64);
+    }
+    h = mix(h, store.levels.len() as u64);
+    for level in &store.levels {
+        h = mix(mix(h, two(level.kind, level.a)), two(level.b, level.has_param as u32));
+    }
+    h = mix(h, store.lists.len() as u64);
+    for &word in &store.lists {
+        h = mix(h, word as u64);
+    }
+    h = mix(h, store.text.len() as u64);
+    for &byte in &store.text {
+        h = mix(h, byte as u64);
+    }
+    h = mix(h, store.decls.len() as u64);
+    for d in &store.decls {
+        h = mix(mix(mix(h, two(d.kind as u32, d.flags)), two(d.hint, d.name)), two(d.params, d.ty));
+        h = mix(mix(h, two(d.value, d.more)), d.block as u64);
+    }
+    h = mix(h, store.decl_of.len() as u64);
+    for &of in &store.decl_of {
+        h = mix(h, of as u64);
+    }
+    h
 }
 
 const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format answers by 4.37's for any file of format 3.1 and by 4.38's for any of 3.2.";
@@ -155,7 +196,15 @@ fn main() {
         std::process::exit(2)
     };
     let start = Instant::now();
-    match read_file(&path, threads, target) {
+    // ORLEANS_CHUNK, for `stat` only: the reader's chunks in bytes, or 0 for the serial reader.
+    let read = match env::var("ORLEANS_CHUNK") {
+        Ok(text) if command == "stat" => match text.parse::<usize>() {
+            Ok(chunk) => read_file_by(&path, threads, target, chunk),
+            Err(_) => usage(),
+        },
+        _ => read_file(&path, threads, target),
+    };
+    match read {
         Err(Failure::Io) => {
             eprintln!("orleans: can't read {}", path);
             std::process::exit(2);
@@ -410,6 +459,7 @@ fn main() {
                 info.decode_nanos / 1000000,
                 info.resolve_nanos / 1000000
             );
+            println!("digest {}", digest(&store));
         }
     }
 }

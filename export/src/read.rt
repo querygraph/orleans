@@ -1,5 +1,6 @@
 //! Resolving records into a store, and the loop that reads a file.
 
+use crate::ahead::{CHUNK, read_ahead};
 use crate::record::{Batch, Record, Tag, What, decode};
 use orleans_term::{DeclKind, Fault, Store};
 use std::fs::File;
@@ -94,7 +95,7 @@ fn of_keys(what: What) -> bool {
 
 /// Whether the file's first line says format 3.2. Anything else is read as 3.1 would be, and
 /// refused when its first line is resolved if it isn't that either.
-fn first_line_is_3_2(bytes: &[u8]) -> bool {
+pub(crate) fn first_line_is_3_2(bytes: &[u8]) -> bool {
     let mut end = 0;
     while end < bytes.len() && bytes[end] != b'\n' {
         end += 1;
@@ -183,7 +184,22 @@ fn inductive(words: &[u32], start: usize, store: &mut Store, of_3_2: bool) -> Re
     Ok(())
 }
 
-fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Info) -> Result<(), What> {
+/// Adds the row of a record that no other row is needed for, and gives its id in the store.
+pub(crate) fn lone(record: &Record, batch: &Batch, store: &mut Store, info: &Info) -> Result<u32, What> {
+    let from = record.b as usize;
+    let to = from + record.c as usize;
+    match record.tag {
+        Tag::Const => stored(store.constant(record.a, &batch.words[from..to])),
+        Tag::BVar => stored(store.bvar(record.a as u64)),
+        Tag::Sort => stored(store.sort(record.a)),
+        Tag::Nat => stored(store.nat(&batch.text[from..to])),
+        Tag::Str => stored(store.string(&batch.text[from..to])),
+        // `Tag::Bytes`. "Unknown export object", to Lean 4.37's reader.
+        _ => if info.lean_4_38 { stored(store.bytes(&batch.text[from..to])) } else { Err(What::Unknown) },
+    }
+}
+
+pub(crate) fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Info) -> Result<(), What> {
     let text = &batch.text;
     let words = &batch.words;
     let from = record.b as usize;
@@ -199,19 +215,9 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
             let id = stored(store.binder(record.tag == Tag::Lam, record.d, record.a, record.b, record.c))?;
             placed(record, next, id)
         }
-        Tag::Const => {
+        Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
             let next = store.nodes.len();
-            let id = stored(store.constant(record.a, &words[from..to]))?;
-            placed(record, next, id)
-        }
-        Tag::BVar => {
-            let next = store.nodes.len();
-            let id = stored(store.bvar(record.a as u64))?;
-            placed(record, next, id)
-        }
-        Tag::Sort => {
-            let next = store.nodes.len();
-            let id = stored(store.sort(record.a))?;
+            let id = lone(record, batch, store, info)?;
             placed(record, next, id)
         }
         Tag::Let | Tag::LetNondep => {
@@ -222,25 +228,6 @@ fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, info: &mut Inf
         Tag::Proj => {
             let next = store.nodes.len();
             let id = stored(store.proj(record.a, record.b as u64, record.c))?;
-            placed(record, next, id)
-        }
-        Tag::Nat => {
-            let next = store.nodes.len();
-            let id = stored(store.nat(&text[from..to]))?;
-            placed(record, next, id)
-        }
-        Tag::Str => {
-            let next = store.nodes.len();
-            let id = stored(store.string(&text[from..to]))?;
-            placed(record, next, id)
-        }
-        Tag::Bytes => {
-            if !info.lean_4_38 {
-                // "Unknown export object", to Lean 4.37's reader.
-                return Err(What::Unknown);
-            }
-            let next = store.nodes.len();
-            let id = stored(store.bytes(&text[from..to]))?;
             placed(record, next, id)
         }
         Tag::MData => {
@@ -442,12 +429,25 @@ pub fn read_bytes_for(bytes: &[u8], threads: usize, target: u32) -> Result<(Stor
     reading.end()
 }
 
-/// Reads an export from a file into a new store, decoding on this many threads, for the Lean
-/// that the caller names: 37, 38, or 0 for the one that the first line's format goes with.
+/// Reads an export from a file into a new store on this many threads, for the Lean that the
+/// caller names: 37, 38, or 0 for the one that the first line's format goes with.
 pub fn read_file(path: &str, threads: usize, target: u32) -> Result<(Store, Info), Failure> {
+    read_file_by(path, threads, target, CHUNK)
+}
+
+/// `read_file` with chunks of this many bytes for `read_ahead`, or without it for 0.
+pub fn read_file_by(path: &str, threads: usize, target: u32, chunk: usize) -> Result<(Store, Info), Failure> {
     let Ok(mut file) = File::open(path) else { return Err(Failure::Io) };
     // No thread would read nothing.
     let threads = if threads == 0 { 1 } else { threads };
+    // A file of one chunk has nothing to read ahead.
+    if let Ok(about) = file.metadata() {
+        if chunk > 0 && about.is_file() && about.len() > chunk as u64 {
+            if let Some(read) = read_ahead(&file, about.len(), threads, target, chunk) {
+                return Ok(read);
+            }
+        }
+    }
     let mut reading = Reading::new(threads, target);
     let mut buffer: Vec<u8> = Vec::zeroed(reading.batches.len() * SHARE);
     // How much of the buffer is in use.

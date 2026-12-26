@@ -51,6 +51,12 @@ pub struct Store {
     /// that each thread needn't look through every term for them.
     pub bigs: Vec<u32>,
     pub bigs_known: bool,
+    /// For a reader that fills `nodes` itself and out of turn. While `ahead`, a declaration's
+    /// terms only have to be among the first `rows`, and `to_close` keeps each of them: the
+    /// reader has to refuse the file if one of them has a loose variable after all.
+    pub ahead: bool,
+    pub rows: usize,
+    pub to_close: Vec<u32>,
 }
 
 /// A term's hash, which any thread may fill in: whoever does finds the same.
@@ -144,14 +150,6 @@ fn hex_digit(byte: u8) -> u8 {
     }
 }
 
-fn lower(loose: u32) -> u32 {
-    if loose > 0 { loose - 1 } else { 0 }
-}
-
-fn larger(x: u32, y: u32) -> u32 {
-    if x < y { y } else { x }
-}
-
 impl Store {
     pub fn new() -> Store {
         let mut levels = Vec::new();
@@ -172,6 +170,9 @@ impl Store {
             shared: Vec::new(),
             bigs: Vec::new(),
             bigs_known: false,
+            ahead: false,
+            rows: 0,
+            to_close: Vec::new(),
         }
     }
 
@@ -223,6 +224,31 @@ impl Store {
             return Err(Fault::TooLarge);
         }
         Ok(self.names.intern_number(pre, number).0)
+    }
+
+    /// `name_text` while `ahead`: whether there is such a name already is for `Names::distinct` to
+    /// say in the end. `hash` is what `name::hash_text` gives for it.
+    pub fn name_text_ahead(&mut self, pre: u32, text: &[u8], hash: u32) -> Result<(), Fault> {
+        self.name(pre)?;
+        self.text_room(text.len())?;
+        // A name's node keeps twice the length.
+        if self.names.len() >= LIMIT || text.len() > LIMIT / 2 {
+            return Err(Fault::TooLarge);
+        }
+        let start = self.text.len() as u32;
+        self.text.extend_from_slice(text);
+        self.names.push_text(pre, start, text.len() as u32, hash);
+        Ok(())
+    }
+
+    /// The same for `name_number`.
+    pub fn name_number_ahead(&mut self, pre: u32, number: u64, hash: u32) -> Result<(), Fault> {
+        self.name(pre)?;
+        if number > MAX_NUMBER || self.names.len() >= LIMIT {
+            return Err(Fault::TooLarge);
+        }
+        self.names.push_number(pre, number, hash);
+        Ok(())
     }
 
     /// The components of a name, the outermost first.
@@ -348,11 +374,7 @@ impl Store {
         if self.nodes.len() >= LIMIT {
             return Err(Fault::TooLarge);
         }
-        let mut node = node;
-        if node.loose() > 32 {
-            node.head |= expr::INEXACT;
-        }
-        self.nodes.push(node);
+        self.nodes.push(expr::sealed(node));
         Ok((self.nodes.len() - 1) as u32)
     }
 
@@ -391,9 +413,7 @@ impl Store {
     pub fn app(&mut self, function: u32, argument: u32) -> Result<u32, Fault> {
         let f = self.node(function)?;
         let x = self.node(argument)?;
-        let bits = (f.head | x.head) & expr::CARRIED;
-        let head = expr::head(Kind::App, bits, larger(f.loose(), x.loose()));
-        self.push(Node { head, a: function, b: argument, c: 0, mask: f.mask | x.mask })
+        self.push(expr::app(function, argument, f, x))
     }
 
     /// A lambda, or a function type. `info` is below 4.
@@ -401,10 +421,7 @@ impl Store {
         self.name(name)?;
         let t = self.node(ty)?;
         let b = self.node(body)?;
-        let kind = if lambda { Kind::Lam } else { Kind::Pi };
-        let bits = ((t.head | b.head) & expr::CARRIED) | ((info & 3) << expr::BINDER_SHIFT);
-        let head = expr::head(kind, bits, larger(t.loose(), lower(b.loose())));
-        self.push(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1) })
+        self.push(expr::binder(if lambda { Kind::Lam } else { Kind::Pi }, info, name, ty, body, t, b))
     }
 
     /// The name is checked and not kept: the kernel never reads a `let`'s name, and Lean's reader
@@ -414,9 +431,7 @@ impl Store {
         let t = self.node(ty)?;
         let v = self.node(value)?;
         let b = self.node(body)?;
-        let bits = ((t.head | v.head | b.head) & expr::CARRIED) | if nondep { expr::NONDEP } else { 0 };
-        let head = expr::head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
-        self.push(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1) })
+        self.push(expr::let_in(nondep, ty, value, body, t, v, b))
     }
 
     pub fn proj(&mut self, structure: u32, index: u64, of: u32) -> Result<u32, Fault> {
@@ -425,8 +440,7 @@ impl Store {
         if index > LIMIT as u64 {
             return Err(Fault::TooLarge);
         }
-        let head = expr::head(Kind::Proj, e.head & expr::CARRIED, e.loose());
-        self.push(Node { head, a: structure, b: index as u32, c: of, mask: e.mask })
+        self.push(expr::proj(structure, index as u32, of, e))
     }
 
     /// A natural number, from its decimal digits. Zeros in front are not kept.
@@ -498,8 +512,7 @@ impl Store {
     /// Metadata around a term.
     pub fn mdata(&mut self, of: u32) -> Result<u32, Fault> {
         let e = self.node(of)?;
-        let head = expr::head(Kind::MData, e.head & expr::CARRIED, e.loose());
-        self.push(Node { head, a: of, b: 0, c: 0, mask: e.mask })
+        self.push(expr::mdata(of, e))
     }
 
     // Declarations.
@@ -510,7 +523,14 @@ impl Store {
         self.blocks - 1
     }
 
-    fn closed(&self, id: u32, flags: u32) -> Result<(), Fault> {
+    fn closed(&mut self, id: u32, flags: u32) -> Result<(), Fault> {
+        if self.ahead {
+            if id as usize >= self.rows {
+                return Err(Fault::NoExpr);
+            }
+            self.to_close.push(id);
+            return Ok(());
+        }
         if self.node(id)?.loose() == 0 {
             Ok(())
         } else if flags & (decl::UNSAFE | decl::PARTIAL) != 0 {
