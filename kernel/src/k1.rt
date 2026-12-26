@@ -690,11 +690,20 @@ impl Checker {
             return Ok(None);
         }
         let n = self.word(s, at) as usize;
-        let mut values: Vec<u32> = Vec::new();
-        values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
-        let rhs = self.terms.instantiate_lparams(s, &mut self.levels, rule, &s.lists[at + 1..at + 1 + n], &values)?;
         self.k1_why[48 + 6] += 1;
-        let mut f = self.values.eval(s, &self.terms, rhs, 0, depth + 1)?;
+        // The rule as a value, kept by the rule and the recursor's levels. (slean's `rules`.)
+        let rule_key = ((rule as u64) << 32) | rec_fn.b as u64;
+        let mut f = match self.k1_rules.get(rule_key) {
+            Some(f) => f,
+            None => {
+                let mut values: Vec<u32> = Vec::new();
+                values.extend_from_slice(self.terms.levels_of(s, rec_fn.b));
+                let rhs = self.terms.instantiate_lparams(s, &mut self.levels, rule, &s.lists[at + 1..at + 1 + n], &values)?;
+                let f = self.values.eval(s, &self.terms, rhs, 0, depth + 1)?;
+                self.k1_rules.put(rule_key, f);
+                f
+            }
+        };
         f = self.k1_apply(s, f, &args[..first], depth)?;
         f = self.k1_apply(s, f, &major_args[major_args.len() - nfields..], depth)?;
         f = self.k1_apply(s, f, &args[major_idx + 1..], depth)?;
@@ -794,13 +803,25 @@ impl Checker {
                 return Ok(Some(r));
             }
         }
-        let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
+        // The body as a value, kept by the constant's term: its levels are put in once a
+        // declaration, not once an unfolding. (slean's `delta`.)
+        let f = match self.k1_bodies.get(c as u64) {
+            Some(f) => {
+                self.k1_step(depth)?;
+                f
+            }
+            None => {
+                let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
+                self.k1_step(depth)?;
+                let f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
+                self.k1_bodies.put(c as u64, f);
+                f
+            }
+        };
         self.k1_why[48 + 4] += 1;
         if self.trace {
             eprintln!("k1 unfolds {}", crate::check::name_text(s, self.look(s, c).a));
         }
-        self.k1_step(depth)?;
-        let f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
         let args = self.k1_args(v);
         Ok(Some(self.k1_apply(s, f, &args, depth)?))
     }

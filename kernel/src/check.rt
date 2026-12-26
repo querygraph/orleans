@@ -388,6 +388,10 @@ pub struct Checker {
     pub k1_types: Vec<Memo>,
     pub k1_vtypes: crate::value::Side,
     pub k1_cores: crate::value::Side,
+    /// K1: a definition's body as a value by the constant's term, and a recursor's rule by
+    /// the rule and the recursor's levels; for one declaration.
+    pub k1_bodies: crate::term::Memo,
+    pub k1_rules: crate::term::Memo,
     /// For a definition by its number: 1 if it isn't a `casesOn` by its value, 2 if it is.
     pub k1_cases: crate::value::Side,
     /// Lookups in `whnf_core`'s table since the declaration began, and those answered.
@@ -522,6 +526,8 @@ impl Checker {
             k1_types: two_memos(),
             k1_vtypes: crate::value::Side::new(),
             k1_cores: crate::value::Side::new(),
+            k1_bodies: crate::term::Memo::new(),
+            k1_rules: crate::term::Memo::new(),
             k1_cases: crate::value::Side::new(),
             core_asked: 0,
             nat_wait: 0,
@@ -703,6 +709,8 @@ impl Checker {
             self.k1_types[1].clear();
             self.k1_vtypes.clear();
             self.k1_cores.clear();
+            self.k1_bodies.clear();
+            self.k1_rules.clear();
             self.k1_full.clear();
             self.k1_equal.clear();
             self.k1_unequal.clear();
