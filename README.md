@@ -51,4 +51,4 @@ Orleans follows [slean](https://github.com/vjeux/slean) and
 [LeanOx](https://github.com/querygraph/leanox). It is written by AI agents under
 human guidance.
 
-Licensed under Apache-2.0.
+Licensed under the [Apache License, Version 2.0](LICENSE). [NOTICE](NOTICE) names the work that Orleans is built on.

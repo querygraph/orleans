@@ -1,0 +1,26 @@
+Orleans
+Copyright 2026 Alexy Khrabrov
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The kernel (kernel/src) is ported from Lean 4's kernel,
+https://github.com/leanprover/lean4 (src/kernel),
+Copyright (c) Microsoft Corporation and the Lean FRO contributors,
+Apache License, Version 2.0.
+
+The reader (export/src) and the store of terms (term/src) are adapted from
+slean, https://github.com/vjeux/slean,
+Copyright 2026 the slean contributors, Apache License, Version 2.0.
+PORTS.md names the file that each module follows.
+
+Ideas, and no code, come from Gruszka, https://github.com/jasisz/gruszka
+(Apache License, Version 2.0, or MIT), and from LeanOx,
+https://github.com/querygraph/leanox (Apache License, Version 2.0).
+
+The test files in tests/oracle and tests/review2 hold declarations exported
+from Lean's standard library by lean4export,
+https://github.com/leanprover/lean4export (Apache License, Version 2.0), some
+of them altered on purpose.
+
+Orleans is written in Rattle, https://github.com/anthropics/rattle, and is not
+part of the Rattle project.
