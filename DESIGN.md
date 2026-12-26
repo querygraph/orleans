@@ -1,6 +1,7 @@
 # Orleans kernel: design for review
 
-Status: **proposed, revision 2 with experiments (section 13), not built.** Revised 2026-12-25 after
+Status: **section 16 (2026-12-26) is proposed and waits for review; nothing in it is built.**
+Sections 1 to 15: revision 2 with experiments (section 13); K0 and an experimental K1 are built. Revised 2026-12-25 after
 [ASTRA-REVIEW1.md](ASTRA-REVIEW1.md) (on revision 1 at `0e3d763`). Section 12 says what changed
 and section 13 what is still open. The four reviews of other checkers are in `reviews/`.
 
@@ -545,3 +546,173 @@ and a lambda that is an argument checked against the type expected of it, so tha
 type is never made. Step 3 above is built with these from the start. What Gruszka does that
 Lean doesn't (a proof that is a major premise reduced, proofs compared before reduction,
 variables reused, budgets) stays out.
+
+## 16. K1 as the first kernel (2026-12-26): a proposal, not built
+
+Sections 7 and 15 stand. K1 was built as section 15 has it, under 4.38's rules only, and it is
+still an experiment: the Arena's entry is K0. This section says what K1 measures today, why it
+isn't yet the faster kernel, and what is proposed. Each numbered point is a question for the
+review; two of them ask to lift a "never" of section 7 and say so.
+
+### 16.1 Measured
+
+Same container, the Arena's `mathlib` test (Lean 4.38.0-rc1, 820,355 declarations), 16 threads
+unless said; a VM that other sessions use, so pairs were run back to back. GOALS.md has the runs.
+
+| | wall | processor | memory |
+|---|---|---|---|
+| Orleans K0 (the entry) | 88 s | 1,133 s | 12.3 GB |
+| K0 to 2^20 terms, then K1, then K0 (`ORLEANS_K1=3`) | 87 s | 1,115 s | 8.9 GB |
+| K1 first, 20 thousand steps, then K0 (2026-12-26 morning) | 116 s | 1,506 s | |
+| K1 first, 4 M steps, then K0 | 238 s | 3,418 s | 11.5 GB |
+| slean, branch `wip/lean-4.38.0-rc2`, 8 threads | 28.5 s | 202 s | 3.7 GB |
+| Gruszka | 14.8 s | 157 s | 3.5 GB |
+
+`init` (67,867 values), 8 threads: K0 27.5 s of processor time, K1 first 31.8 s, slean 9.4 s.
+
+What these say:
+
+- **Where K1 is good.** K0's 14 slowest declarations of Mathlib: K1 settles 12 in 13 to 964 ms
+  each where K0 takes 2 to 22 s. Substitution is K0's cost there, as section 15 found.
+- **Where it isn't.** With 20 thousand steps K1 accepts 781,712 values in 529 s. With 4 M steps
+  it accepts 11,220 more and spends 1,363 s more on them, and 1,154 s on 353 that it gives up;
+  K0 does all of those in under 500 s. On declarations of the middle size K1 is slower than K0.
+- **The ordinary declaration.** On `init` K1 is level with K0, which is three times slean. A
+  profile of K1 first there: a third of the time makes values (`env`, `trim`, `val`, `eval`,
+  `arg`, `spine`), and a quarter is K0's term code (`walk`, `look`, `make`, `hash_of`,
+  `equal_at`): the declaration's type checked by K0 before K1 starts, and each unfolded body
+  instantiated at its levels as a term, again in every declaration.
+- **Sharing has to be exact.** Past 2^18 values of a kind K1 used a table that forgets; one
+  proof then made 10.8 M values where 2.2 M exist, because every memo by value missed. Exact
+  to 4 M now. A design that bounds memory by forgetting shared values is wrong; it has to end
+  a session.
+- **State across declarations is not the whole gap.** Section 15 measured Gruszka with a
+  session ended at every declaration: 10% slower. LeanOx found 65,536 values a session the
+  best of the sizes it tried. So 16.4 below is proposed as one step, and not the first.
+
+### 16.2 The proposal in one paragraph
+
+K1 checks a whole declaration by itself: type and value, with nothing of K0's run first. It
+accepts or hands over, as section 15 point 4 has it, and K0 from fresh state is the verdict on
+everything K1 doesn't accept. K1 gets the three things that the evaluating kernels have and it
+lacks (16.3), then its values and what is known of them live across declarations in a
+thread's session (16.4), then the threads take runs of neighbouring declarations (16.5). The
+entry becomes "K1 first" only by the user's decision after 16.6's evidence. Files of Lean 4.37
+stay with K0.
+
+### 16.3 K1's own cost, before any state is shared
+
+1. **The type too.** Today K0 checks the declaration's type (`check_constant_val`) and K1 the
+   value. Proposed: K1 infers the type's sort and checks the value against the type's value.
+   What K0's pass also checks and K1 must: that the universe parameters are distinct, that the
+   type has no free variable and names only declared parameters and constants, and for a
+   theorem that the type is a proposition. Any of these failing is a handover, not a
+   rejection.
+2. **A body at its levels is a value, not a term.** `unfold_definition_core` makes the body
+   with the levels put in, as a term, for each use in each declaration. Proposed: a closure
+   carries a level substitution (the question section 7 left open; under 4.38 levels are
+   compared completely, so only their content is read), and the body is the store's term read
+   under it. The key of a value gains the substitution's id, made once by content.
+3. **A lambda against the type expected of it.** Section 7 lists "an expected type pushed
+   into a lambda" under never. **This asks to lift it for K1 under 4.38.** Lean infers the
+   lambda's type and then compares it with the expected one. K1 would check the lambda's
+   domain against the expected domain and its body against the expected codomain at one new
+   variable, and never make the lambda's own type. The claim to review: where Lean's two steps
+   succeed, this succeeds with the same conversions (the comparison of two function types is
+   the comparison of domains, then codomains at a new variable); where it fails or the
+   expected type isn't a function type as it stands after `whnf`, K1 hands over. Section 15
+   notes that Gruszka pays for lambdas' types this way.
+4. **Inference without checking after the first time.** Kept by value and by term with the
+   part of the environment it reads (the masks that `trim` uses), so that a second inference
+   of the same thing in the same session is a lookup and an `infer_only` one never checks.
+
+Gate: after 1 to 4, K1 first on `init` and `mathlib` against K0, and against the table above.
+If K1 with a session ended at every declaration isn't well ahead of K0 on the ordinary
+declaration, 16.4 won't make it so and the cause is looked for first.
+
+### 16.4 Sessions: what outlives a declaration
+
+A **session** belongs to one thread and holds: the values (closures, neutrals, arguments,
+environments, spines, made once by content), the terms and levels that K1 itself made, and
+for each value what K1 knows of it. It ends at a declaration's end once it holds more than N
+values (N by experiment from 2^16 to 2^18), and everything in it is dropped together: nothing
+is forgotten one entry at a time.
+
+5. **What is kept**, and why it stays true in a later declaration:
+
+   | kept | true later because |
+   |---|---|
+   | a value's `whnf_core`, `whnf`, what it unfolded to, the value of a body or of a recursor's rule at its levels | they are functions of the value and of the declarations it names, which never change |
+   | pairs found equal | the same, under 4.38's rules where no table changes an answer (section 7) |
+   | pairs found unequal | the same argument; **asked of the review**, since section 7 says never beyond `m_failure`, and review 2 refuted the like for 4.37 |
+   | a value's type, inferred without checking | a function of the value |
+   | "checked": this term in this environment was checked and has this type | only with the two conditions of point 6 |
+
+6. **Two conditions under which a kept fact may be used.**
+   - *Constants.* A value may name a constant that is later in the file than the declaration
+     now being checked: a thread doesn't take declarations strictly in order, and a mutual
+     block or a forged file can point forward. Lean rejects such a declaration; a kept
+     "checked" would accept it. The session keeps the latest position of any constant it has
+     looked up. A declaration at or before that position starts a new session. In replay order
+     a thread's declarations ascend, so this ends a session only in the odd case.
+   - *Universe parameters.* "Checked" includes that every parameter named is one of the
+     declaration's. A kept "checked" is stamped with the declaration's parameter list, made
+     once by content, and is used only under the same list, or under any list if the term
+     names no parameter. The other facts don't depend on which parameters are declared.
+7. **Free variables.** K1's variable is its depth and its type's value, so two binders at one
+   depth with one type are one variable, already within a declaration. Section 7 says never
+   to reuse variables. **Asked of the review**: the claim that a fact about values holds for
+   any variables of those depths and types, because Lean's conversion reads nothing of a
+   variable but its type, lets are evaluated away, and a type that depends on earlier
+   variables has them in its value. If the claim fails within a declaration it fails today
+   and K1 is wrong already; sessions add no new kind of reuse, only more of it.
+8. **Limits and determinism.** With kept facts, whether K1 runs out of steps on a declaration
+   depends on what the session held, so which kernel answers can differ from run to run. The
+   verdict can't, if K1 accepts only what K0 accepts: that is the same obligation as before,
+   and 16.6 is its evidence. A declaration's limit stays in steps and in values made by it,
+   and a session over its size ends at the next boundary whatever happened.
+9. **K0's arena is apart.** Today K1's values point into the made terms that `begin` clears
+   for each declaration. A session's terms and levels get their own arena with the session's
+   life; a handover to K0 uses K0's, and nothing of K0's is read by K1 afterwards.
+
+### 16.5 Threads
+
+10. Each thread has one session; the store stays the only shared state (section 8). One
+    declaration to a claim, as now, leaves neighbours on different threads and their shared
+    values in different sessions. Proposed: a thread claims a run of k neighbouring
+    declarations and others steal single declarations from the far end of a run that is
+    still long; k by experiment. The four long proofs of `reachability` that sit together are
+    the test that stealing works. slean orders by namespace for the same reason; file order
+    is tried first because a module's declarations are already together.
+11. The reader: 11 s of `mathlib`'s 88 s, 6 s of it one thread resolving names. Independent
+    of the kernel and can be built without this review.
+
+### 16.6 Evidence before K1's answer is taken
+
+12. Sessions on, both kernels on every declaration (`ORLEANS_K1=2`), no declaration that K1
+    accepts and K0 doesn't: the Arena's 506 tests, the 97 cases of review 2, the oracle, the
+    710 crafted files, `init`, `std`, `Lean438`, `mathlib`, and the other large tests; each
+    with 1, 8 and 16 threads, and with N so small that a session ends at every declaration
+    and so large that none ends.
+13. Tests made for sessions: a declaration that names a later constant after an earlier one
+    of the same thread used it; two declarations with the same term under different
+    parameter lists, one of which doesn't declare the parameter; the same proof under a
+    forged recursor in a second file read in the same process; a session ended in the middle
+    of a mutual block; the mutator on a declaration whose neighbours filled the session.
+14. Section 7's two conditions still hold for a release verdict resting on K1 alone. What
+    this section adds to them is the list in point 5 with its reasons, to be proved or
+    refuted line by line.
+
+### 16.7 Order and targets
+
+a. 16.3 points 1 to 4, each measured alone on `init` and `mathlib` with K1 first. Target:
+   K1 with a session ended at every declaration at half of K0's processor time on `init`.
+b. Point 9, then point 5's first three rows, then "checked" with point 6. Target: slean's
+   4.38 branch on `init`, `std` and `Lean438` in processor time.
+c. Points 10 and 11. Target: its wall time on `mathlib` at 8 threads.
+d. Point 12 and 13 throughout, not at the end: every step is run in mode 2 on all the files
+   before it is kept.
+
+Not proposed: a budget on comparing arguments, proofs left uncompared, a proof reduced as a
+major premise, profile-guided builds (Rattle has none), huge pages (the library has no
+`madvise`; a gap for Rattle, in UPSTREAM.md's terms).

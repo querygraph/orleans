@@ -1178,6 +1178,18 @@ slean's 4.38 kernel takes 202 s for everything and Gruszka 157 s. Mode 3
 can't close that; K1 as the first kernel with values kept across
 declarations can, and that is the design change to review.
 
+**K1 first with a large budget, and the design for review, 2026-12-26.**
+K1 first at 4 M steps on `mathlib`: 238 s, 3,418 s of processor time. It
+accepts 792,932 values in 1,892 s, where 20 thousand steps accepted
+781,712 in 529 s, and loses 1,154 s on 353 it gives up. On `init`, 8
+threads: K0 27.5 s, K1 first 31.8 s, slean's 4.38 branch 9.4 s. So K1 is
+far faster than K0 on K0's worst and slower in the middle, and level on
+the ordinary declaration. DESIGN.md section 16 proposes what follows from
+it (K1 on the whole declaration, level substitutions in closures, lambdas
+against the expected type, then sessions across declarations and runs of
+neighbours a thread) and waits for the user's review with Astra. Nothing
+of it is built.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
