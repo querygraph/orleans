@@ -216,7 +216,7 @@ fn main() {
                 let name = forged(&store);
                 if name != 0xffff_ffff {
                     let lean = text(&info.lean);
-                    if lean.starts_with("4.36.") || lean.starts_with("4.37.") || lean.starts_with("4.38.") {
+                    if lean.starts_with("4.34.") || lean.starts_with("4.35.") || lean.starts_with("4.36.") || lean.starts_with("4.37.") || lean.starts_with("4.38.") {
                         println!("rejected: {} isn't Lean's own, and the kernel computes with it natively", name_of(&store, name));
                         std::process::exit(1);
                     }
@@ -264,7 +264,7 @@ fn main() {
             }
             match outcome {
                 Ok(Outcome::Accepted) if unknown_prelude != 0xffff_ffff => {
-                    println!("declined: {} isn't as in the Leans that Orleans knows (4.36 to 4.38); this file says Lean {}", name_of(&store, unknown_prelude), text(&info.lean));
+                    println!("declined: {} isn't as in the Leans that Orleans knows (4.34 to 4.38); this file says Lean {}", name_of(&store, unknown_prelude), text(&info.lean));
                     std::process::exit(2);
                 }
                 Ok(Outcome::Accepted) => println!("accepted"),

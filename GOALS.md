@@ -785,15 +785,31 @@ Arena's expected outcome is the test, not Lean's verdict, for that folder.
 each of 36 native names that a file declares, a fingerprint of its
 declaration and of all that its meaning rests on (types, and values of
 definitions; not proofs, opaque values, binder names or hints) has to be
-one of 66 taken from Lean's own library of 4.36, 4.37 and 4.38-rc2
+one of 78 taken from Lean's own library of 4.34 to 4.38 (seven releases; `tests/arena/pins.txt`)
 (`orleans pins FILE` prints them). Otherwise the file is rejected if it
-says Lean 4.36 to 4.38, and for another Lean it is declined unless the
+says Lean 4.34 to 4.38, and for another Lean it is declined unless the
 kernel rejects it anyway. The fingerprint is two 64-bit sums, not a
 cryptographic hash. With it: `tools/arena-expected.sh` (the Arena's own
 expected outcomes, in `tests/arena/expected.tsv`) says 505 tests, 0 wrong,
 4 without a verdict; Lean's library of both versions, cedar, `init` and
 `std` are accepted as before. `tools/arena.sh check` still compares with
 Lean and now differs on `bad-prelude/`, as it should.
+
+**The Arena's second run, and the large tests' Leans, 2026-12-26.** With the
+gate, the Arena's CI says 491 correct, 0 incorrect, 10 either, 4 declined
+(`corner-cases/level-index-out-of-order`, `corner-cases/sparse-name-index`,
+`perf/discarded-argument-chain`, `renovation/169_byteArrayNotString`). CI
+skips the large tests. Their Leans, from each project's `lean-toolchain`:
+`mathlib` and `cslib` 4.38.0-rc1, `cedar` 4.36.0, `con-leche` 4.37.0,
+`navier-stokes-euler` 4.34.0-rc2, `reachability` 4.34.1. So `Init` was
+exported by 4.38.0-rc1, 4.35.0, 4.34.1 and 4.34.0-rc2 too (`/work/pins` in
+the bench container; 4.34 has no `leanexport` in its release, so lean4export
+`v4.34.0-rc2` was built with it): rc1's fingerprints are rc2's, 4.35's are
+known ones, and 4.34 differs in 12 names (`Nat.gcd`, `Nat.mod`, `Nat.div`,
+the bit operations, `String`, `Char.ofNat`, `UInt8.ofNat`), now added: 78
+fingerprints of seven releases. Orleans accepts each of those `Init`s in
+about 4 s. Still not run here: the five large tests themselves, but for
+cedar.
 
 ### Next
 
