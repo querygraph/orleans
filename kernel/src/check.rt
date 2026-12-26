@@ -388,6 +388,8 @@ pub struct Checker {
     pub k1_types: Vec<Memo>,
     pub k1_vtypes: crate::value::Side,
     pub k1_cores: crate::value::Side,
+    /// For a definition by its number: 1 if it isn't a `casesOn` by its value, 2 if it is.
+    pub k1_cases: crate::value::Side,
     pub k1_full: crate::value::Side,
     pub k1_equal: Memo,
     pub k1_unequal: Memo,
@@ -453,6 +455,10 @@ fn two_memos() -> Vec<Memo> {
     v
 }
 
+/// How many terms a declaration makes before `whnf_core`'s table is for shared terms only.
+const CORE_TABLE_UNTIL: usize = 1 << 20;
+/// Whether `whnf` takes a `casesOn` at a constructor in one step.
+const CASES_DIRECT: bool = true;
 const INFER: usize = 0;
 const INFER_ONLY: usize = 1;
 const WHNF_CORE: usize = 2;
@@ -500,6 +506,7 @@ impl Checker {
             k1_types: two_memos(),
             k1_vtypes: crate::value::Side::new(),
             k1_cores: crate::value::Side::new(),
+            k1_cases: crate::value::Side::new(),
             k1_full: crate::value::Side::new(),
             k1_equal: Memo::new(),
             k1_unequal: Memo::new(),
@@ -1716,9 +1723,16 @@ impl Checker {
             return Ok(e);
         }
         self.down()?;
-        if let Some(r) = self.map_find(s, WHNF_CORE, e)? {
-            self.depth -= 1;
-            return Ok(r);
+        // In a declaration that has made very many terms, a long computation, the table
+        // answers one lookup in fifty and is too large for the caches: from there on only a
+        // term that can be come to by two ways is looked up and kept, as Lean keeps a result
+        // of substitution. `reachability`: 24 s to 19 s of processor time.
+        let kept = self.terms.made_count() < CORE_TABLE_UNTIL || self.terms.is_shared(s, e);
+        if kept {
+            if let Some(r) = self.map_find(s, WHNF_CORE, e)? {
+                self.depth -= 1;
+                return Ok(r);
+            }
         }
         let r = if t.kind == FVAR {
             // `whnf_fvar`: its result isn't put in the table.
@@ -1766,7 +1780,7 @@ impl Checker {
             let next = self.terms.instantiate1(s, &mut self.levels, t.c, t.b)?;
             self.whnf_core_cached(s, env, next, cheap_rec, cheap_proj, after)?
         };
-        if update && !cheap_rec && !cheap_proj {
+        if update && !cheap_rec && !cheap_proj && kept {
             self.map_add(s, WHNF_CORE, e, r);
         }
         self.depth -= 1;
@@ -2047,6 +2061,12 @@ impl Checker {
                 self.map_add(s, WHNF, e, v);
                 return Ok(v);
             }
+            if CASES_DIRECT {
+                if let Some(next) = self.cases_direct(s, env, t1)? {
+                    t = next;
+                    continue;
+                }
+            }
             match self.unfold_definition(s, env, t1)? {
                 Some(next) => t = next,
                 None => {
@@ -2055,6 +2075,92 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// A `casesOn` at a constructor's application, in `whnf`: the minor premise at the fields,
+    /// which is what unfolding it, the recursor's rule and the betas after them come to, with
+    /// none of the terms between made. Only for a type with no proofs, where Lean reads
+    /// nothing of the premise's type. `None` wherever the plain way is to decide.
+    fn cases_direct(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let mut args: Vec<u32> = Vec::new();
+        let f = self.look(s, self.args_of(s, e, &mut args));
+        if f.kind != CONST {
+            return Ok(None);
+        }
+        let Some(d) = self.is_delta(s, env, e) else { return Ok(None) };
+        if self.decl(s, d).kind != DeclKind::Def {
+            return Ok(None);
+        }
+        let shape = match self.k1_cases.get(d as u32) {
+            Some(known) => known,
+            None => {
+                let is = if self.k1_cases_shape(s, env, d) { 2 } else { 1 };
+                self.k1_cases.put(d as u32, is);
+                is
+            }
+        };
+        if shape != 2 {
+            return Ok(None);
+        }
+        let mut t = self.decl(s, d).value;
+        while self.look(s, t).kind == LAM {
+            t = self.look(s, t).b;
+        }
+        let rec_name = self.look(s, self.app_fn(s, t)).a;
+        let Some(rd) = self.find(s, env, rec_name) else { return Ok(None) };
+        let more = self.decl(s, rd).more as usize;
+        let p = self.word(s, more) as usize;
+        let x = self.word(s, more + 1) as usize;
+        let m = self.word(s, more + 3) as usize;
+        let major_at = p + 1 + x;
+        if args.len() < major_at + 1 + m {
+            return Ok(None);
+        }
+        let induct = self.major_induct(s, rd, p + 1 + m + x);
+        let Some(i) = self.find(s, env, induct) else { return Ok(None) };
+        if self.decl(s, i).kind != DeclKind::Induct {
+            return Ok(None);
+        }
+        if self.v438 && self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
+            return Ok(None);
+        }
+        let mut ty = self.decl(s, i).ty;
+        while self.look(s, ty).kind == PI {
+            ty = self.look(s, ty).b;
+        }
+        let sort = self.look(s, ty);
+        if sort.kind != SORT || !self.levels.is_not_zero(sort.a)? {
+            return Ok(None);
+        }
+        let mut major = self.whnf(s, env, args[major_at])?;
+        let kind = self.look(s, major).kind;
+        if kind == NAT || kind == BIGNAT {
+            major = self.nat_lit_to_constructor(s, major)?;
+        }
+        let mut major_args: Vec<u32> = Vec::new();
+        let major_fn = self.look(s, self.args_of(s, major, &mut major_args));
+        if major_fn.kind != CONST {
+            return Ok(None);
+        }
+        let rules = more + 5 + self.word(s, more + 4) as usize;
+        let mut found = NONE as usize;
+        let mut k = 0;
+        while k < m {
+            if self.word(s, rules + 1 + 3 * k) == major_fn.a {
+                found = k;
+                break;
+            }
+            k += 1;
+        }
+        if found == NONE as usize {
+            return Ok(None);
+        }
+        let fields = self.word(s, rules + 1 + 3 * found + 1) as usize;
+        if major_args.len() != p + fields {
+            return Ok(None);
+        }
+        let r = self.mk_app(s, args[major_at + 1 + found], &major_args[p..])?;
+        Ok(Some(self.mk_app(s, r, &args[major_at + 1 + m..])?))
     }
 
     /// `is_def_eq_binding`.

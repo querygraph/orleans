@@ -484,7 +484,7 @@ impl Terms {
 
     /// Whether a traversal can come to the term by two ways: Lean asks whether an object has
     /// more than one reference, which is no fewer terms. Only such a term's result is kept.
-    fn is_shared(&self, store: &Store, e: u32) -> bool {
+    pub fn is_shared(&self, store: &Store, e: u32) -> bool {
         let at = e as usize;
         if at >= self.base {
             self.parents[at - self.base] > 1

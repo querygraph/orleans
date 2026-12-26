@@ -879,6 +879,34 @@ takes the place of an old one, nothing cleared between declarations.
 `ORLEANS_K1_ANY` lets `only` try K1 on a file older than 4.38, in a build
 where `check_plain` lets it.
 
+**From Gruszka's evaluator, and K0's `whnf_core` table, 2026-12-26.** Read
+again for what makes a step cheap there (it shares values by content as K1
+does): the first thing made on an environment or a spine is kept beside it,
+so most lookups read no table; a `casesOn` at a constructor is one step;
+rules derived for hot definitions fuse several unfoldings. Taken so far:
+
+- *First child beside its parent* in K1 (`env_kid`, `env_arg`, `env_val`,
+  `spine_kid`, `spine_val`).
+- *A `casesOn` at a constructor in one step*, in K0's `whnf` and in K1: the
+  definition is known by its value, not its name (`k1_cases_shape`), and
+  the step gives the minor premise at the fields, which is what the
+  unfolding, the recursor's rule and the betas come to. Only for a type
+  declared in a sort that is never `Prop`.
+- *K0's `whnf_core` table for shared terms only* once a declaration has
+  made 2^20 terms. Counted: on `reachability` the table answered 0.3 M of
+  15.3 M lookups. Without it everywhere, `init` and Lean are 5% slower;
+  with it everywhere, `reachability` is 25% slower.
+
+On a quiet machine, 8 threads, wall time before and after: `reachability`
+16.4 s to **9.2 s** (1.6 GB to 1.0 GB), cedar 9.7 to 9.0 s,
+`Lean438.ndjson` 10.0 to 9.6 s, `init` 4.8 s both. K1 beside K0 on `init`,
+one thread, quiet: 65,354 of 67,867 accepted, K1 15.8 s to K0's 14.4 s on
+those (1.10; it was 1.55 to 1.8 under load before these), none that K0
+doesn't accept. On `grid_reachable._proof_1` K0 now takes 1.4 s and K1
+3.9 s; the others in the Arena take 0.2 to 1.6 s for all four proofs.
+Next from the same source: derived rules, and arguments a body never reads
+left unmade.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

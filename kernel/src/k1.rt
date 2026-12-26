@@ -32,6 +32,7 @@ use orleans_term::decl::{HAS_LARGE_ELIM, HAS_PROJECTIONS, K};
 use orleans_term::{DeclKind, Store};
 
 const NONE: u32 = 0xffff_ffff;
+const CASES_DIRECT: bool = true;
 
 /// How many steps K1 takes on one declaration before it leaves it to K0.
 const FUEL: u64 = 20_000;
@@ -784,6 +785,11 @@ impl Checker {
         if let Some(r) = self.k1_nat(s, env, v, c, depth)? {
             return Ok(Some(r));
         }
+        if CASES_DIRECT {
+            if let Some(r) = self.k1_cases_direct(s, env, v, c, depth)? {
+                return Ok(Some(r));
+            }
+        }
         let Some(body) = self.unfold_definition_core(s, env, c)? else { return Ok(None) };
         self.k1_why[48 + 4] += 1;
         if self.trace {
@@ -793,6 +799,186 @@ impl Checker {
         let f = self.values.eval(s, &self.terms, body, 0, depth + 1)?;
         let args = self.k1_args(v);
         Ok(Some(self.k1_apply(s, f, &args, depth)?))
+    }
+
+    /// Whether the definition `d` is a `casesOn` by its value, whatever its name: functions
+    /// of the parameters, a motive, the indices, the premise and a minor premise for each
+    /// constructor, over the recursor at the same parameters, indices and premise, with
+    /// each minor premise passed as it is or under the binders of the constructor's fields
+    /// and of the results for them, applied to the fields alone. Then the recursor's rule
+    /// gives the minor premise at the fields, and nothing else of the definition is read.
+    pub fn k1_cases_shape(&mut self, s: &Store, env: &Env, d: usize) -> bool {
+        let mut t = self.decl(s, d).value;
+        let mut n = 0_usize;
+        while self.look(s, t).kind == LAM {
+            t = self.look(s, t).b;
+            n += 1;
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.look(s, self.args_of(s, t, &mut args));
+        if head.kind != CONST {
+            return false;
+        }
+        let Some(rd) = self.find(s, env, head.a) else { return false };
+        let rec = self.decl(s, rd);
+        if rec.kind != DeclKind::Rec || rec.flags & K != 0 {
+            return false;
+        }
+        let more = rec.more as usize;
+        let p = self.word(s, more) as usize;
+        let x = self.word(s, more + 1) as usize;
+        let m = self.word(s, more + 3) as usize;
+        if self.word(s, more + 2) != 1 || n != p + 2 + x + m || args.len() != n {
+            return false;
+        }
+        let rules = more + 5 + self.word(s, more + 4) as usize;
+        if self.word(s, rules) as usize != m {
+            return false;
+        }
+        // The variable of the definition's binder `j`, seen from under `under` more binders.
+        let mut j = 0;
+        while j < p {
+            let a = self.look(s, args[j]);
+            if a.kind != BVAR || a.a as usize != n - 1 - j {
+                return false;
+            }
+            j += 1;
+        }
+        let mut i = 0;
+        while i < m {
+            let fields = self.word(s, rules + 1 + 3 * i + 1) as usize;
+            let mut a = args[p + 1 + i];
+            let mut under = 0_usize;
+            while self.look(s, a).kind == LAM {
+                a = self.look(s, a).b;
+                under += 1;
+            }
+            let mut inner: Vec<u32> = Vec::new();
+            let f = self.look(s, self.args_of(s, a, &mut inner));
+            if f.kind != BVAR || f.a as usize != m - 1 - i + under {
+                return false;
+            }
+            if under == 0 {
+                if inner.len() != 0 {
+                    return false;
+                }
+            } else {
+                if under < fields || inner.len() != fields {
+                    return false;
+                }
+                let mut k = 0;
+                while k < fields {
+                    let b = self.look(s, inner[k]);
+                    if b.kind != BVAR || b.a as usize != under - 1 - k {
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        j = 0;
+        while j <= x {
+            // The indices, then the premise: binders `p + 1 + j` of the definition.
+            let a = self.look(s, args[p + 1 + m + j]);
+            if a.kind != BVAR || a.a as usize != n - 1 - (p + 1 + j) {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    /// A `casesOn` at a constructor's application: the minor premise at the fields, with no
+    /// value made of the definition, of the motive or of the other minor premises.
+    /// (Gruszka's `cases_direct`.) `None` wherever the plain way is to decide.
+    #[inline(never)]
+    fn k1_cases_direct(&mut self, s: &Store, env: &Env, v: u32, c: u32, depth: u32) -> Result<Option<u32>, Stop> {
+        let ct = self.look(s, c);
+        let Some(d) = self.find(s, env, ct.a) else { return Ok(None) };
+        if self.decl(s, d).kind != DeclKind::Def {
+            return Ok(None);
+        }
+        let shape = match self.k1_cases.get(d as u32) {
+            Some(known) => known,
+            None => {
+                let is = if self.k1_cases_shape(s, env, d) { 2 } else { 1 };
+                self.k1_cases.put(d as u32, is);
+                is
+            }
+        };
+        if shape != 2 || self.terms.levels_of(s, ct.b).len() != self.param_count(s, d) {
+            return Ok(None);
+        }
+        // The recursor again, for its counts and rules.
+        let mut t = self.decl(s, d).value;
+        while self.look(s, t).kind == LAM {
+            t = self.look(s, t).b;
+        }
+        let rec_name = self.look(s, self.app_fn(s, t)).a;
+        let Some(rd) = self.find(s, env, rec_name) else { return Ok(None) };
+        let more = self.decl(s, rd).more as usize;
+        let p = self.word(s, more) as usize;
+        let x = self.word(s, more + 1) as usize;
+        let m = self.word(s, more + 3) as usize;
+        let major_at = p + 1 + x;
+        let args = self.k1_args(v);
+        if args.len() < major_at + 1 + m {
+            return Ok(None);
+        }
+        // Only for a type that has no proofs, and under Lean 4.38 one with large elimination.
+        let induct = self.major_induct(s, rd, p + 1 + m + x);
+        let Some(i) = self.find(s, env, induct) else { return Ok(None) };
+        if self.decl(s, i).kind != DeclKind::Induct {
+            return Ok(None);
+        }
+        if self.v438 && self.decl(s, i).flags & HAS_LARGE_ELIM == 0 {
+            return Ok(None);
+        }
+        let mut ty = self.decl(s, i).ty;
+        while self.look(s, ty).kind == PI {
+            ty = self.look(s, ty).b;
+        }
+        let sort = self.look(s, ty);
+        if sort.kind != SORT || !self.levels.is_not_zero(sort.a)? {
+            return Ok(None);
+        }
+        let major = self.values.force(s, &self.terms, args[major_at], depth + 1)?;
+        let mut major = self.k1_whnf(s, env, major, depth + 1)?;
+        let mv = self.values.look(major);
+        if mv.kind == V_TERM {
+            let kind = self.look(s, mv.a).kind;
+            if kind == NAT || kind == BIGNAT {
+                let ctor = self.nat_lit_to_constructor(s, mv.a)?;
+                major = self.values.eval(s, &self.terms, ctor, 0, depth + 1)?;
+            }
+        }
+        let Some(mc) = self.k1_head_const(s, major) else { return Ok(None) };
+        let ctor_name = self.look(s, mc).a;
+        let rules = more + 5 + self.word(s, more + 4) as usize;
+        let mut found = NONE as usize;
+        let mut k = 0;
+        while k < m {
+            if self.word(s, rules + 1 + 3 * k) == ctor_name {
+                found = k;
+                break;
+            }
+            k += 1;
+        }
+        if found == NONE as usize {
+            return Ok(None);
+        }
+        let fields = self.word(s, rules + 1 + 3 * found + 1) as usize;
+        let major_args = self.k1_args(major);
+        if major_args.len() != p + fields {
+            return Ok(None);
+        }
+        self.k1_why[48 + 4] += 1;
+        self.k1_why[48 + 6] += 1;
+        self.k1_step(depth)?;
+        let minor = self.values.force(s, &self.terms, args[major_at + 1 + found], depth + 1)?;
+        let r = self.k1_apply(s, minor, &major_args[p..], depth)?;
+        Ok(Some(self.k1_apply(s, r, &args[major_at + 1 + m..], depth)?))
     }
 
     /// Whether two values are equal by the rules K1 has. `false` is "not found equal".
