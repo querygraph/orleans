@@ -3,7 +3,7 @@
 #
 #   tools/oracle.sh install     Lean 4.37.0 into the bench container, once
 #   tools/oracle.sh record      write tests/oracle/expected.tsv from what Lean says now
-#   tools/oracle.sh check       compare what Lean says with expected.tsv, and show Orleans beside it
+#   tools/oracle.sh check       compare Lean with expected.tsv and Orleans with Lean; fails on a difference
 #
 # The oracle is `leanchecker --from-export` of Lean v4.37.0 (8ace68f13a4e), Linux x86-64, in the
 # container orleans-bench. expected.tsv has, for each case: the file's SHA-256, Lean's exit code,
@@ -52,11 +52,24 @@ record)
     cat "$cases/expected.tsv"
     ;;
 check)
+    # Fails if Lean no longer says what expected.tsv says, or if Orleans says anything else
+    # than Lean on a case that declines.tsv doesn't list as one it can't decide.
+    bad=0
     ask > /tmp/orleans-oracle.$$
-    cut -f1-5 /tmp/orleans-oracle.$$ | diff "$cases/expected.tsv" - && echo "Lean says what expected.tsv says."
+    cut -f1-5 /tmp/orleans-oracle.$$ | diff "$cases/expected.tsv" - && echo "Lean says what expected.tsv says." || bad=1
+    echo "Orleans: $(docker exec "$box" sh -c 'sha256sum /work/bin/orleans | cut -c1-16')"
     echo "case, Lean's exit code, stage, Orleans's exit code (0 accepts, 1 rejects, 2 can't say):"
     grep -v '^#' /tmp/orleans-oracle.$$ | cut -f1,3,4,6
-    rm -f /tmp/orleans-oracle.$$
+    grep -v '^#' /tmp/orleans-oracle.$$ | cut -f1,3,6 | while IFS="$(printf '\t')" read -r name lean ours; do
+        [ "$lean" = "$ours" ] && continue
+        [ "$ours" = 2 ] && grep -qx "$name" "$cases/declines.tsv" && continue
+        echo "DIFFERS: $name, Lean $lean, Orleans $ours"
+    done > /tmp/orleans-oracle.bad.$$
+    cat /tmp/orleans-oracle.bad.$$
+    [ -s /tmp/orleans-oracle.bad.$$ ] && bad=1
+    rm -f /tmp/orleans-oracle.$$ /tmp/orleans-oracle.bad.$$
+    [ $bad = 0 ] || { echo "The oracle check failed."; exit 1; }
+    echo "Orleans says what Lean says, but for the declines that are listed."
     ;;
 *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

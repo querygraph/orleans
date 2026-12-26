@@ -14,3 +14,10 @@ cut -f2,3,4 ../all.tsv | sort | uniq -c | sort -rn
 echo "against Lean: wrong accepts"; awk -F'\t' '$3==1 && $4==0 {print "  " $1}' ../all.tsv
 echo "against Lean: wrong rejects"; awk -F'\t' '$3==0 && $4==1 {print "  " $1}' ../all.tsv
 echo "no verdict"; awk -F'\t' '$4>1 {print "  " $1 "\t" $2 "\tLean " $3}' ../all.tsv
+# Every test has a row from the Arena, from Lean and from Orleans, or the comparison is void.
+want=$(cut -f1 ../expected.tsv | sort -u | wc -l); have=$(wc -l < ../all.tsv)
+if [ "$want" != "$have" ]; then echo "FAILED: $want tests, $have compared: a row is missing"; exit 1; fi
+if awk -F'\t' '($3==1 && $4==0) || ($3==0 && $4==1) || $4>2 && $4!=124 {found=1} END {exit !found}' ../all.tsv; then
+    echo "FAILED: a verdict that isn't Lean's, or a crash"; exit 1
+fi
+echo "No verdict differs from Lean's on $have tests."
