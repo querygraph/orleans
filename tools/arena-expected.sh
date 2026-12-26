@@ -1,0 +1,28 @@
+#!/bin/sh
+# Orleans, as the Arena runs it, against the Arena's own expected outcomes: tests/arena/expected.tsv,
+# taken from the Arena's run of Orleans on pull request 602 (accept, reject, either, or unknown where
+# Orleans declined). Lean's checker is no guide for bad-prelude/: it takes any prelude to be Lean's.
+# The tests are those `tools/arena.sh build` made in the bench container. Take the bench turn first.
+#
+#   tools/arena-expected.sh [BINARY-IN-CONTAINER]
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+bin=${1:-/work/bin/orleans}
+docker cp "$root/tests/arena/expected.tsv" orleans-bench:/tmp/arena-expected.tsv
+docker exec -i orleans-bench bash -s "$bin" <<'INNER'
+bin=$1; bad=0; n=0; none=0
+while IFS=$'\t' read -r name want; do
+  f=/work/arena/tests/$name.ndjson
+  [ -f "$f" ] || { echo "no file: $name"; bad=$((bad+1)); continue; }
+  timeout 120 "$bin" check "$f" 4 --lean=format >/dev/null 2>&1 && c=0 || c=$?
+  case $c in 0) got=accept;; 1) got=reject;; 2) got=decline;; 124) got=timeout;; *) got="crash($c)";; esac
+  n=$((n+1))
+  case $got in
+    decline|timeout) none=$((none+1)); echo "no verdict: $name ($got, the Arena expects $want)";;
+    crash*) bad=$((bad+1)); echo "CRASH: $name $got";;
+    *) if [ "$want" != either ] && [ "$want" != unknown ] && [ "$got" != "$want" ]; then bad=$((bad+1)); echo "WRONG: $name: $got, the Arena expects $want"; fi;;
+  esac
+done < /tmp/arena-expected.tsv
+echo "$n tests: $bad wrong, $none without a verdict"
+[ "$bad" = 0 ]
+INNER

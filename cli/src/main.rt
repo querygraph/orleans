@@ -4,6 +4,7 @@
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 
 use orleans_export::{Failure, What, read_file};
+use orleans_kernel::pins::{forged, native_names, prints};
 use orleans_kernel::{Outcome, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store};
 use std::env;
@@ -109,7 +110,7 @@ fn nat_max_size() -> Option<u64> {
 fn main() {
     let mut arguments = env::args().skip(1);
     let Some(command) = arguments.next() else { usage() };
-    if command != "stat" && command != "check" && command != "only" {
+    if command != "stat" && command != "check" && command != "only" && command != "pins" {
         usage();
     }
     let only = if command == "only" {
@@ -193,7 +194,37 @@ fn main() {
             }
             std::process::exit(3);
         }
+        Ok((store, info)) if command == "pins" => {
+            // The fingerprints of the native names in this file, as lines for `PINS`.
+            let names = native_names(&store);
+            let found = prints(&store);
+            let mut k = 0;
+            while k < found.len() {
+                let (declared, a, b) = found[k];
+                if declared {
+                    println!("    {}, {}, {}, // {}, Lean {}", k, a, b, name_of(&store, names[k]), text(&info.lean));
+                }
+                k += 1;
+            }
+        }
         Ok((mut store, info)) if command == "check" => {
+            // With `--lean=format`, a file whose `Nat.add` or `String` isn't Lean's own is not
+            // a file of Lean's: the kernel computes with those natively (kernel/src/pins.rt).
+            // Lean itself doesn't look, so `--lean=4.37` and `--lean=4.38` don't either.
+            let mut unknown_prelude = 0xffff_ffffu32;
+            if by_format {
+                let name = forged(&store);
+                if name != 0xffff_ffff {
+                    let lean = text(&info.lean);
+                    if lean.starts_with("4.36.") || lean.starts_with("4.37.") || lean.starts_with("4.38.") {
+                        println!("rejected: {} isn't Lean's own, and the kernel computes with it natively", name_of(&store, name));
+                        std::process::exit(1);
+                    }
+                    // Another Lean's library may differ honestly: the kernel may still reject
+                    // the file, and otherwise Orleans declines it, below.
+                    unknown_prelude = name;
+                }
+            }
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
             // ORLEANS_K1: the experimental kernel. "1" takes its answers, "2" runs it beside K0.
             // Either way what the run says is an experiment's, never the file's verdict.
@@ -232,6 +263,10 @@ fn main() {
                 std::process::exit(3);
             }
             match outcome {
+                Ok(Outcome::Accepted) if unknown_prelude != 0xffff_ffff => {
+                    println!("declined: {} isn't as in the Leans that Orleans knows (4.36 to 4.38); this file says Lean {}", name_of(&store, unknown_prelude), text(&info.lean));
+                    std::process::exit(2);
+                }
                 Ok(Outcome::Accepted) => println!("accepted"),
                 Ok(Outcome::Rejected(decl, why)) => {
                     println!("rejected: {} (declaration {} of the file), reason {}", name_of(&store, store.decls[decl].name), decl, why);

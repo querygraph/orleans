@@ -770,6 +770,31 @@ submitting: `lka.py` itself, and `mathlib` by 4.38, `cslib`, `con-leche`,
 `navier-stokes-euler`, `reachability`. To bump the entry: change `rev` and
 `version` in the yaml on the branch `orleans` of the fork.
 
+**The Arena's first run of Orleans, and the prelude gate, 2026-12-26.** The
+Arena's CI built Orleans from the public repository and ran the 505 small
+tests: 470 right, 21 wrong, 10 either, 4 declined. All 21 were in
+`bad-prelude/`: files that define `Nat.mul` as zero, `Nat` as an axiom, a
+`String` that isn't Lean's, and prove `False` from the kernel's native
+arithmetic. Lean accepts them (its checker takes the prelude to be Lean's,
+and the Arena's official checker skips the folder), so Orleans did, and
+every check here compared with Lean and could not see it. The lesson: the
+Arena's expected outcome is the test, not Lean's verdict, for that folder.
+
+`kernel/src/pins.rt` is the check Lean leaves out, on only with
+`--lean=format` (`--lean=4.37` and `--lean=4.38` stay Lean's verdict). For
+each of 36 native names that a file declares, a fingerprint of its
+declaration and of all that its meaning rests on (types, and values of
+definitions; not proofs, opaque values, binder names or hints) has to be
+one of 66 taken from Lean's own library of 4.36, 4.37 and 4.38-rc2
+(`orleans pins FILE` prints them). Otherwise the file is rejected if it
+says Lean 4.36 to 4.38, and for another Lean it is declined unless the
+kernel rejects it anyway. The fingerprint is two 64-bit sums, not a
+cryptographic hash. With it: `tools/arena-expected.sh` (the Arena's own
+expected outcomes, in `tests/arena/expected.tsv`) says 505 tests, 0 wrong,
+4 without a verdict; Lean's library of both versions, cedar, `init` and
+`std` are accepted as before. `tools/arena.sh check` still compares with
+Lean and now differs on `bad-prelude/`, as it should.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

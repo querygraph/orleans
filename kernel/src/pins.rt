@@ -1,0 +1,469 @@
+//! Whether the declarations that the kernel computes with natively are Lean's.
+//!
+//! Lean's kernel adds, multiplies and compares number literals with its own arithmetic, and
+//! reads literals of strings and byte arrays, without looking at how the file defines `Nat.add`
+//! or `String`: it takes the file's prelude to be Lean's. A file that defines `Nat.mul` as zero
+//! is then a proof of `False` that Lean accepts. This module is not a port of anything in Lean:
+//! it is the check Lean leaves out, and the program runs it only when asked (`--lean=format`).
+//!
+//! For each such name that the file declares, a fingerprint is taken of everything its meaning
+//! rests on: its declaration, and every declaration reached from it through types and through
+//! the values of definitions. A theorem's proof and an opaque constant's value aren't followed,
+//! since the kernel never unfolds them, and a recursor's rules aren't, since `inductive`
+//! generates them again. Names of binders, hints and metadata around declarations aren't part
+//! of it. The fingerprint has to be one of those taken from Lean's own library (`PINS`).
+//!
+//! A fingerprint is two 64-bit sums of mixed words under two seeds. It isn't a cryptographic
+//! hash: it stops what the Arena's tests forge, and somebody who searches for a collision on
+//! purpose could find one.
+
+use orleans_term::decl::{PARTIAL, UNSAFE};
+use orleans_term::{DeclKind, Store};
+use crate::check::find_name;
+
+const NONE: u32 = 0xffff_ffff;
+
+const SEED_A: u64 = 0x243f_6a88_85a3_08d3;
+const SEED_B: u64 = 0x1319_8a2e_0370_7344;
+
+fn mix(a: u64, b: u64) -> u64 {
+    let mut x = (a.rotate_left(23) ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 32)
+}
+
+fn mix_bytes(start: u64, bytes: &[u8]) -> u64 {
+    let mut h = mix(start, bytes.len() as u64);
+    let mut k = 0;
+    while k < bytes.len() {
+        h = mix(h, bytes[k] as u64);
+        k += 1;
+    }
+    h
+}
+
+/// The names the kernel treats natively, in the order of `PINS`'s first column.
+pub fn native_names(store: &Store) -> Vec<u32> {
+    let mut names: Vec<u32> = Vec::new();
+    names.push(find_name(store, &[b"Nat"]));
+    names.push(find_name(store, &[b"Nat", b"zero"]));
+    names.push(find_name(store, &[b"Nat", b"succ"]));
+    names.push(find_name(store, &[b"Nat", b"add"]));
+    names.push(find_name(store, &[b"Nat", b"sub"]));
+    names.push(find_name(store, &[b"Nat", b"mul"]));
+    names.push(find_name(store, &[b"Nat", b"pow"]));
+    names.push(find_name(store, &[b"Nat", b"gcd"]));
+    names.push(find_name(store, &[b"Nat", b"mod"]));
+    names.push(find_name(store, &[b"Nat", b"div"]));
+    names.push(find_name(store, &[b"Nat", b"beq"]));
+    names.push(find_name(store, &[b"Nat", b"ble"]));
+    names.push(find_name(store, &[b"Nat", b"land"]));
+    names.push(find_name(store, &[b"Nat", b"lor"]));
+    names.push(find_name(store, &[b"Nat", b"xor"]));
+    names.push(find_name(store, &[b"Nat", b"shiftLeft"]));
+    names.push(find_name(store, &[b"Nat", b"shiftRight"]));
+    names.push(find_name(store, &[b"Bool"]));
+    names.push(find_name(store, &[b"Bool", b"true"]));
+    names.push(find_name(store, &[b"Bool", b"false"]));
+    names.push(find_name(store, &[b"String"]));
+    names.push(find_name(store, &[b"String", b"ofList"]));
+    names.push(find_name(store, &[b"String", b"mk"]));
+    names.push(find_name(store, &[b"Char"]));
+    names.push(find_name(store, &[b"Char", b"ofNat"]));
+    names.push(find_name(store, &[b"List"]));
+    names.push(find_name(store, &[b"List", b"nil"]));
+    names.push(find_name(store, &[b"List", b"cons"]));
+    names.push(find_name(store, &[b"ByteArray"]));
+    names.push(find_name(store, &[b"ByteArray", b"size"]));
+    names.push(find_name(store, &[b"ByteArray", b"getAsNat!"]));
+    names.push(find_name(store, &[b"UInt8"]));
+    names.push(find_name(store, &[b"UInt8", b"ofNat"]));
+    names.push(find_name(store, &[b"Array"]));
+    names.push(find_name(store, &[b"Array", b"mk"]));
+    names.push(find_name(store, &[b"eagerReduce"]));
+    names
+}
+
+/// Fingerprints under one seed. Hashes of names, levels and terms are filled in the order of
+/// their ids, since an operand is made before what holds it; one that isn't counts as nothing.
+#[derive(Drop)]
+struct Prints {
+    seed: u64,
+    names: Vec<u64>,
+    levels: Vec<u64>,
+    terms: Vec<u64>,
+    /// For each name and each term, the last closure that reached it.
+    name_seen: Vec<u32>,
+    term_seen: Vec<u32>,
+    round: u32,
+}
+
+impl Prints {
+    fn new(store: &Store, seed: u64) -> Prints {
+        let mut names: Vec<u64> = Vec::new();
+        let mut k = 0;
+        while k < store.names.nodes.len() {
+            let h = if k == 0 {
+                mix(seed, 1)
+            } else {
+                let node = store.names.nodes[k];
+                let pre = if (node.pre as usize) < k { names[node.pre as usize] } else { 0 };
+                if node.is_number() {
+                    mix(mix(pre, 2), node.number())
+                } else {
+                    let (start, end) = node.text();
+                    mix_bytes(mix(pre, 3), &store.text[start..end])
+                }
+            };
+            names.push(h);
+            k += 1;
+        }
+        let mut levels: Vec<u64> = Vec::new();
+        let mut k = 0;
+        while k < store.levels.len() {
+            let node = store.levels[k];
+            let a = node.a as usize;
+            let b = node.b as usize;
+            let tag = mix(seed, 16 + node.kind as u64);
+            let h = if node.kind == 0 {
+                tag
+            } else if node.kind == 1 {
+                mix(tag, if a < k { levels[a] } else { 0 })
+            } else if node.kind == 4 {
+                mix(tag, if a < names.len() { names[a] } else { 0 })
+            } else {
+                mix(mix(tag, if a < k { levels[a] } else { 0 }), if b < k { levels[b] } else { 0 })
+            };
+            levels.push(h);
+            k += 1;
+        }
+        Prints {
+            seed,
+            names,
+            levels,
+            terms: Vec::new(),
+            name_seen: Vec::zeroed(store.names.nodes.len()),
+            term_seen: Vec::zeroed(store.nodes.len()),
+            round: 0,
+        }
+    }
+
+    fn name(&self, id: u32) -> u64 {
+        if (id as usize) < self.names.len() { self.names[id as usize] } else { 0 }
+    }
+
+    /// The hash of a term, after filling those before it.
+    fn term(&mut self, store: &Store, id: u32) -> u64 {
+        let want = id as usize;
+        if want >= store.nodes.len() {
+            return 0;
+        }
+        while self.terms.len() <= want {
+            let k = self.terms.len();
+            let node = store.nodes[k];
+            let kind = node.head & 15;
+            let tag = mix(self.seed, 32 + kind as u64);
+            let a = node.a as usize;
+            let b = node.b as usize;
+            let c = node.c as usize;
+            let ta = if a < k { self.terms[a] } else { 0 };
+            let tb = if b < k { self.terms[b] } else { 0 };
+            let tc = if c < k { self.terms[c] } else { 0 };
+            let h = if kind == 0 {
+                mix(tag, node.a as u64)
+            } else if kind == 1 {
+                mix(tag, if a < self.levels.len() { self.levels[a] } else { 0 })
+            } else if kind == 2 {
+                let mut h = mix(tag, self.name(node.a));
+                if b < store.lists.len() {
+                    let n = store.lists[b] as usize;
+                    h = mix(h, n as u64);
+                    let mut i = 0;
+                    while i < n && b + 1 + i < store.lists.len() {
+                        let level = store.lists[b + 1 + i] as usize;
+                        h = mix(h, if level < self.levels.len() { self.levels[level] } else { 0 });
+                        i += 1;
+                    }
+                }
+                h
+            } else if kind == 3 || kind == 4 || kind == 5 {
+                mix(mix(tag, ta), tb)
+            } else if kind == 6 {
+                mix(mix(mix(tag, ta), tb), tc)
+            } else if kind == 7 {
+                mix(mix(mix(tag, self.name(node.a)), node.b as u64), tc)
+            } else if kind == 8 {
+                mix(mix(tag, node.a as u64), node.b as u64)
+            } else if kind == 11 {
+                mix(tag, ta)
+            } else {
+                // A large number, a string, a byte array: its bytes.
+                if a <= store.text.len() && b <= store.text.len() - a {
+                    mix_bytes(tag, &store.text[a..a + b])
+                } else {
+                    tag
+                }
+            };
+            self.terms.push(h);
+        }
+        self.terms[want]
+    }
+
+    /// What one declaration says, with every constant in it by name.
+    fn declaration(&mut self, store: &Store, at: usize) -> u64 {
+        let d = store.decls[at];
+        let kind: u64 = match d.kind {
+            DeclKind::Axiom => 1,
+            DeclKind::Def => 2,
+            DeclKind::Thm => 3,
+            DeclKind::Opaque => 4,
+            DeclKind::Quot => 5,
+            DeclKind::Induct => 6,
+            DeclKind::Ctor => 7,
+            DeclKind::Rec => 8,
+        };
+        let mut h = mix(mix(self.seed, 64 + kind), self.name(d.name));
+        h = mix(h, (d.flags & (UNSAFE | PARTIAL)) as u64);
+        let p = d.params as usize;
+        let n = store.lists[p] as usize;
+        h = mix(h, n as u64);
+        let mut i = 0;
+        while i < n {
+            h = mix(h, self.name(store.lists[p + 1 + i]));
+            i += 1;
+        }
+        h = mix(h, self.term(store, d.ty));
+        let m = d.more as usize;
+        if d.kind == DeclKind::Def {
+            h = mix(h, self.term(store, d.value));
+        } else if d.kind == DeclKind::Quot {
+            h = mix(h, d.hint as u64);
+        } else if d.kind == DeclKind::Induct {
+            h = mix(h, store.lists[m] as u64);
+            h = mix(h, store.lists[m + 1] as u64);
+            h = mix(h, store.lists[m + 2] as u64);
+            let mut at = m + 3;
+            let mut lists = 0;
+            while lists < 2 {
+                let n = store.lists[at] as usize;
+                h = mix(h, n as u64);
+                let mut i = 0;
+                while i < n {
+                    h = mix(h, self.name(store.lists[at + 1 + i]));
+                    i += 1;
+                }
+                at += 1 + n;
+                lists += 1;
+            }
+        } else if d.kind == DeclKind::Ctor {
+            h = mix(h, self.name(store.lists[m]));
+            h = mix(h, store.lists[m + 1] as u64);
+            h = mix(h, store.lists[m + 2] as u64);
+            h = mix(h, store.lists[m + 3] as u64);
+        } else if d.kind == DeclKind::Rec {
+            h = mix(h, store.lists[m] as u64);
+            h = mix(h, store.lists[m + 1] as u64);
+            h = mix(h, store.lists[m + 2] as u64);
+            h = mix(h, store.lists[m + 3] as u64);
+        }
+        h
+    }
+
+    fn reach(&mut self, name: u32, work: &mut Vec<u32>) {
+        let at = name as usize;
+        if at < self.name_seen.len() && self.name_seen[at] != self.round {
+            self.name_seen[at] = self.round;
+            work.push(name);
+        }
+    }
+
+    /// The names of the constants and structures in a term.
+    fn constants(&mut self, store: &Store, term: u32, work: &mut Vec<u32>) {
+        let mut stack: Vec<u32> = Vec::new();
+        stack.push(term);
+        while let Some(t) = stack.pop() {
+            let at = t as usize;
+            if at >= store.nodes.len() || self.term_seen[at] == self.round {
+                continue;
+            }
+            self.term_seen[at] = self.round;
+            let node = store.nodes[at];
+            let kind = node.head & 15;
+            if kind == 2 {
+                self.reach(node.a, work);
+            } else if kind == 3 || kind == 4 || kind == 5 {
+                stack.push(node.a);
+                stack.push(node.b);
+            } else if kind == 6 {
+                stack.push(node.a);
+                stack.push(node.b);
+                stack.push(node.c);
+            } else if kind == 7 {
+                self.reach(node.a, work);
+                stack.push(node.c);
+            } else if kind == 11 {
+                stack.push(node.a);
+            }
+        }
+    }
+
+    /// The fingerprint of a name: the sum over every declaration its meaning rests on.
+    fn print(&mut self, store: &Store, name: u32) -> u64 {
+        self.round += 1;
+        let mut work: Vec<u32> = Vec::new();
+        self.reach(name, &mut work);
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        while let Some(n) = work.pop() {
+            count += 1;
+            let slot = store.decl_of[n as usize];
+            if slot == 0 {
+                // A name with no declaration: Lean rejects the file where it is used.
+                sum = sum.wrapping_add(mix(mix(self.seed, 99), self.name(n)));
+                continue;
+            }
+            let at = (slot - 1) as usize;
+            sum = sum.wrapping_add(self.declaration(store, at));
+            let d = store.decls[at];
+            self.constants(store, d.ty, &mut work);
+            let m = d.more as usize;
+            if d.kind == DeclKind::Def {
+                self.constants(store, d.value, &mut work);
+            } else if d.kind == DeclKind::Induct {
+                let mut at = m + 3;
+                let mut lists = 0;
+                while lists < 2 {
+                    let n = store.lists[at] as usize;
+                    let mut i = 0;
+                    while i < n {
+                        self.reach(store.lists[at + 1 + i], &mut work);
+                        i += 1;
+                    }
+                    at += 1 + n;
+                    lists += 1;
+                }
+            } else if d.kind == DeclKind::Ctor {
+                self.reach(store.lists[m], &mut work);
+            }
+        }
+        mix(sum, count)
+    }
+}
+
+/// For each native name, in `native_names`' order: whether the file declares it, and its two
+/// fingerprints.
+pub fn prints(store: &Store) -> Vec<(bool, u64, u64)> {
+    let names = native_names(store);
+    let mut a = Prints::new(store, SEED_A);
+    let mut b = Prints::new(store, SEED_B);
+    let mut out: Vec<(bool, u64, u64)> = Vec::new();
+    let mut k = 0;
+    while k < names.len() {
+        let name = names[k];
+        if name == NONE || store.decl_of[name as usize] == 0 {
+            out.push((false, 0, 0));
+        } else {
+            out.push((true, a.print(store, name), b.print(store, name)));
+        }
+        k += 1;
+    }
+    out
+}
+
+/// The first native name that the file declares otherwise than Lean's library does, or `NONE`.
+pub fn forged(store: &Store) -> u32 {
+    let names = native_names(store);
+    let found = prints(store);
+    let mut k = 0;
+    while k < found.len() {
+        let (declared, a, b) = found[k];
+        if declared {
+            let mut known = false;
+            let mut p = 0;
+            while p + 3 <= PINS.len() {
+                if PINS[p] == k as u64 && PINS[p + 1] == a && PINS[p + 2] == b {
+                    known = true;
+                    break;
+                }
+                p += 3;
+            }
+            if !known {
+                return names[k];
+            }
+        }
+        k += 1;
+    }
+    NONE
+}
+
+/// Triples: a name's place in `native_names`, and its two fingerprints in one of Lean's own
+/// libraries. Written by `orleans pins FILE`; `tools/pins.sh` says from which files.
+const PINS: [u64; 198] = [
+    0, 7296185793385977140, 13097407003404075300, // Nat: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    1, 7296185793385977140, 13097407003404075300, // Nat.zero: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    2, 7296185793385977140, 13097407003404075300, // Nat.succ: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    3, 3516831157187701056, 10997803555941805002, // Nat.add: Lean 4.36.0, 4.37.0
+    3, 7605774777407477815, 18306271799676004608, // Nat.add: Lean 4.38.0-rc2
+    4, 12088065969980404613, 4538919686242119915, // Nat.sub: Lean 4.36.0, 4.37.0
+    4, 14607718095517095865, 2544197490155813452, // Nat.sub: Lean 4.38.0-rc2
+    5, 5050957046696135113, 1352072201942736550, // Nat.mul: Lean 4.36.0, 4.37.0
+    5, 14165556002923059273, 2454075545837645820, // Nat.mul: Lean 4.38.0-rc2
+    6, 2858358270980021491, 11030881721504656271, // Nat.pow: Lean 4.36.0, 4.37.0
+    6, 14558598398806037566, 16650577213169824072, // Nat.pow: Lean 4.38.0-rc2
+    7, 273182033910888336, 13592681838896198799, // Nat.gcd: Lean 4.38.0-rc2
+    7, 1623036900479707619, 2611511981768591033, // Nat.gcd: Lean 4.37.0
+    7, 9074307092384559768, 6515647650851273057, // Nat.gcd: Lean 4.36.0
+    8, 11660897242427309676, 10087907021310033265, // Nat.mod: Lean 4.36.0, 4.37.0
+    8, 14456124534497818161, 1805307902264061904, // Nat.mod: Lean 4.38.0-rc2
+    9, 2318009265120440748, 2242742047621990656, // Nat.div: Lean 4.36.0, 4.37.0
+    9, 18416617155644381917, 12106986130918783080, // Nat.div: Lean 4.38.0-rc2
+    10, 6200866897436931761, 8640078219198345953, // Nat.beq: Lean 4.38.0-rc2
+    10, 16641870501299098156, 14112937909357100601, // Nat.beq: Lean 4.36.0, 4.37.0
+    11, 8274768507608542135, 15747090355574386362, // Nat.ble: Lean 4.38.0-rc2
+    11, 9187858205875015614, 2883543737441100142, // Nat.ble: Lean 4.36.0, 4.37.0
+    12, 452893282227038216, 11070242000408681450, // Nat.land: Lean 4.37.0
+    12, 11677119129329342641, 5007614661237636823, // Nat.land: Lean 4.38.0-rc2
+    12, 11874734036297284004, 6259050721090344449, // Nat.land: Lean 4.36.0
+    13, 3631168352102856826, 1871123912855372901, // Nat.lor: Lean 4.37.0
+    13, 9548288024804298898, 4076700369853001573, // Nat.lor: Lean 4.38.0-rc2
+    13, 11216332608843012067, 4480635626131070947, // Nat.lor: Lean 4.36.0
+    14, 868380367718484911, 3447633075048546529, // Nat.xor: Lean 4.37.0
+    14, 5760117844896679416, 14950336083364278752, // Nat.xor: Lean 4.38.0-rc2
+    14, 7482077361290366569, 13838522448837699488, // Nat.xor: Lean 4.36.0
+    15, 11524306664922908216, 1814421703338460011, // Nat.shiftLeft: Lean 4.36.0, 4.37.0
+    15, 13149879751790586005, 4798555050491577104, // Nat.shiftLeft: Lean 4.38.0-rc2
+    16, 5530036008480269672, 16546620045990624958, // Nat.shiftRight: Lean 4.36.0, 4.37.0
+    16, 13985408062270794249, 5996629589677923915, // Nat.shiftRight: Lean 4.38.0-rc2
+    17, 12741798008355358099, 5406702879693301633, // Bool: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    18, 12741798008355358099, 5406702879693301633, // Bool.true: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    19, 12741798008355358099, 5406702879693301633, // Bool.false: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    20, 3044444440294314599, 10649790786713553358, // String: Lean 4.36.0
+    20, 5487566614610914118, 17856618561643896942, // String: Lean 4.38.0-rc2
+    20, 18043939483936456673, 13754169367434583997, // String: Lean 4.37.0
+    21, 4542307925318961115, 4764596290363676688, // String.ofList: Lean 4.38.0-rc2
+    21, 8263496315266951419, 3066822757927448789, // String.ofList: Lean 4.36.0
+    21, 17039914139217713750, 16458565529803449085, // String.ofList: Lean 4.37.0
+    22, 1342799634196934027, 2951345489407841646, // String.mk: Lean 4.38.0-rc2
+    22, 6753021695209057871, 4985560081549551699, // String.mk: Lean 4.37.0
+    22, 15023136850050181865, 3338956622958326888, // String.mk: Lean 4.36.0
+    23, 5756898091077687605, 11937401442011111396, // Char: Lean 4.36.0, 4.37.0
+    23, 8233868696662684562, 16806784778669016802, // Char: Lean 4.38.0-rc2
+    24, 12861778193589907487, 9948576569694677538, // Char.ofNat: Lean 4.38.0-rc2
+    24, 14514387984700278204, 18001121860494080682, // Char.ofNat: Lean 4.36.0, 4.37.0
+    25, 13520942746203696118, 5767460285476365066, // List: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    26, 13520942746203696118, 5767460285476365066, // List.nil: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    27, 13520942746203696118, 5767460285476365066, // List.cons: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    28, 9579178670991144144, 18367124499150200215, // ByteArray: Lean 4.36.0, 4.37.0
+    28, 16450100106861725957, 9597702951983137992, // ByteArray: Lean 4.38.0-rc2
+    29, 6928729227021988375, 11908683096615088828, // ByteArray.size: Lean 4.38.0-rc2
+    29, 12705165717538662205, 4878045999947032427, // ByteArray.size: Lean 4.36.0, 4.37.0
+    30, 2297251903276659812, 7915361701645500539, // ByteArray.getAsNat!: Lean 4.38.0-rc2
+    31, 6204542836416841566, 28141227253299186, // UInt8: Lean 4.38.0-rc2
+    31, 14827527129107421755, 5582081419878229179, // UInt8: Lean 4.36.0, 4.37.0
+    32, 16828204444499852896, 16148970114013436483, // UInt8.ofNat: Lean 4.36.0, 4.37.0
+    32, 18257478571425107378, 15103830577798213042, // UInt8.ofNat: Lean 4.38.0-rc2
+    33, 17152243408831058117, 14259755724404856570, // Array: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    34, 17152243408831058117, 14259755724404856570, // Array.mk: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+    35, 6353712453551376004, 10526414362842326164, // eagerReduce: Lean 4.36.0, 4.37.0, 4.38.0-rc2
+];

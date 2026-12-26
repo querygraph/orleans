@@ -44,6 +44,8 @@ Rattle.
   executable. `rat test` runs the tests in rat's container.
 - `tools/arena.sh sync|build|lean|check` builds the Lean Kernel Arena's tests in the container
   with Lean 4.38.0-rc2, asks Lean about each, and compares Orleans with both.
+- `tools/arena-expected.sh` runs Orleans as the Arena does against the Arena's own expected
+  outcomes (`tests/arena/expected.tsv`): the check that counts for `bad-prelude/`, where Lean is no guide.
 - `tools/bench.sh sync` builds slean and Gruszka in the container
   `orleans-bench`; `tools/bench.sh read` builds Orleans, copies it there and
   times all three on `/work/exports/Lean.ndjson`.

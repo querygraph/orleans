@@ -21,8 +21,12 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
   module follows.
 - Declarations are checked in parallel, each from an empty state, so the verdict
   doesn't depend on the number of threads.
-- Recursors must be those that Lean generates, and definitions that the kernel
-  computes with natively must be Lean's.
+- Recursors must be those that Lean generates.
+- With `--lean=format`, the declarations that the kernel computes with natively
+  (`Nat.add`, `String` and the like) must be those of Lean's own library, by a
+  fingerprint of each and of what it rests on. Lean itself doesn't check this,
+  so `--lean=4.37` and `--lean=4.38` don't either. The fingerprint is not a
+  cryptographic hash.
 - `nat/` is the big-number arithmetic. Rattle proves that it has no overflow and
   no index out of bounds; the rest of the program is not proved yet.
 
