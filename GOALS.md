@@ -431,8 +431,28 @@ Measured against Lean 4.38.0-rc2 in `orleans-bench`:
   literals. Lean's kernel accepts them and the Arena's entry for it declines
   the group. Orleans follows Lean and accepts; to score there it has to
   check the prelude's definitions before it trusts a literal. Open.
-- Slow there: `perf/unit-like-eta-fail` 77 s and `bugs/bvar-index-overflow`
-  31 s on one thread.
+- Against Lean's own time there, one after the other on a loaded machine,
+  Orleans is ahead on most of the `perf` tests (`proj-applied-struct` 5.4 s
+  to Lean's 39 s, `unfold-before-literal` 5.6 s to 25 s) and was far behind
+  on four, each for one cause:
+  - `is_def_eq` added a pair to the set of equal pairs each time it held,
+    the pair (Nat, Nat) 65,535 times in a chain of `let`s, and the set looks
+    past every copy: `bugs/bvar-index-overflow` 26.6 s to 0.19 s (Lean
+    0.53 s), `perf/unit-like-eta-fail` 48 s to 0.63 s (Lean 1.5 s).
+  - Numbers: products a limb at a time and division a bit at a time. Now
+    Karatsuba above 40 limbs, 64 bits a step below (`carrying_mul_add`),
+    Knuth's division, results of the right size at once, operands read where
+    they are, and numbers below 2^64 without limbs: `bugs/nat-pow-size`
+    18.8 s to 0.06 s (Lean 0.11 s), `perf/gf3-matrix-product` 15.4 s to
+    6.8 s (Lean 4.3 s; a third of what is left is hashing and copying
+    megabyte literals).
+- The Arena's library tests (`tools/arena.sh libs` builds `init-prelude`,
+  `init` 397 MB and `std` 699 MB with Lean 4.38.0-rc2), all accepted. On 16
+  threads, alternately with Gruszka: `init` 3.9 s to Gruszka's 1.2 s, `std`
+  6.5 s to 2.1 s; Lean's checker takes 75 s on `init`; slean refuses the
+  4.38 flags. On `init`: 33.1 s on 1 thread, 16.9 on 2, 5.5 on 8, 3.9 on 16
+  (40 s of processor time), so the threads scale and the kernel itself is
+  the gap: `walk` 28%, `look` 12%, `map_find` 8%, `equal_at` 7%, `make` 7%.
 - The 4.37 pair is as it was: `Lean.ndjson` accepted, 17 of 19 oracle cases,
   no wrong verdict on the 553 crafted files of format 3.1.
 

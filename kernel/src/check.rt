@@ -1777,9 +1777,63 @@ impl Checker {
         if op == NONE as usize {
             return Ok(None);
         }
-        let Some(x) = self.nat_arg(s, env, f.b)? else { return Ok(None) };
-        let Some(y) = self.nat_arg(s, env, t.b)? else { return Ok(None) };
-        // The order of `NAT_OPS`.
+        let xw = self.whnf(s, env, f.b)?;
+        if !self.is_nat_lit_ext(s, xw) {
+            return Ok(None);
+        }
+        let yw = self.whnf(s, env, t.b)?;
+        if !self.is_nat_lit_ext(s, yw) {
+            return Ok(None);
+        }
+        // Two numbers below 2^64, which nearly all are, without their limbs. The order is that
+        // of `NAT_OPS`.
+        let xt = self.look(s, xw);
+        let yt = self.look(s, yw);
+        if xt.kind != BIGNAT && yt.kind != BIGNAT {
+            let a = if xt.kind == NAT { ((xt.b as u64) << 32) | xt.a as u64 } else { 0 };
+            let b = if yt.kind == NAT { ((yt.b as u64) << 32) | yt.a as u64 } else { 0 };
+            if op == 7 || op == 8 {
+                let holds = if op == 7 { a == b } else { a <= b };
+                let name = if holds { self.known.bool_true } else { self.known.bool_false };
+                return Ok(Some(self.const0(s, name)?));
+            }
+            let small = if op == 0 {
+                a.checked_add(b)
+            } else if op == 1 {
+                Some(if a > b { a - b } else { 0 })
+            } else if op == 2 {
+                a.checked_mul(b)
+            } else if op == 5 {
+                Some(if b == 0 { a } else { a % b })
+            } else if op == 6 {
+                Some(if b == 0 { 0 } else { a / b })
+            } else if op == 9 {
+                Some(a & b)
+            } else if op == 10 {
+                Some(a | b)
+            } else if op == 11 {
+                Some(a ^ b)
+            } else if op == 12 {
+                if a == 0 {
+                    Some(0)
+                } else if b < 64 && (a >> (63 - b)) >> 1 == 0 {
+                    Some(a << b)
+                } else {
+                    None
+                }
+            } else if op == 13 {
+                Some(if b < 64 { a >> b } else { 0 })
+            } else {
+                None
+            };
+            if let Some(value) = small {
+                return Ok(Some(self.terms.nat(s, &self.levels, value)?));
+            }
+        }
+        let mut small_x = [0u32; 2];
+        let mut small_y = [0u32; 2];
+        let x = self.terms.limbs_at(s, xw, &mut small_x);
+        let y = self.terms.limbs_at(s, yw, &mut small_y);
         if op == 7 || op == 8 {
             let c = nat::cmp(&x, &y);
             let holds = if op == 7 { c == 0 } else { c <= 0 };
@@ -1818,7 +1872,7 @@ impl Checker {
             nat::bitwise((op - 9) as u32, &x, &y)
         } else if op == 12 {
             if x.len() == 0 {
-                x
+                Vec::new()
             } else {
                 let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
                 if k > 0xffff_ffff {
@@ -2454,7 +2508,10 @@ impl Checker {
     /// `is_def_eq`.
     pub fn is_def_eq(&mut self, s: &Store, env: &Env, t: u32, u: u32) -> Result<bool, Stop> {
         let r = self.is_def_eq_core(s, env, t, u)?;
-        if r {
+        // `add_equiv`, which adds nothing for a term and itself or for a pair it has: the set
+        // has no way to drop a second copy, and a chain of 65,535 `let`s of one type gave it
+        // (Nat, Nat) that often, each after all the others.
+        if r && t != u && !self.equal(s, t, u)? && !self.pair_find(s, SUCCESS, t, u)? {
             self.pair_add(s, SUCCESS, t, u);
         }
         Ok(r)

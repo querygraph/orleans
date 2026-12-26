@@ -87,6 +87,8 @@ def main():
     names = [f"{g}/{p.stem}" for g in GROUPS for p in sorted((SRC / "tests" / g).glob("*.yaml"))]
     work = [(single, n) for n in names] + [(multiple, n) for n in MULTI]
     if args: work = [(f, n) for f, n in work if any(a in n for a in args)]
+    # The libraries (Init, Std) are built only when named, as `lib:init`: they are large.
+    work += [(single, a[4:]) for a in args if a.startswith("lib:")]
     with ThreadPoolExecutor(jobs) as ex:
         results = [r for rs in ex.map(lambda fn: fn[0](fn[1]), work) for r in rs]
     failed = [r[0] for r in results if r[2] != "ok"]

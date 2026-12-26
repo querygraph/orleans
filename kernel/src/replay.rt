@@ -1012,6 +1012,8 @@ pub fn replay(store: &mut Store, v438: bool, trace: bool, slow: bool, only: &str
     prepare(store)?;
     let store: &Store = store;
     let plan = plan(store, threads, v438);
+    // A thread costs its tables: a small file is done before many have started.
+    let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
     if trace && plan.units.len() < 100 {
         let mut k = 0;
         while k < plan.units.len() {

@@ -67,40 +67,43 @@ pub fn cmp(a: &[u32], b: &[u32]) -> i32 {
 }
 
 pub fn add(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let n = if a.len() > b.len() { a.len() } else { b.len() };
-    let mut v: Vec<u32> = Vec::new();
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut v: Vec<u32> = Vec::zeroed(long.len() + 1);
     let mut carry = 0u64;
     let mut k = 0;
-    while k < n {
-        let x = if k < a.len() { a[k] as u64 } else { 0 };
-        let y = if k < b.len() { b[k] as u64 } else { 0 };
-        let sum = x + y + carry;
-        v.push((sum & 0xffff_ffff) as u32);
+    while k < short.len() {
+        let sum = long[k] as u64 + short[k] as u64 + carry;
+        v[k] = (sum & 0xffff_ffff) as u32;
         carry = sum >> 32;
         k += 1;
     }
-    if carry != 0 {
-        v.push(carry as u32);
+    while k < long.len() {
+        let sum = long[k] as u64 + carry;
+        v[k] = (sum & 0xffff_ffff) as u32;
+        carry = sum >> 32;
+        k += 1;
     }
+    v[k] = carry as u32;
+    trim(&mut v);
     v
 }
 
 /// `a - b`, or zero if `b` is the larger, as `Nat.sub`.
 pub fn sub(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut v: Vec<u32> = Vec::new();
     if cmp(a, b) <= 0 {
-        return v;
+        return Vec::new();
     }
+    let mut v: Vec<u32> = Vec::zeroed(a.len());
     let mut borrow = 0u64;
     let mut k = 0;
     while k < a.len() {
         let x = a[k] as u64;
         let y = if k < b.len() { b[k] as u64 } else { 0 } + borrow;
         if x >= y {
-            v.push((x - y) as u32);
+            v[k] = (x - y) as u32;
             borrow = 0;
         } else {
-            v.push((x + (1u64 << 32) - y) as u32);
+            v[k] = (x + (1u64 << 32) - y) as u32;
             borrow = 1;
         }
         k += 1;
@@ -109,7 +112,117 @@ pub fn sub(a: &[u32], b: &[u32]) -> Vec<u32> {
     v
 }
 
+/// Below this many limbs in the shorter factor, the product is made a limb at a time.
+const KARATSUBA: usize = 40;
+
+/// The limbs `from..to` of `a`, or as many as it has, without zeros on top.
+fn part(a: &[u32], from: usize, to: usize) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    if from < a.len() {
+        v.extend_from_slice(&a[from..if to < a.len() { to } else { a.len() }]);
+    }
+    trim(&mut v);
+    v
+}
+
+/// Adds `x` into `v` from the limb `at` on. `v` has room for the sum.
+fn add_at(v: &mut Vec<u32>, x: &[u32], at: usize) {
+    let mut carry = 0u64;
+    let mut k = 0;
+    while k < x.len() || carry != 0 {
+        let y = if k < x.len() { x[k] as u64 } else { 0 };
+        let sum = v[at + k] as u64 + y + carry;
+        v[at + k] = (sum & 0xffff_ffff) as u32;
+        carry = sum >> 32;
+        k += 1;
+    }
+}
+
+/// The product. Karatsuba's three products of halves above `KARATSUBA` limbs; a long factor
+/// against a short one goes a piece of the short one's length at a time.
 pub fn mul(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.len() < KARATSUBA {
+        return mul_school(long, short);
+    }
+    let mut v: Vec<u32> = Vec::new();
+    v.resize(long.len() + short.len() + 1, 0);
+    if long.len() >= 2 * short.len() {
+        let mut at = 0;
+        while at < long.len() {
+            let piece = part(long, at, at + short.len());
+            let product = mul(&piece, short);
+            add_at(&mut v, &product, at);
+            at += short.len();
+        }
+        trim(&mut v);
+        return v;
+    }
+    let h = (long.len() + 1) / 2;
+    let a0 = part(long, 0, h);
+    let a1 = part(long, h, long.len());
+    let b0 = part(short, 0, h);
+    let b1 = part(short, h, short.len());
+    let z0 = mul(&a0, &b0);
+    let z2 = mul(&a1, &b1);
+    // (a0 + a1)(b0 + b1) - z0 - z2, which isn't negative.
+    let z1 = sub(&sub(&mul(&add(&a0, &a1), &add(&b0, &b1)), &z0), &z2);
+    add_at(&mut v, &z0, 0);
+    add_at(&mut v, &z1, h);
+    add_at(&mut v, &z2, 2 * h);
+    trim(&mut v);
+    v
+}
+
+/// Two limbs to a word, the low one first.
+fn pack(a: &[u32]) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    let mut k = 0;
+    while k + 1 < a.len() {
+        v.push(a[k] as u64 | ((a[k + 1] as u64) << 32));
+        k += 2;
+    }
+    if k < a.len() {
+        v.push(a[k] as u64);
+    }
+    v
+}
+
+/// The product a word of 64 bits at a time, which is a quarter of the multiplications; small
+/// factors go a limb at a time, with nothing to pack.
+pub fn mul_school(a: &[u32], b: &[u32]) -> Vec<u32> {
+    if a.len() + b.len() <= 8 || a.len() == 0 || b.len() == 0 {
+        return mul_limbs(a, b);
+    }
+    let (long, short) = if a.len() >= b.len() { (pack(a), pack(b)) } else { (pack(b), pack(a)) };
+    let mut wide: Vec<u64> = Vec::zeroed(long.len() + short.len());
+    let mut i = 0;
+    while i < short.len() {
+        let x = short[i];
+        let mut carry = 0u64;
+        let mut j = 0;
+        while j < long.len() {
+            let (low, high) = x.carrying_mul_add(long[j], carry, wide[i + j]);
+            wide[i + j] = low;
+            carry = high;
+            j += 1;
+        }
+        wide[i + long.len()] = carry;
+        i += 1;
+    }
+    let mut v: Vec<u32> = Vec::new();
+    i = 0;
+    while i < wide.len() {
+        v.push((wide[i] & 0xffff_ffff) as u32);
+        v.push((wide[i] >> 32) as u32);
+        i += 1;
+    }
+    trim(&mut v);
+    v
+}
+
+/// The product, a limb of `a` at a time.
+pub fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut v: Vec<u32> = Vec::new();
     if a.len() == 0 || b.len() == 0 {
         return v;
@@ -152,27 +265,28 @@ fn bit(a: &[u32], i: u64) -> bool {
 }
 
 pub fn shl(a: &[u32], count: u64) -> Vec<u32> {
-    let mut v: Vec<u32> = Vec::new();
     if a.len() == 0 {
-        return v;
+        return Vec::new();
     }
     let limbs = (count / 32) as usize;
     let by = (count % 32) as u32;
-    v.resize(limbs, 0);
-    let mut carry = 0u32;
+    let mut v: Vec<u32> = Vec::zeroed(limbs + a.len() + 1);
     let mut k = 0;
-    while k < a.len() {
-        if by == 0 {
-            v.push(a[k]);
-        } else {
-            v.push((a[k] << by) | carry);
-            carry = a[k] >> (32 - by);
+    if by == 0 {
+        while k < a.len() {
+            v[limbs + k] = a[k];
+            k += 1;
         }
-        k += 1;
+    } else {
+        let mut carry = 0u32;
+        while k < a.len() {
+            v[limbs + k] = (a[k] << by) | carry;
+            carry = a[k] >> (32 - by);
+            k += 1;
+        }
+        v[limbs + k] = carry;
     }
-    if carry != 0 {
-        v.push(carry);
-    }
+    trim(&mut v);
     v
 }
 
@@ -184,15 +298,19 @@ pub fn shr(a: &[u32], count: u64) -> Vec<u32> {
     }
     let limbs = limbs as usize;
     let by = (count % 32) as u32;
+    let mut v: Vec<u32> = Vec::zeroed(a.len() - limbs);
     let mut k = limbs;
-    while k < a.len() {
-        if by == 0 {
-            v.push(a[k]);
-        } else {
-            let high = if k + 1 < a.len() { a[k + 1] << (32 - by) } else { 0 };
-            v.push((a[k] >> by) | high);
+    if by == 0 {
+        while k < a.len() {
+            v[k - limbs] = a[k];
+            k += 1;
         }
-        k += 1;
+    } else {
+        while k + 1 < a.len() {
+            v[k - limbs] = (a[k] >> by) | (a[k + 1] << (32 - by));
+            k += 1;
+        }
+        v[k - limbs] = a[k] >> by;
     }
     trim(&mut v);
     v
@@ -221,6 +339,86 @@ pub fn divmod(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
         if rem != 0 {
             r.push(rem as u32);
         }
+        return (q, r);
+    }
+    // Knuth's algorithm D (The Art of Computer Programming, 4.3.1), as `divmnu` of Hacker's
+    // Delight has it: here `b` has two limbs or more and `a >= b`.
+    let n = b.len();
+    let m = a.len();
+    let mut s = 0u64;
+    while (b[n - 1] << s as u32) & 0x8000_0000 == 0 {
+        s += 1;
+    }
+    let vn = shl(b, s);
+    let mut un = shl(a, s);
+    un.resize(m + 1, 0);
+    q.resize(m - n + 1, 0);
+    let base = 1u64 << 32;
+    let mask = 0xffff_ffffu64;
+    let mut j = m - n + 1;
+    while j > 0 {
+        j -= 1;
+        let top = ((un[j + n] as u64) << 32) | un[j + n - 1] as u64;
+        let mut qhat = top / vn[n - 1] as u64;
+        let mut rhat = top % vn[n - 1] as u64;
+        while qhat >= base || qhat * vn[n - 2] as u64 > ((rhat << 32) | un[j + n - 2] as u64) {
+            qhat -= 1;
+            rhat += vn[n - 1] as u64;
+            if rhat >= base {
+                break;
+            }
+        }
+        // `un[j..j + n + 1] -= qhat * vn`.
+        let mut carry = 0u64;
+        let mut borrow = 0u64;
+        let mut i = 0;
+        while i < n {
+            let p = qhat * vn[i] as u64 + carry;
+            let low = (p & mask) + borrow;
+            carry = p >> 32;
+            let cur = un[i + j] as u64;
+            if cur >= low {
+                un[i + j] = ((cur - low) & mask) as u32;
+                borrow = 0;
+            } else {
+                un[i + j] = ((cur + base - low) & mask) as u32;
+                borrow = 1;
+            }
+            i += 1;
+        }
+        let low = carry + borrow;
+        let cur = un[j + n] as u64;
+        if cur >= low {
+            un[j + n] = ((cur - low) & mask) as u32;
+        } else {
+            // One too many: add the divisor back.
+            un[j + n] = ((cur + base - low) & mask) as u32;
+            qhat -= 1;
+            let mut c = 0u64;
+            i = 0;
+            while i < n {
+                let t = un[i + j] as u64 + vn[i] as u64 + c;
+                un[i + j] = (t & mask) as u32;
+                c = t >> 32;
+                i += 1;
+            }
+            un[j + n] = ((un[j + n] as u64 + c) & mask) as u32;
+        }
+        q[j] = (qhat & mask) as u32;
+    }
+    trim(&mut q);
+    un.truncate(n);
+    trim(&mut un);
+    r = shr(&un, s);
+    (q, r)
+}
+
+/// The quotient and the remainder a bit at a time: what `divmod` is tested against.
+pub fn divmod_slow(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut q: Vec<u32> = Vec::new();
+    let mut r: Vec<u32> = Vec::new();
+    if b.len() == 0 || cmp(a, b) < 0 {
+        r.extend_from_slice(a);
         return (q, r);
     }
     q.resize(a.len(), 0);
@@ -277,14 +475,30 @@ pub fn pow(a: &[u32], e: u64) -> Vec<u32> {
 
 /// `op`: 0 and, 1 or, 2 exclusive or.
 pub fn bitwise(op: u32, a: &[u32], b: &[u32]) -> Vec<u32> {
-    let n = if a.len() > b.len() { a.len() } else { b.len() };
-    let mut v: Vec<u32> = Vec::new();
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut v: Vec<u32> = Vec::zeroed(if op == 0 { short.len() } else { long.len() });
     let mut k = 0;
-    while k < n {
-        let x = if k < a.len() { a[k] } else { 0 };
-        let y = if k < b.len() { b[k] } else { 0 };
-        v.push(if op == 0 { x & y } else if op == 1 { x | y } else { x ^ y });
-        k += 1;
+    if op == 0 {
+        while k < short.len() {
+            v[k] = long[k] & short[k];
+            k += 1;
+        }
+    } else {
+        if op == 1 {
+            while k < short.len() {
+                v[k] = long[k] | short[k];
+                k += 1;
+            }
+        } else {
+            while k < short.len() {
+                v[k] = long[k] ^ short[k];
+                k += 1;
+            }
+        }
+        while k < long.len() {
+            v[k] = long[k];
+            k += 1;
+        }
     }
     trim(&mut v);
     v
@@ -292,7 +506,71 @@ pub fn bitwise(op: u32, a: &[u32], b: &[u32]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add, bits, bitwise, cmp, divmod, from_decimal, from_u64, gcd, mul, pow, shl, shr, sub, to_u64};
+    use super::{add, bits, bitwise, cmp, divmod, divmod_slow, from_decimal, from_u64, gcd, mul, mul_limbs, mul_school, pow, shl, shr, sub, to_u64, trim};
+
+    /// Limbs from a generator, with runs of zeros and of ones among them: the cases a division
+    /// gets wrong.
+    fn limbs(seed: &mut u64, count: usize) -> Vec<u32> {
+        let mut v: Vec<u32> = Vec::new();
+        let mut k = 0;
+        while k < count {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let x = ((*seed >> 32) & 0xffff_ffff) as u32;
+            let kind = (*seed >> 29) & 7;
+            v.push(if kind == 0 { 0 } else if kind == 1 { 0xffff_ffff } else if kind == 2 { 0x8000_0000 } else { x });
+            k += 1;
+        }
+        trim(&mut v);
+        v
+    }
+
+    #[test]
+    fn multiplies_and_divides_as_the_slow_ways_do() {
+        let mut seed = 2026u64;
+        let sizes = [1usize, 2, 3, 5, 39, 40, 41, 79, 80, 81, 97, 160, 250];
+        let mut i = 0;
+        while i < sizes.len() {
+            let mut j = 0;
+            while j < sizes.len() {
+                let a = limbs(&mut seed, sizes[i]);
+                let b = limbs(&mut seed, sizes[j]);
+                let product = mul(&a, &b);
+                assert!(cmp(&product, &mul_limbs(&a, &b)) == 0 && cmp(&product, &mul_school(&a, &b)) == 0);
+                if sizes[i] <= 97 && sizes[j] <= 97 {
+                    let (q, r) = divmod(&a, &b);
+                    let (q2, r2) = divmod_slow(&a, &b);
+                    assert!(cmp(&q, &q2) == 0 && cmp(&r, &r2) == 0);
+                }
+                // Sums, differences, shifts and bits, of numbers of two lengths.
+                assert!(cmp(&sub(&add(&a, &b), &b), &a) == 0 && cmp(&sub(&add(&a, &b), &a), &b) == 0);
+                assert!(cmp(&add(&bitwise(2, &a, &b), &bitwise(0, &a, &b)), &bitwise(1, &a, &b)) == 0);
+                assert!(cmp(&bitwise(1, &a, &b), &bitwise(1, &b, &a)) == 0 && cmp(&bitwise(2, &bitwise(2, &a, &b), &b), &a) == 0);
+                let by = (sizes[i] * 7 + sizes[j]) as u64;
+                assert!(cmp(&shr(&shl(&a, by), by), &a) == 0 && cmp(&shl(&a, by), &mul(&a, &pow(&from_u64(2), by))) == 0);
+                let (halved, _) = divmod(&a, &pow(&from_u64(2), by));
+                assert!(cmp(&shr(&a, by), &halved) == 0);
+                if b.len() > 0 {
+                    // (a * b + a mod b) / b
+                    let (_, rest) = divmod(&a, &b);
+                    let (q, r) = divmod(&add(&product, &rest), &b);
+                    assert!(cmp(&q, &a) == 0 && cmp(&r, &rest) == 0);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // The estimate that is one too many, and the divisor added back.
+        let a = [0u32, 0, 0x8000_0000, 0x7fff_ffff];
+        let b = [1u32, 0, 0x8000_0000];
+        let (q, r) = divmod(&a, &b);
+        let (q2, r2) = divmod_slow(&a, &b);
+        assert!(cmp(&q, &q2) == 0 && cmp(&r, &r2) == 0);
+        let a = [0u32, 0xffff_fffe, 0x8000_0000];
+        let b = [0xffff_ffffu32, 0x8000_0000];
+        let (q, r) = divmod(&a, &b);
+        let (q2, r2) = divmod_slow(&a, &b);
+        assert!(cmp(&q, &q2) == 0 && cmp(&r, &r2) == 0);
+    }
 
     #[test]
     fn computes_as_arithmetic_does() {

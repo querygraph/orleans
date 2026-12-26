@@ -3,6 +3,7 @@
 #
 #   tools/arena.sh sync     copy the Arena's checkout and these scripts into the container
 #   tools/arena.sh build    build every test's export with Lean 4.38.0-rc2, and expected.tsv
+#   tools/arena.sh libs     build the exports of Init.Prelude, Init and Std, the Arena's library tests
 #   tools/arena.sh lean     Lean's own verdict on each -> lean438.tsv
 #   tools/arena.sh check    build Orleans, run it on each, and compare
 #
@@ -27,6 +28,11 @@ sync)
 build)
     docker exec "$box" bash -c 'cd /work/arena && python3 tools/build.py -j 4'
     ;;
+libs)
+    # The Arena's `init-prelude`, `init` and `std`: exports of Lean's own libraries.
+    docker cp "$root/tools/arena/build.py" "$box:/work/arena/tools/build.py"
+    docker exec "$box" bash -c 'cd /work/arena && python3 tools/build.py -j 3 lib:init-prelude lib:init lib:std; ls -la tests/*.ndjson'
+    ;;
 lean)
     docker exec "$box" bash /work/arena/tools/verdicts.sh
     ;;
@@ -37,6 +43,6 @@ check)
     docker exec "$box" bash /work/arena/tools/orleans.sh
     ;;
 *)
-    sed -n '2,7p' "$0"; exit 2
+    sed -n '2,8p' "$0"; exit 2
     ;;
 esac

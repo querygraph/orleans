@@ -323,8 +323,8 @@ impl Terms {
                 b = self.big_len[i as usize];
             }
         }
-        let hash = if self.hashes.len() > 0 { self.hashes[at] } else { store.hashes[at] };
-        Tm { kind, a, b, c: node.c, bits, loose: node.head >> expr::LOOSE_SHIFT, hash }
+        // The hash is in another table, which a traversal has no need to touch: `hash_at`.
+        Tm { kind, a, b, c: node.c, bits, loose: node.head >> expr::LOOSE_SHIFT, hash: 0 }
     }
 
     /// The levels of a constant, from its `b`.
@@ -384,13 +384,22 @@ impl Terms {
         } else if kind == NAT {
             mix(mix(h, a), b)
         } else if kind == BIGNAT {
-            let mut h = h;
+            // Every limb counts, two to a step: a literal of a megabyte is hashed each time one
+            // is made.
+            let mut wide = h as u64;
             let mut k = a as usize;
-            while k < (a + b) as usize {
-                h = mix(h, self.pool[k]);
-                k += 1;
+            let end = (a + b) as usize;
+            while k + 1 < end {
+                let pair = self.pool[k] as u64 | ((self.pool[k + 1] as u64) << 32);
+                wide = (wide ^ pair).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                wide ^= wide >> 29;
+                k += 2;
             }
-            h
+            if k < end {
+                wide = (wide ^ self.pool[k] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                wide ^= wide >> 29;
+            }
+            ((wide ^ (wide >> 32)) & 0xffff_ffff) as u32
         } else if kind == STR || kind == BYTES {
             bytes_hash(h, &store.text[a as usize..(a + b) as usize])
         } else {
@@ -527,6 +536,22 @@ impl Terms {
             let mut v: Vec<u32> = Vec::new();
             v.extend_from_slice(&self.pool[t.a as usize..(t.a + t.b) as usize]);
             v
+        }
+    }
+
+    /// The limbs of a literal of `Nat` where they are: in the pool, or in `small` for a number
+    /// below 2^64.
+    pub fn limbs_at<'a>(&'a self, store: &Store, e: u32, small: &'a mut [u32; 2]) -> &'a [u32] {
+        let t = self.look(store, e);
+        if t.kind == NAT {
+            small[0] = t.a;
+            small[1] = t.b;
+            let n = if t.b != 0 { 2 } else if t.a != 0 { 1 } else { 0 };
+            &small[..n]
+        } else if t.kind == BIGNAT {
+            &self.pool[t.a as usize..(t.a + t.b) as usize]
+        } else {
+            &small[..0]
         }
     }
 
@@ -807,7 +832,7 @@ impl Terms {
         }
         let s = self.look(store, x);
         let t = self.look(store, y);
-        if s.hash != t.hash || s.kind != t.kind {
+        if s.kind != t.kind || self.hash_at(store, x) != self.hash_at(store, y) {
             return Ok(false);
         }
         if depth > DEPTH {
@@ -840,7 +865,7 @@ impl Terms {
         }
         let s = self.look(store, x);
         let t = self.look(store, y);
-        if s.hash != t.hash || s.kind != t.kind {
+        if s.kind != t.kind || self.hash_at(store, x) != self.hash_at(store, y) {
             return Ok(false);
         }
         if depth > DEPTH {
