@@ -981,6 +981,8 @@ pub struct Run<'a> {
     pub k1: u32,
     /// K1's steps for a declaration, or 0 for its own number.
     pub k1_fuel: u64,
+    /// K2 in K1's place.
+    pub k2: bool,
 }
 
 /// How many records a thread takes at a time. One: with sixteen, the four long proofs of the
@@ -1001,6 +1003,8 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
     checker.nat_max = run.nat_max;
     checker.k1 = run.k1;
     checker.k1_own_levels.complete = plan.v438;
+    checker.k2.heap.levels.complete = plan.v438;
+    checker.k2_on = run.k2;
     checker.k1_budget = run.k1_fuel;
     checker.k1_tell = run.slow;
     checker.rules(plan.v438);
@@ -1008,6 +1012,11 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
         let from = next.fetch_add(CHUNK, Ordering::Relaxed);
         if from >= plan.order.len() + plan.heavy * (CHUNK - 1) {
             if run.k1 != 0 {
+                let mut c = 0;
+                while run.k2 && c < 7 {
+                    checker.k1_why[48 + c] = checker.k2.counts[c];
+                    c += 1;
+                }
                 eprintln!(
                     "k1: {} of {} values accepted; K1 {} ms on those and {} ms on the others; K0 {} ms on those; {} that K0 doesn't accept",
                     checker.k1_accepted, checker.k1_tried, checker.k1_won / 1000, checker.k1_lost / 1000, checker.k1_k0 / 1000, checker.k1_wrong

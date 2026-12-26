@@ -41,6 +41,9 @@ const DEPTH: u32 = 4096;
 
 const LIMIT: usize = 0xffff_ffff;
 
+/// As many steps as it takes.
+const ANY: u64 = 0xffff_ffff_ffff_ffff;
+
 /// One node for each content of a level.
 #[derive(Drop)]
 pub struct Classes {
@@ -910,22 +913,24 @@ fn norm_le(store: &Store, l1: &Vec<Entry>, l2: &Vec<Entry>) -> bool {
 }
 
 impl Classes {
-    /// `Canonical.normalizeAux` on `level + k` under `path`.
-    fn canon_at(&self, store: &Store, level: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32) -> Result<(), Stop> {
-        if depth > DEPTH {
+    /// `Canonical.normalizeAux` on `level + k` under `path`. `work` is how many more levels it
+    /// may look at: an `imax` at the right of another is gone through twice.
+    fn canon_at(&self, store: &Store, level: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32, work: &mut u64) -> Result<(), Stop> {
+        if depth > DEPTH || *work == 0 {
             return Err(Stop::TooDeep);
         }
+        *work -= 1;
         let node = self.nodes[level as usize];
         if node.kind == ZERO {
             norm_add_const(store, norm, k, path);
             Ok(())
         } else if node.kind == SUCC {
-            self.canon_at(store, node.a, path, k + 1, norm, depth + 1)
+            self.canon_at(store, node.a, path, k + 1, norm, depth + 1, work)
         } else if node.kind == MAX {
-            self.canon_at(store, node.a, path, k, norm, depth + 1)?;
-            self.canon_at(store, node.b, path, k, norm, depth + 1)
+            self.canon_at(store, node.a, path, k, norm, depth + 1, work)?;
+            self.canon_at(store, node.b, path, k, norm, depth + 1, work)
         } else if node.kind == IMAX {
-            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1)
+            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1, work)
         } else {
             match ordered_insert(store, node.a, path) {
                 Some(longer) => {
@@ -943,44 +948,46 @@ impl Classes {
     }
 
     /// The same on `imax u v + k`.
-    fn canon_imax(&self, store: &Store, u: u32, v: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32) -> Result<(), Stop> {
-        if depth > DEPTH {
+    fn canon_imax(&self, store: &Store, u: u32, v: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32, work: &mut u64) -> Result<(), Stop> {
+        if depth > DEPTH || *work == 0 {
             return Err(Stop::TooDeep);
         }
+        *work -= 1;
         let node = self.nodes[v as usize];
         if node.kind == ZERO {
             norm_add_const(store, norm, k, path);
             Ok(())
         } else if node.kind == SUCC {
-            self.canon_at(store, u, path, k, norm, depth + 1)?;
-            self.canon_at(store, node.a, path, k + 1, norm, depth + 1)
+            self.canon_at(store, u, path, k, norm, depth + 1, work)?;
+            self.canon_at(store, node.a, path, k + 1, norm, depth + 1, work)
         } else if node.kind == MAX {
-            self.canon_imax(store, u, node.a, path, k, norm, depth + 1)?;
-            self.canon_imax(store, u, node.b, path, k, norm, depth + 1)
+            self.canon_imax(store, u, node.a, path, k, norm, depth + 1, work)?;
+            self.canon_imax(store, u, node.b, path, k, norm, depth + 1, work)
         } else if node.kind == IMAX {
-            self.canon_imax(store, u, node.b, path, k, norm, depth + 1)?;
-            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1)
+            self.canon_imax(store, u, node.b, path, k, norm, depth + 1, work)?;
+            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1, work)
         } else {
             match ordered_insert(store, node.a, path) {
                 Some(longer) => {
                     norm_add_const(store, norm, k, path);
                     norm_add_node(store, norm, node.a, k, &longer);
-                    self.canon_at(store, u, &longer, k, norm, depth + 1)
+                    self.canon_at(store, u, &longer, k, norm, depth + 1, work)
                 }
                 None => {
                     if k != 0 {
                         norm_add_var(store, norm, node.a, k, path);
                     }
-                    self.canon_at(store, u, path, k, norm, depth + 1)
+                    self.canon_at(store, u, path, k, norm, depth + 1, work)
                 }
             }
         }
     }
 
     /// `Canonical.normalize`.
-    fn canon(&self, store: &Store, level: u32) -> Result<Vec<Entry>, Stop> {
+    fn canon(&self, store: &Store, level: u32, work: u64) -> Result<Vec<Entry>, Stop> {
         let mut norm: Vec<Entry> = Vec::new();
-        self.canon_at(store, level, &[], 0, &mut norm, 0)?;
+        let mut work = work;
+        self.canon_at(store, level, &[], 0, &mut norm, 0, &mut work)?;
         subsumption(store, &mut norm);
         Ok(norm)
     }
@@ -991,7 +998,7 @@ impl Classes {
         if l1 == l2 {
             return Ok(true);
         }
-        Ok(norm_eq(&self.canon(store, l1)?, &self.canon(store, l2)?))
+        Ok(norm_eq(&self.canon(store, l1, ANY)?, &self.canon(store, l2, ANY)?))
     }
 
     /// `Level.geq` of Lean 4.38.
@@ -999,7 +1006,7 @@ impl Classes {
         if l1 == l2 {
             return Ok(true);
         }
-        Ok(norm_le(store, &self.canon(store, l2)?, &self.canon(store, l1)?))
+        Ok(norm_le(store, &self.canon(store, l2, ANY)?, &self.canon(store, l1, ANY)?))
     }
 }
 
@@ -1276,6 +1283,45 @@ impl Levels {
 
     pub fn has_param(&self, level: u32) -> bool {
         self.classes.has_param(self.class(level))
+    }
+
+    /// `imax l1 l2` as a level of the same universe that has no `imax` at the right of another:
+    /// `imax a (imax b c)` is `imax (max a b) c`.
+    pub fn imax_flat(&mut self, store: &Store, l1: u32, l2: u32) -> Result<u32, Stop> {
+        let mut left = l1;
+        let mut right = l2;
+        loop {
+            let node = self.look(store, right);
+            if node.kind != IMAX {
+                return self.imax(store, left, right);
+            }
+            left = self.max(store, left, node.a)?;
+            right = node.b;
+        }
+    }
+
+    /// Lean 4.38's canonical form of a level, in words: two levels are one universe when their
+    /// words are the same. Nothing when it takes more than `work` steps.
+    pub fn canonical(&self, store: &Store, level: u32, work: u64) -> Result<Vec<u32>, Stop> {
+        let norm = self.classes.canon(store, self.class(level), work)?;
+        let mut words: Vec<u32> = Vec::new();
+        let mut k = 0;
+        while k < norm.len() {
+            words.push(norm[k].path.len() as u32);
+            words.extend_from_slice(&norm[k].path);
+            words.push((norm[k].konst & 0xffff_ffff) as u32);
+            words.push((norm[k].konst >> 32) as u32);
+            words.push(norm[k].names.len() as u32);
+            words.extend_from_slice(&norm[k].names);
+            let mut i = 0;
+            while i < norm[k].offs.len() {
+                words.push((norm[k].offs[i] & 0xffff_ffff) as u32);
+                words.push((norm[k].offs[i] >> 32) as u32);
+                i += 1;
+            }
+            k += 1;
+        }
+        Ok(words)
     }
 
     /// Whether `level` is the parameter `name`.

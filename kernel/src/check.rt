@@ -75,7 +75,7 @@ pub const NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 /// `lean_nat_size_in_bytes` on x86-64 with GMP, of a number of this many 32-bit limbs with
 /// no zero on top: a scalar is one machine word, and a big one GMP's 64-bit limbs.
-fn nat_bytes(limbs: usize) -> u64 {
+pub fn nat_bytes(limbs: usize) -> u64 {
     if limbs <= 2 { 8 } else { ((limbs as u64 + 1) / 2) * 8 }
 }
 
@@ -347,6 +347,104 @@ const NAT_OPS: [&[u8]; 14] = [
     b"shiftRight",
 ];
 
+/// `check_nat_size`: `bytes` is an upper bound on a numeral's size.
+fn nat_fits(max: u64, bytes: u64) -> Result<(), Stop> {
+    if bytes > max { Err(Stop::Reject(reject::NAT_TOO_BIG)) } else { Ok(()) }
+}
+
+/// `NAT_OPS[op]`, but for `beq` and `ble`, on two numbers below 2^64, if its result is one and
+/// is found without their limbs.
+pub fn nat_small_op(op: usize, a: u64, b: u64) -> Option<u64> {
+    if op == 0 {
+        a.checked_add(b)
+    } else if op == 1 {
+        Some(if a > b { a - b } else { 0 })
+    } else if op == 2 {
+        a.checked_mul(b)
+    } else if op == 5 {
+        Some(if b == 0 { a } else { a % b })
+    } else if op == 6 {
+        Some(if b == 0 { 0 } else { a / b })
+    } else if op == 9 {
+        Some(a & b)
+    } else if op == 10 {
+        Some(a | b)
+    } else if op == 11 {
+        Some(a ^ b)
+    } else if op == 12 {
+        if a == 0 {
+            Some(0)
+        } else if b < 64 && (a >> (63 - b)) >> 1 == 0 {
+            Some(a << b)
+        } else {
+            None
+        }
+    } else if op == 13 {
+        Some(if b < 64 { a >> b } else { 0 })
+    } else {
+        None
+    }
+}
+
+/// `NAT_OPS[op]`, but for `beq` and `ble`, on two numbers by their limbs, with Lean's limits
+/// on size.
+pub fn nat_big_op(op: usize, x: &[u32], y: &[u32], max: u64) -> Result<Vec<u32>, Stop> {
+    // `reduce_bin_nat_op` with `check_size` for `add`, `sub` and `mul`: the result is
+    // computed, its operands being within the limit, and then measured.
+    let v = if op == 0 {
+        let v = nat::add(x, y);
+        nat_fits(max, nat_bytes(v.len()))?;
+        v
+    } else if op == 1 {
+        let v = nat::sub(x, y);
+        nat_fits(max, nat_bytes(v.len()))?;
+        v
+    } else if op == 2 {
+        let v = nat::mul(x, y);
+        nat_fits(max, nat_bytes(v.len()))?;
+        v
+    } else if op == 3 {
+        // `get_count_arg`: the exponent fits 32 bits, or Lean refuses.
+        let Some(k) = nat::to_u64(y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
+        if k > 0xffff_ffff {
+            return Err(Stop::Reject(reject::NAT_TOO_BIG));
+        }
+        let above_one = x.len() > 1 || (x.len() == 1 && x[0] > 1);
+        // `reduce_pow`: by division, and the power itself isn't measured.
+        if above_one && k != 0 && nat_bytes(x.len()) > max / k {
+            return Err(Stop::Reject(reject::NAT_TOO_BIG));
+        }
+        nat::pow(x, k)
+    } else if op == 4 {
+        nat::gcd(x, y)
+    } else if op == 5 {
+        let (_, r) = nat::divmod(x, y);
+        r
+    } else if op == 6 {
+        let (q, _) = nat::divmod(x, y);
+        q
+    } else if op == 9 || op == 10 || op == 11 {
+        nat::bitwise((op - 9) as u32, x, y)
+    } else if op == 12 {
+        if x.len() == 0 {
+            Vec::new()
+        } else {
+            let Some(k) = nat::to_u64(y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
+            if k > 0xffff_ffff {
+                return Err(Stop::Reject(reject::NAT_TOO_BIG));
+            }
+            nat_fits(max, nat_bytes(x.len()) + k / 8 + 1)?;
+            nat::shl(x, k)
+        }
+    } else {
+        match nat::to_u64(y) {
+            Some(k) => nat::shr(x, k),
+            None => Vec::new(),
+        }
+    };
+    Ok(v)
+}
+
 fn is_lit(kind: u32) -> bool {
     kind == NAT || kind == BIGNAT || kind == STR || kind == BYTES
 }
@@ -423,6 +521,9 @@ pub struct Checker {
     pub k1_checked: Memo,
     /// The place of the last declaration K1 had.
     pub k1_place: u32,
+    /// K2 (`k2.rt`), experimental too, and whether it runs in K1's place.
+    pub k2: crate::k2::K2,
+    pub k2_on: bool,
     /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.
     pub k1_reason: u32,
     /// K1's microseconds on the last value.
@@ -542,6 +643,37 @@ impl Checker {
             nat_ops.push(find_name(store, &[b"Nat", NAT_OPS[k]]));
             k += 1;
         }
+        let known = Known {
+            bool_true: find_name(store, &[b"Bool", b"true"]),
+            eager_reduce: find_name(store, &[b"eagerReduce"]),
+            nat_zero: find_name(store, &[b"Nat", b"zero"]),
+            nat_succ: find_name(store, &[b"Nat", b"succ"]),
+            string_of_list: find_name(store, &[b"String", b"ofList"]),
+            nat: find_name(store, &[b"Nat"]),
+            string: find_name(store, &[b"String"]),
+            bool_false: find_name(store, &[b"Bool", b"false"]),
+            list_nil: find_name(store, &[b"List", b"nil"]),
+            list_cons: find_name(store, &[b"List", b"cons"]),
+            char: find_name(store, &[b"Char"]),
+            char_of_nat: find_name(store, &[b"Char", b"ofNat"]),
+            quot_mk: find_name(store, &[b"Quot", b"mk"]),
+            quot_lift: find_name(store, &[b"Quot", b"lift"]),
+            quot_ind: find_name(store, &[b"Quot", b"ind"]),
+            eq: find_name(store, &[b"Eq"]),
+            quot: find_name(store, &[b"Quot"]),
+            nested: find_name(store, &[b"_nested"]),
+            out_param: find_name(store, &[b"outParam"]),
+            semi_out_param: find_name(store, &[b"semiOutParam"]),
+            opt_param: find_name(store, &[b"optParam"]),
+            auto_param: find_name(store, &[b"autoParam"]),
+            byte_array: find_name(store, &[b"ByteArray"]),
+            uint8: find_name(store, &[b"UInt8"]),
+            uint8_of_nat: find_name(store, &[b"UInt8", b"ofNat"]),
+            array_mk: find_name(store, &[b"Array", b"mk"]),
+            byte_array_size: find_name(store, &[b"ByteArray", b"size"]),
+            byte_array_get: find_name(store, &[b"ByteArray", b"getAsNat!"]),
+        };
+        let k2 = crate::k2::K2::new(store, Levels::new(store)?, known, &nat_ops);
         Ok(Checker {
             levels,
             terms,
@@ -573,6 +705,8 @@ impl Checker {
             k1_own_levels,
             k1_checked: Memo::new(),
             k1_place: 0,
+            k2,
+            k2_on: false,
             k1_reason: 0,
             k1_last: 0,
             k1_tell: false,
@@ -595,36 +729,7 @@ impl Checker {
             params: Vec::new(),
             eager: false,
             depth: 0,
-            known: Known {
-                bool_true: find_name(store, &[b"Bool", b"true"]),
-                eager_reduce: find_name(store, &[b"eagerReduce"]),
-                nat_zero: find_name(store, &[b"Nat", b"zero"]),
-                nat_succ: find_name(store, &[b"Nat", b"succ"]),
-                string_of_list: find_name(store, &[b"String", b"ofList"]),
-                nat: find_name(store, &[b"Nat"]),
-                string: find_name(store, &[b"String"]),
-                bool_false: find_name(store, &[b"Bool", b"false"]),
-                list_nil: find_name(store, &[b"List", b"nil"]),
-                list_cons: find_name(store, &[b"List", b"cons"]),
-                char: find_name(store, &[b"Char"]),
-                char_of_nat: find_name(store, &[b"Char", b"ofNat"]),
-                quot_mk: find_name(store, &[b"Quot", b"mk"]),
-                quot_lift: find_name(store, &[b"Quot", b"lift"]),
-                quot_ind: find_name(store, &[b"Quot", b"ind"]),
-                eq: find_name(store, &[b"Eq"]),
-                quot: find_name(store, &[b"Quot"]),
-                nested: find_name(store, &[b"_nested"]),
-                out_param: find_name(store, &[b"outParam"]),
-                semi_out_param: find_name(store, &[b"semiOutParam"]),
-                opt_param: find_name(store, &[b"optParam"]),
-                auto_param: find_name(store, &[b"autoParam"]),
-                byte_array: find_name(store, &[b"ByteArray"]),
-                uint8: find_name(store, &[b"UInt8"]),
-                uint8_of_nat: find_name(store, &[b"UInt8", b"ofNat"]),
-                array_mk: find_name(store, &[b"Array", b"mk"]),
-                byte_array_size: find_name(store, &[b"ByteArray", b"size"]),
-                byte_array_get: find_name(store, &[b"ByteArray", b"getAsNat!"]),
-            },
+            known,
             nat_ops,
             dont_care: NONE,
             trace: false,
@@ -2042,35 +2147,7 @@ impl Checker {
                 let name = if holds { self.known.bool_true } else { self.known.bool_false };
                 return Ok(Some(self.const0(s, name)?));
             }
-            let small = if op == 0 {
-                a.checked_add(b)
-            } else if op == 1 {
-                Some(if a > b { a - b } else { 0 })
-            } else if op == 2 {
-                a.checked_mul(b)
-            } else if op == 5 {
-                Some(if b == 0 { a } else { a % b })
-            } else if op == 6 {
-                Some(if b == 0 { 0 } else { a / b })
-            } else if op == 9 {
-                Some(a & b)
-            } else if op == 10 {
-                Some(a | b)
-            } else if op == 11 {
-                Some(a ^ b)
-            } else if op == 12 {
-                if a == 0 {
-                    Some(0)
-                } else if b < 64 && (a >> (63 - b)) >> 1 == 0 {
-                    Some(a << b)
-                } else {
-                    None
-                }
-            } else if op == 13 {
-                Some(if b < 64 { a >> b } else { 0 })
-            } else {
-                None
-            };
+            let small = nat_small_op(op, a, b);
             if let Some(value) = small {
                 return Ok(Some(self.terms.nat(s, &self.levels, value)?));
             }
@@ -2085,59 +2162,7 @@ impl Checker {
             let name = if holds { self.known.bool_true } else { self.known.bool_false };
             return Ok(Some(self.const0(s, name)?));
         }
-        // `reduce_bin_nat_op` with `check_size` for `add`, `sub` and `mul`: the result is
-        // computed, its operands being within the limit, and then measured.
-        let v = if op == 0 {
-            let v = nat::add(&x, &y);
-            self.check_nat_size(nat_bytes(v.len()))?;
-            v
-        } else if op == 1 {
-            let v = nat::sub(&x, &y);
-            self.check_nat_size(nat_bytes(v.len()))?;
-            v
-        } else if op == 2 {
-            let v = nat::mul(&x, &y);
-            self.check_nat_size(nat_bytes(v.len()))?;
-            v
-        } else if op == 3 {
-            // `get_count_arg`: the exponent fits 32 bits, or Lean refuses.
-            let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
-            if k > 0xffff_ffff {
-                return Err(Stop::Reject(reject::NAT_TOO_BIG));
-            }
-            let above_one = x.len() > 1 || (x.len() == 1 && x[0] > 1);
-            // `reduce_pow`: by division, and the power itself isn't measured.
-            if above_one && k != 0 && nat_bytes(x.len()) > self.nat_max / k {
-                return Err(Stop::Reject(reject::NAT_TOO_BIG));
-            }
-            nat::pow(&x, k)
-        } else if op == 4 {
-            nat::gcd(&x, &y)
-        } else if op == 5 {
-            let (_, r) = nat::divmod(&x, &y);
-            r
-        } else if op == 6 {
-            let (q, _) = nat::divmod(&x, &y);
-            q
-        } else if op == 9 || op == 10 || op == 11 {
-            nat::bitwise((op - 9) as u32, &x, &y)
-        } else if op == 12 {
-            if x.len() == 0 {
-                Vec::new()
-            } else {
-                let Some(k) = nat::to_u64(&y) else { return Err(Stop::Reject(reject::NAT_TOO_BIG)) };
-                if k > 0xffff_ffff {
-                    return Err(Stop::Reject(reject::NAT_TOO_BIG));
-                }
-                self.check_nat_size(nat_bytes(x.len()) + k / 8 + 1)?;
-                nat::shl(&x, k)
-            }
-        } else {
-            match nat::to_u64(&y) {
-                Some(k) => nat::shr(&x, k),
-                None => Vec::new(),
-            }
-        };
+        let v = nat_big_op(op, x, y, self.nat_max)?;
         Ok(Some(self.terms.nat_limbs(s, &self.levels, &v)?))
     }
 
@@ -3127,12 +3152,13 @@ impl Checker {
             let took = started.elapsed().as_micros() as u64;
             self.k1_tried += 1;
             self.k1_last = took;
-            self.k1_why[55] += self.values.steps;
+            let (steps, made) = if self.k2_on { (self.k2.heap.steps, self.k2.heap.made()) } else { (self.values.steps, self.values.made()) };
+            self.k1_why[55] += steps;
             if k1_yes {
                 self.k1_accepted += 1;
                 self.k1_won += took;
-                self.k1_vals += self.values.made() as u64;
-                self.k1_evals += self.values.steps;
+                self.k1_vals += made as u64;
+                self.k1_evals += steps;
                 if self.k1 == 1 {
                     return Ok(());
                 }

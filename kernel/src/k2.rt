@@ -1,0 +1,1770 @@
+//! K2, a kernel over the values of `heap.rt`. **Experimental: no verdict rests on it.** It runs
+//! in K1's place when `ORLEANS_K2` is set, under the same rules: Lean 4.38's only, on the type
+//! and the value of one definition or theorem, and it answers "accepted" or nothing. Nothing is
+//! a failure, a limit, or a case it doesn't do, and K0 then checks the declaration from fresh
+//! state.
+//!
+//! What differs from K1, and whose idea it is:
+//! - Checking goes over values, not over terms in environments (AITP). A value that was checked
+//!   is found by its number, and stays checked for the session: its level parameters stand for
+//!   every declaration's, its constants are before every later declaration, and its variables
+//!   carry their types.
+//! - A function is checked against the type it has to have (AITP): down both at once, and a
+//!   domain that is the wanted one as it stands is a type because that one is.
+//! - Whether something can be a proof is read off its head's declared type where that says it
+//!   (lojok, slean, AITP), and its type is inferred only where it doesn't.
+//! - Two functions, or two function types, are compared down their binders in two frames, with
+//!   values made for the domains and the last bodies only (slean).
+//!
+//! What it may do and Lean may not, it doesn't: a recursor whose major premise is a proof stays
+//! as it is unless it has rule K, and so does one whose type has no large elimination.
+
+use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known};
+use crate::heap::{Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, CLASS, DATA, NO, OK, OP_SHIFT, PROOF};
+use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
+use crate::level::{Levels, Stop};
+use crate::term::{Memo, APP, CONST, LAM, LET, MDATA, PI, SORT};
+use orleans_nat as nat;
+use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, K, PARTIAL, UNSAFE};
+use orleans_term::{DeclKind, Store};
+
+const NONE: u32 = 0xffff_ffff;
+
+/// How many steps K2 takes on one declaration before it leaves it to K0.
+const FUEL: u64 = 20_000;
+/// How many steps of evaluation for each of those.
+const EVALS: u64 = 8;
+/// How many it takes on the arguments of an abbreviation before it unfolds both sides.
+const PROBE: u64 = 256;
+/// How deep K2's functions call themselves.
+const DEPTH: u32 = 20_000;
+/// How many values a session may hold when a declaration starts.
+const SESSION: usize = 1 << 16;
+
+/// The operations on literals: one more than their place among `Heap`'s names. The first
+/// fourteen are `check::NAT_OPS`.
+const OP_BEQ: u32 = 8;
+const OP_BLE: u32 = 9;
+const OP_SUCC: u32 = 15;
+const OP_SIZE: u32 = 16;
+const OP_GET: u32 = 17;
+
+/// `counts`: K1's, in its order, so that one report does for both.
+const TYPE: usize = 0;
+const INFER: usize = 1;
+const CORE: usize = 2;
+const UNFOLD: usize = 4;
+const SAME: usize = 5;
+const IOTA: usize = 6;
+
+/// A recursor.
+#[derive(Clone, Copy, Drop)]
+struct Rec {
+    /// How many arguments its rules take before the fields, and which argument is the major
+    /// premise.
+    first: u32,
+    major: u32,
+    params: u32,
+    flags: u32,
+    /// The declaration of the major premise's type.
+    induct: u32,
+    /// Where the count of its rules is in the store's lists, and where their values start in
+    /// `rules`.
+    at: u32,
+    values: u32,
+}
+
+/// `Rec::flags`: it reduces at all; it has rule K; its major premise is never a proof; the major
+/// premise's type is a structure with eta.
+const R_REDUCES: u32 = 1;
+const R_K: u32 = 2;
+const R_DATA: u32 = 4;
+const R_ETA: u32 = 8;
+
+#[derive(Drop)]
+pub struct K2 {
+    pub heap: Heap,
+    known: Known,
+    pub nat_max: u64,
+    fuel: u64,
+    /// Why it gave the last declaration up, by K1's numbers.
+    pub reason: u32,
+    /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
+    eager: bool,
+    /// Pairs of values, the lower first: 1 if they are equal, 2 if they weren't found so.
+    pairs: Memo,
+    /// Each value's weak-head normal form, or 0.
+    full: Vec<u32>,
+    recs: Vec<Rec>,
+    rules: Vec<u32>,
+    /// What each declaration's type says of its applications (`info`), or 0. Never forgotten.
+    infos: Vec<u32>,
+    units: Memo,
+    pub counts: Vec<u64>,
+}
+
+fn key(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+fn kind_of(s: &Store, term: u32) -> u32 {
+    s.nodes[term as usize].head & 15
+}
+
+/// How many binders of a kind stand one in the body of another from `term` on.
+fn binders(s: &Store, term: u32, kind: u32) -> usize {
+    let mut t = term;
+    let mut n = 0;
+    while kind_of(s, t) == kind {
+        t = if kind == LET { s.nodes[t as usize].c } else { s.nodes[t as usize].b };
+        n += 1;
+    }
+    n
+}
+
+/// Whether the body of a binder may read its variable.
+fn reads(s: &Store, body: u32) -> bool {
+    let t = s.nodes[body as usize];
+    !t.mask_is_exact() || t.mask & 1 != 0
+}
+
+fn past_mdata(s: &Store, term: u32) -> u32 {
+    let mut t = term;
+    while kind_of(s, t) == MDATA {
+        t = s.nodes[t as usize].a;
+    }
+    t
+}
+
+/// The function at the head of a term, and how many arguments it has.
+fn head_of(s: &Store, term: u32) -> (u32, u32) {
+    let mut t = past_mdata(s, term);
+    let mut n = 0;
+    while kind_of(s, t) == APP {
+        t = past_mdata(s, s.nodes[t as usize].a);
+        n += 1;
+    }
+    (t, n)
+}
+
+fn larger(a: u32, b: u32) -> u32 {
+    if a < b { b } else { a }
+}
+
+/// `check::Checker::compare_hints` on declarations of the store.
+fn compare_hints(s: &Store, d1: u32, d2: u32) -> i32 {
+    let h1 = s.decls[d1 as usize].hint;
+    let h2 = s.decls[d2 as usize].hint;
+    let r1 = h1 != HINT_OPAQUE && h1 != HINT_ABBREV;
+    let r2 = h2 != HINT_OPAQUE && h2 != HINT_ABBREV;
+    if h1 == h2 {
+        0
+    } else if r1 && r2 {
+        if h1 > h2 { -1 } else { 1 }
+    } else if h1 == HINT_OPAQUE {
+        1
+    } else if h2 == HINT_OPAQUE {
+        -1
+    } else if h1 == HINT_ABBREV {
+        -1
+    } else {
+        1
+    }
+}
+
+impl K2 {
+    pub fn new(s: &Store, levels: Levels, known: Known, nat_ops: &[u32]) -> K2 {
+        let mut names: Vec<u32> = Vec::new();
+        names.extend_from_slice(nat_ops);
+        names.push(known.nat_succ);
+        names.push(known.byte_array_size);
+        names.push(known.byte_array_get);
+        K2 {
+            heap: Heap::new(levels, names),
+            known,
+            nat_max: 0,
+            fuel: 0,
+            reason: 0,
+            eager: false,
+            pairs: Memo::new(),
+            full: Vec::new(),
+            recs: Vec::new(),
+            rules: Vec::new(),
+            infos: Vec::zeroed(s.decls.len()),
+            units: Memo::new(),
+            counts: Vec::zeroed(16),
+        }
+    }
+
+    /// Whether K2 accepts the definition or theorem `d`, whose place in the replay is `place`:
+    /// its level parameters, its type, for a theorem that the type is a proposition, and its
+    /// value. `false` says nothing.
+    ///
+    /// Values and what was found of them last for a session. It ends when it holds more than
+    /// `SESSION` values, all of it together, and when a thread goes back to an earlier
+    /// declaration, for which some of the constants met don't exist.
+    pub fn decl(&mut self, s: &Store, env: &Env, d: usize, place: u32, budget: u64) -> bool {
+        self.reason = 0;
+        if s.shared.len() == 0 || s.decls[d].params as usize >= s.lists.len() {
+            self.reason = 9;
+            return false;
+        }
+        if self.heap.vals.len() > SESSION || place < self.heap.place {
+            self.heap.reset();
+            self.pairs.clear();
+            self.full.truncate(0);
+            self.recs.truncate(0);
+            self.rules.truncate(0);
+            self.units.clear();
+        }
+        self.fuel = if budget != 0 { budget } else { FUEL };
+        self.eager = false;
+        self.heap.next_declaration(place, self.fuel * EVALS);
+        match self.decl_core(s, env, d) {
+            Ok(()) => true,
+            Err(_) => {
+                if self.reason == 0 {
+                    self.reason = 10;
+                }
+                false
+            }
+        }
+    }
+
+    fn decl_core(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+        let decl = s.decls[d];
+        let at = decl.params as usize;
+        let n = s.lists[at] as usize;
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n {
+                if s.lists[at + 1 + i] == s.lists[at + 1 + j] {
+                    return Err(self.fail(9));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let sub = self.heap.own_params(s, decl.params)?;
+        let ty = self.heap.eval_closed(s, env, decl.ty, sub)?;
+        let level = self.check_type(s, env, ty, 0)?;
+        if decl.kind == DeclKind::Thm && level != 0 {
+            return Err(self.fail(12));
+        }
+        let value = self.heap.eval_closed(s, env, decl.value, sub)?;
+        self.check_against(s, env, value, ty, 0)
+    }
+
+    /// Why K2 gives a declaration up: the first reason is kept, for the experiment's counts.
+    fn fail(&mut self, why: u32) -> Stop {
+        if self.reason == 0 {
+            self.reason = why;
+        }
+        Stop::Later
+    }
+
+    fn step(&mut self, depth: u32) -> Result<(), Stop> {
+        if self.fuel == 0 || depth > DEPTH || self.heap.is_full() {
+            return Err(self.fail(1));
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+
+    // What declarations' types say.
+
+    /// What the type of the declaration `d` says of its applications: bits 0 and 1 whether one
+    /// is a proof (1 yes, 2 no, 0 not said), however many arguments it has; bits 2 and 3 the
+    /// same of whether one with as many arguments as the type has binders is a proposition;
+    /// from bit 8 on that number.
+    ///
+    /// For `c : (x : A) → B x` with `B x : Sort l`, `(x : A) → B x` is a proposition just when
+    /// `B x` is, so what holds of all the arguments holds of any number of them.
+    fn info(&mut self, s: &Store, d: u32) -> u32 {
+        let known = self.infos[d as usize];
+        if known != 0 {
+            return known;
+        }
+        let decl = s.decls[d as usize];
+        let mut end = past_mdata(s, decl.ty);
+        let mut n = 0;
+        while kind_of(s, end) == PI {
+            end = past_mdata(s, s.nodes[end as usize].b);
+            n += 1;
+        }
+        let mut proof = 0;
+        let mut prop = 0;
+        if kind_of(s, end) == SORT {
+            proof = 2;
+            prop = self.zero_or_not(s, s.nodes[end as usize].a);
+        } else {
+            let (h, k) = head_of(s, end);
+            let name = s.nodes[h as usize].a as usize;
+            if kind_of(s, h) == CONST && name < s.decl_of.len() && s.decl_of[name] != 0 {
+                let mut t = past_mdata(s, s.decls[(s.decl_of[name] - 1) as usize].ty);
+                let mut i = 0;
+                while i < k && kind_of(s, t) == PI {
+                    t = past_mdata(s, s.nodes[t as usize].b);
+                    i += 1;
+                }
+                if i == k && kind_of(s, t) == SORT {
+                    proof = self.zero_or_not(s, s.nodes[t as usize].a);
+                }
+            }
+        }
+        if decl.kind == DeclKind::Thm {
+            // Its type is a proposition, or the file is rejected for it.
+            proof = 1;
+        }
+        let n: u32 = if n < 0xffff { n } else { 0xffff };
+        let r = (1 << 31) | (n << 8) | (prop << 2) | proof;
+        self.infos[d as usize] = r;
+        r
+    }
+
+    /// 1 if a level of the store is zero, 2 if it is above zero whatever its parameters are.
+    fn zero_or_not(&self, s: &Store, level: u32) -> u32 {
+        if self.heap.levels.normalizes_to_zero(s, level) {
+            return 1;
+        }
+        match self.heap.levels.is_not_zero(level) {
+            Ok(true) => 2,
+            _ => 0,
+        }
+    }
+
+    /// Whether a type is a proposition, where its head says it: 1 yes, 2 no, 0 not said.
+    fn prop_class(&mut self, s: &Store, ty: u32) -> u32 {
+        let val = self.heap.look(ty);
+        let tag = val.tag();
+        if tag == T_SORT {
+            return 2;
+        }
+        let (d, n) = if tag == T_CONST {
+            (val.a, 0)
+        } else if tag == T_APP {
+            let h = self.heap.look(val.a);
+            if h.tag() != T_CONST {
+                return 0;
+            }
+            (h.a, val.c)
+        } else {
+            return 0;
+        };
+        let info = self.info(s, d);
+        if (info >> 8) & 0xffff == n && n < 0xffff { (info >> 2) & 3 } else { 0 }
+    }
+
+    /// Whether a value is a proof, where its head or a type already found says it.
+    fn proof_class(&mut self, s: &Store, v: u32) -> u32 {
+        let val = self.heap.look(v);
+        let known = val.bits & (PROOF | DATA);
+        if known != 0 {
+            return known;
+        }
+        let tag = val.tag();
+        let mut c = if tag == T_APP {
+            let h = self.heap.look(val.a);
+            if h.tag() == T_CONST { self.info(s, h.a) & 3 } else { 0 }
+        } else if tag == T_CONST {
+            self.info(s, val.a) & 3
+        } else if tag == T_LAM || tag == T_LET || tag == T_PROJ || tag == T_VAR {
+            0
+        } else {
+            2
+        };
+        if c == 0 && val.ty != 0 {
+            c = self.prop_class(s, val.ty);
+        }
+        if c == 0 {
+            return 0;
+        }
+        let bit = if c == 1 { PROOF } else { DATA };
+        self.heap.vals[v as usize].bits |= bit;
+        bit
+    }
+
+    fn is_proof(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<bool, Stop> {
+        let c = self.proof_class(s, v);
+        if c != 0 {
+            return Ok(c == PROOF);
+        }
+        let val = self.heap.look(v);
+        let yes = if val.tag() == T_LAM {
+            // A function is a proof just when its body is one.
+            self.step(depth)?;
+            let dom = self.heap.domain(s, env, v)?;
+            let x = self.heap.variable(val.top(), dom);
+            let body = self.heap.body(s, env, v, x)?;
+            self.is_proof(s, env, body, depth + 1)?
+        } else {
+            let ty = self.type_of(s, env, v, depth + 1)?;
+            self.is_prop(s, env, ty, depth + 1)?
+        };
+        self.heap.vals[v as usize].bits |= if yes { PROOF } else { DATA };
+        Ok(yes)
+    }
+
+    /// Whether a type is a proposition.
+    fn is_prop(&mut self, s: &Store, env: &Env, ty: u32, depth: u32) -> Result<bool, Stop> {
+        let c = self.prop_class(s, ty);
+        if c != 0 {
+            return Ok(c == 1);
+        }
+        let val = self.heap.look(ty);
+        if val.tag() == T_TLAM {
+            return self.is_proof(s, env, val.a, depth + 1);
+        }
+        if val.tag() == T_PI && val.ty == 0 {
+            // `(x : A) → B` is a proposition just when `B` is.
+            self.step(depth)?;
+            let dom = self.heap.domain(s, env, ty)?;
+            let x = self.heap.variable(val.top(), dom);
+            let body = self.heap.body(s, env, ty, x)?;
+            return self.is_prop(s, env, body, depth + 1);
+        }
+        let sort = self.type_of(s, env, ty, depth + 1)?;
+        Ok(self.level_of(s, env, sort, depth)? == 0)
+    }
+
+    // Types.
+
+    /// The level of a sort: the value is one, or reduces to one.
+    fn level_of(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(v);
+        if val.tag() == T_SORT {
+            return Ok(val.a);
+        }
+        let w = self.whnf(s, env, v, depth + 1)?;
+        let val = self.heap.look(w);
+        if val.tag() == T_SORT { Ok(val.a) } else { Err(self.fail(2)) }
+    }
+
+    /// A function type: the value is one, or reduces to one.
+    fn pi_of(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let tag = self.heap.look(v).tag();
+        if tag == T_PI || tag == T_TLAM {
+            return Ok(v);
+        }
+        let w = self.whnf(s, env, v, depth + 1)?;
+        let tag = self.heap.look(w).tag();
+        if tag == T_PI || tag == T_TLAM { Ok(w) } else { Err(self.fail(3)) }
+    }
+
+    /// The result of a function type at an argument.
+    fn result(&mut self, s: &Store, env: &Env, w: u32, x: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(w);
+        if val.tag() == T_TLAM {
+            let body = self.heap.body(s, env, val.a, x)?;
+            self.type_of(s, env, body, depth + 1)
+        } else {
+            self.heap.body(s, env, w, x)
+        }
+    }
+
+    /// The type of a value, without checks.
+    fn type_of(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(v);
+        if val.ty != 0 {
+            return Ok(val.ty);
+        }
+        self.counts[TYPE] += 1;
+        self.step(depth)?;
+        let tag = val.tag();
+        let ty = if tag == T_APP {
+            let f = self.type_of(s, env, val.a, depth + 1)?;
+            self.type_at(s, env, f, Run { at: val.b, n: val.c }, depth)?
+        } else if tag == T_LAM {
+            self.heap.type_of_function(v)
+        } else if tag == T_CONST {
+            self.heap.eval_for(s, env, val, s.decls[val.a as usize].ty)?
+        } else if tag == T_PROJ {
+            let of = self.type_of(s, env, val.c, depth + 1)?;
+            self.proj_type(s, env, of, val, depth)?
+        } else if tag == T_PI {
+            self.pi_sort(s, env, val, false, depth)?
+        } else if tag == T_LET {
+            let body = self.heap.zeta(s, env, v)?;
+            self.type_of(s, env, body, depth + 1)?
+        } else if tag == T_SORT {
+            let up = self.heap.levels.succ(val.a)?;
+            self.heap.sort(s, up)?
+        } else if tag == T_VAR {
+            val.b
+        } else if tag == T_TLAM {
+            let dom = self.heap.domain(s, env, v)?;
+            let sort = self.type_of(s, env, dom, depth + 1)?;
+            let l = self.level_of(s, env, sort, depth)?;
+            let x = self.heap.variable(val.top(), dom);
+            let body = self.result(s, env, v, x, depth)?;
+            let sort = self.type_of(s, env, body, depth + 1)?;
+            let m = self.level_of(s, env, sort, depth)?;
+            let level = self.heap.levels.imax_flat(s, l, m)?;
+            self.heap.sort(s, level)?
+        } else if tag == T_NAT || tag == T_BIG {
+            let limbs = if tag == T_BIG { val.b as usize } else { 1 };
+            if nat_bytes(limbs) > self.nat_max {
+                return Err(self.fail(9));
+            }
+            self.heap.named(s, env, self.known.nat)?
+        } else if tag == T_STR {
+            self.heap.named(s, env, self.known.string)?
+        } else if tag == T_BYTES {
+            self.heap.named(s, env, self.known.byte_array)?
+        } else {
+            return Err(self.fail(4));
+        };
+        self.heap.vals[v as usize].ty = ty;
+        Ok(ty)
+    }
+
+    /// The type `ty` of a function at arguments: down its binders in one frame, with no value
+    /// made for the types in between.
+    fn type_at(&mut self, s: &Store, env: &Env, ty: u32, run: Run, depth: u32) -> Result<u32, Stop> {
+        let mut ty = ty;
+        let mut i = 0;
+        while i < run.n {
+            let w = self.pi_of(s, env, ty, depth)?;
+            let mut val = self.heap.look(w);
+            let of_function = val.tag() == T_TLAM;
+            if of_function {
+                val = self.heap.look(val.a);
+            }
+            let want = if of_function { LAM } else { PI };
+            let mut frame = self.heap.open(s, val, (run.n - i) as usize);
+            let mut term = val.a;
+            while i < run.n && kind_of(s, term) == want {
+                let x = self.heap.args[(run.at + i) as usize];
+                self.heap.bind(&mut frame, x);
+                term = s.nodes[term as usize].b;
+                i += 1;
+            }
+            ty = self.heap.eval_in(s, env, &frame, term)?;
+            self.heap.close(frame);
+            if of_function {
+                ty = self.type_of(s, env, ty, depth + 1)?;
+            }
+        }
+        Ok(ty)
+    }
+
+    /// `infer_pi`: the sort of a function type, with its domains and its result checked to be
+    /// types if `check`.
+    fn pi_sort(&mut self, s: &Store, env: &Env, val: Value, check: bool, depth: u32) -> Result<u32, Stop> {
+        let mut levels: Vec<u32> = Vec::new();
+        let mut frame = self.heap.open(s, val, binders(s, val.a, PI));
+        let mut top = val.top();
+        let mut term = val.a;
+        let last = loop {
+            let t = s.nodes[term as usize];
+            let is_pi = t.head & 15 == PI;
+            let part = self.heap.eval_in(s, env, &frame, if is_pi { t.a } else { term })?;
+            let sort = if check { self.check(s, env, part, depth + 1)? } else { self.type_of(s, env, part, depth + 1)? };
+            let level = self.level_of(s, env, sort, depth)?;
+            if !is_pi {
+                break level;
+            }
+            levels.push(level);
+            let x = if reads(s, t.b) {
+                let x = self.heap.variable(top, part);
+                top += 1;
+                x
+            } else {
+                0
+            };
+            self.heap.bind(&mut frame, x);
+            term = t.b;
+        };
+        self.heap.close(frame);
+        let mut level = last;
+        let mut i = levels.len();
+        while i > 0 {
+            i -= 1;
+            level = self.heap.levels.imax_flat(s, levels[i], level)?;
+        }
+        self.heap.sort(s, level)
+    }
+
+    /// `infer_proj`, by Lean 4.38's rules: the type of the projection `p`, of a structure whose
+    /// type is `of`.
+    fn proj_type(&mut self, s: &Store, env: &Env, of: u32, p: Value, depth: u32) -> Result<u32, Stop> {
+        let w = self.whnf(s, env, of, depth + 1)?;
+        let wv = self.heap.look(w);
+        let (h, run) = if wv.tag() == T_APP { (wv.a, Run { at: wv.b, n: wv.c }) } else { (w, Run { at: 0, n: 0 }) };
+        let hv = self.heap.look(h);
+        if hv.tag() != T_CONST {
+            return Err(self.fail(11));
+        }
+        let decl = s.decls[hv.a as usize];
+        let more = decl.more as usize;
+        if decl.name != p.a || decl.kind != DeclKind::Induct || decl.flags & HAS_PROJECTIONS == 0 || run.n != s.lists[more] {
+            return Err(self.fail(11));
+        }
+        let ctors = more + 4 + s.lists[more + 3] as usize;
+        if s.lists[ctors] != 1 {
+            return Err(self.fail(11));
+        }
+        let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
+        if s.lists[s.decls[ctor as usize].params as usize] != s.lists[decl.params as usize] {
+            return Err(self.fail(11));
+        }
+        let c = self.heap.constant(s, ctor, hv.b);
+        let ty = self.type_of(s, env, c, depth + 1)?;
+        let mut ty = self.type_at(s, env, ty, run, depth)?;
+        let mut k = 0;
+        while k < p.b {
+            let w = self.pi_of(s, env, ty, depth)?;
+            let val = self.heap.look(w);
+            if val.tag() != T_PI {
+                return Err(self.fail(11));
+            }
+            let mut frame = self.heap.open(s, val, (p.b - k) as usize);
+            let mut term = val.a;
+            while k < p.b && kind_of(s, term) == PI {
+                let body = s.nodes[term as usize].b;
+                let x = if reads(s, body) { self.heap.projection(p.a, k, p.c) } else { 0 };
+                self.heap.bind(&mut frame, x);
+                term = body;
+                k += 1;
+            }
+            ty = self.heap.eval_in(s, env, &frame, term)?;
+            self.heap.close(frame);
+        }
+        let w = self.pi_of(s, env, ty, depth)?;
+        self.heap.domain(s, env, w)
+    }
+
+    // Checking.
+
+    /// The type of a value, with every part of it checked as Lean's `infer_type_core` does.
+    fn check(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(v);
+        if val.bits & OK != 0 {
+            return self.type_of(s, env, v, depth);
+        }
+        self.counts[INFER] += 1;
+        self.step(depth)?;
+        let tag = val.tag();
+        let ty = if tag == T_APP {
+            let f = self.check(s, env, val.a, depth + 1)?;
+            self.check_args(s, env, f, Run { at: val.b, n: val.c }, depth)?
+        } else if tag == T_LAM {
+            self.check_function(s, env, val, depth)?;
+            self.heap.type_of_function(v)
+        } else if tag == T_PI {
+            self.pi_sort(s, env, val, true, depth)?
+        } else if tag == T_LET {
+            let body = self.check_let(s, env, val, depth)?;
+            self.check(s, env, body, depth + 1)?
+        } else if tag == T_PROJ {
+            let of = self.check(s, env, val.c, depth + 1)?;
+            self.proj_type(s, env, of, val, depth)?
+        } else {
+            if tag == T_CONST && s.decls[val.a as usize].flags & (UNSAFE | PARTIAL) != 0 {
+                return Err(self.fail(5));
+            }
+            self.type_of(s, env, v, depth)?
+        };
+        let there = &mut self.heap.vals[v as usize];
+        there.bits |= OK;
+        there.ty = ty;
+        Ok(ty)
+    }
+
+    /// The level of a type, which is checked to be one.
+    fn check_type(&mut self, s: &Store, env: &Env, ty: u32, depth: u32) -> Result<u32, Stop> {
+        let sort = self.check(s, env, ty, depth + 1)?;
+        self.level_of(s, env, sort, depth)
+    }
+
+    /// The parts of a function that nothing says the type of.
+    fn check_function(&mut self, s: &Store, env: &Env, val: Value, depth: u32) -> Result<(), Stop> {
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM));
+        let mut top = val.top();
+        let mut term = val.a;
+        while kind_of(s, term) == LAM {
+            let t = s.nodes[term as usize];
+            let dom = self.heap.eval_in(s, env, &frame, t.a)?;
+            self.check_type(s, env, dom, depth)?;
+            let x = if reads(s, t.b) {
+                let x = self.heap.variable(top, dom);
+                top += 1;
+                x
+            } else {
+                0
+            };
+            self.heap.bind(&mut frame, x);
+            term = t.b;
+        }
+        let body = self.heap.eval_in(s, env, &frame, term)?;
+        self.heap.close(frame);
+        self.check(s, env, body, depth + 1)?;
+        Ok(())
+    }
+
+    /// The types and values of a `let` and of those in its body, checked: the last body, with
+    /// the values in the places of the variables.
+    fn check_let(&mut self, s: &Store, env: &Env, val: Value, depth: u32) -> Result<u32, Stop> {
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LET));
+        let mut term = val.a;
+        while kind_of(s, term) == LET {
+            let t = s.nodes[term as usize];
+            let ty = self.heap.eval_in(s, env, &frame, t.a)?;
+            self.check_type(s, env, ty, depth)?;
+            let x = self.heap.eval_in(s, env, &frame, t.b)?;
+            self.check_against(s, env, x, ty, depth + 1)?;
+            self.heap.bind(&mut frame, x);
+            term = t.c;
+        }
+        let body = self.heap.eval_in(s, env, &frame, term)?;
+        self.heap.close(frame);
+        Ok(body)
+    }
+
+    /// The arguments of a function of the type `ty`, each checked against its domain: the
+    /// result's type.
+    fn check_args(&mut self, s: &Store, env: &Env, ty: u32, run: Run, depth: u32) -> Result<u32, Stop> {
+        let mut ty = ty;
+        let mut i = 0;
+        while i < run.n {
+            let w = self.pi_of(s, env, ty, depth)?;
+            let mut val = self.heap.look(w);
+            let of_function = val.tag() == T_TLAM;
+            if of_function {
+                val = self.heap.look(val.a);
+            }
+            let want = if of_function { LAM } else { PI };
+            let mut frame = self.heap.open(s, val, (run.n - i) as usize);
+            let mut term = val.a;
+            while i < run.n && kind_of(s, term) == want {
+                let t = s.nodes[term as usize];
+                let dom = self.heap.eval_in(s, env, &frame, t.a)?;
+                let x = self.heap.args[(run.at + i) as usize];
+                if self.is_eager(s, x) {
+                    // `eagerReduce _ _`: while its type is compared, numbers are computed in
+                    // terms with free variables too.
+                    let found = self.check(s, env, x, depth + 1)?;
+                    let before = self.eager;
+                    self.eager = true;
+                    let same = self.same(s, env, found, dom, depth + 1);
+                    self.eager = before;
+                    if !same? {
+                        return Err(self.fail(7));
+                    }
+                } else {
+                    self.check_against(s, env, x, dom, depth + 1)?;
+                }
+                self.heap.bind(&mut frame, x);
+                term = t.b;
+                i += 1;
+            }
+            ty = self.heap.eval_in(s, env, &frame, term)?;
+            self.heap.close(frame);
+            if of_function {
+                ty = self.type_of(s, env, ty, depth + 1)?;
+            }
+        }
+        Ok(ty)
+    }
+
+    fn is_eager(&self, s: &Store, x: u32) -> bool {
+        let val = self.heap.look(x);
+        if val.tag() != T_APP || val.c != 2 {
+            return false;
+        }
+        let h = self.heap.look(val.a);
+        h.tag() == T_CONST && s.decls[h.a as usize].name == self.known.eager_reduce
+    }
+
+    /// Checks a value to have the type `ty`, which is a type.
+    fn check_against(&mut self, s: &Store, env: &Env, v: u32, ty: u32, depth: u32) -> Result<(), Stop> {
+        let val = self.heap.look(v);
+        let checked = val.bits & OK != 0;
+        if checked && val.ty == ty {
+            return Ok(());
+        }
+        if !checked && val.tag() == T_LAM {
+            if self.check_down(s, env, v, ty, depth)? {
+                return Ok(());
+            }
+        } else if !checked && val.tag() == T_LET {
+            self.step(depth)?;
+            let body = self.check_let(s, env, val, depth)?;
+            self.check_against(s, env, body, ty, depth + 1)?;
+            self.heap.vals[v as usize].bits |= OK;
+            return Ok(());
+        }
+        let found = self.check(s, env, v, depth + 1)?;
+        if self.same(s, env, found, ty, depth + 1)? { Ok(()) } else { Err(self.fail(8)) }
+    }
+
+    /// A function against a function type, down the binders of both. `false` says that the
+    /// type isn't of a shape for this, and nothing was found.
+    ///
+    /// A domain that is the wanted one as it stands is a type, since the wanted one is. Any
+    /// other is checked to be a type before it is compared, as Lean does with each.
+    fn check_down(&mut self, s: &Store, env: &Env, v: u32, ty: u32, depth: u32) -> Result<bool, Stop> {
+        let w = self.pi_of(s, env, ty, depth)?;
+        let mut wv = self.heap.look(w);
+        if wv.tag() != T_PI {
+            return Ok(false);
+        }
+        self.counts[INFER] += 1;
+        self.step(depth)?;
+        let val = self.heap.look(v);
+        let mut top = larger(val.top(), wv.top());
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM));
+        let mut other = self.heap.open(s, wv, binders(s, wv.a, PI));
+        let mut term = val.a;
+        let mut want = wv.a;
+        loop {
+            // `term` is a function in `frame`, and `want` a function type in `other`.
+            let t = s.nodes[term as usize];
+            let p = s.nodes[want as usize];
+            let dom = self.heap.eval_in(s, env, &frame, t.a)?;
+            let wanted = self.heap.eval_in(s, env, &other, p.a)?;
+            if dom != wanted {
+                self.check_type(s, env, dom, depth)?;
+                if !self.same(s, env, dom, wanted, depth + 1)? {
+                    return Err(self.fail(8));
+                }
+            }
+            let x = if reads(s, t.b) || reads(s, p.b) {
+                let x = self.heap.variable(top, dom);
+                top += 1;
+                x
+            } else {
+                0
+            };
+            self.heap.bind(&mut frame, x);
+            self.heap.bind(&mut other, x);
+            term = t.b;
+            want = p.b;
+            if kind_of(s, term) == LAM && kind_of(s, want) == PI {
+                continue;
+            }
+            let rest = self.heap.eval_in(s, env, &other, want)?;
+            self.heap.close(other);
+            if kind_of(s, term) == LAM {
+                let w = self.pi_of(s, env, rest, depth)?;
+                wv = self.heap.look(w);
+                if wv.tag() == T_PI {
+                    top = larger(top, wv.top());
+                    other = self.heap.open(s, wv, binders(s, wv.a, PI));
+                    want = wv.a;
+                    continue;
+                }
+            }
+            let body = self.heap.eval_in(s, env, &frame, term)?;
+            self.heap.close(frame);
+            self.check_against(s, env, body, rest, depth + 1)?;
+            break;
+        }
+        self.heap.vals[v as usize].bits |= OK;
+        Ok(true)
+    }
+
+    // Reduction.
+
+    /// `whnf_core` on a value: functions at arguments, `let`s, projections of constructors and
+    /// recursors on constructors at the head, as far as they go.
+    fn core(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(v);
+        let tag = val.tag();
+        if tag != T_APP && tag != T_PROJ && tag != T_LET {
+            return Ok(v);
+        }
+        if val.core != 0 {
+            return Ok(val.core);
+        }
+        let mut w = v;
+        loop {
+            let next = self.core_step(s, env, w, depth)?;
+            if next == 0 {
+                break;
+            }
+            w = next;
+            let val = self.heap.look(w);
+            let tag = val.tag();
+            if tag != T_APP && tag != T_PROJ && tag != T_LET {
+                break;
+            }
+            if val.core != 0 {
+                w = val.core;
+                break;
+            }
+        }
+        self.heap.vals[v as usize].core = w;
+        let tag = self.heap.look(w).tag();
+        if tag == T_APP || tag == T_PROJ {
+            self.heap.vals[w as usize].core = w;
+        }
+        Ok(w)
+    }
+
+    /// One reduction at the head of an application, a projection or a `let`, or 0.
+    fn core_step(&mut self, s: &Store, env: &Env, w: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(w);
+        let tag = val.tag();
+        if tag == T_APP {
+            let run = Run { at: val.b, n: val.c };
+            let h = self.heap.look(val.a);
+            let ht = h.tag();
+            if ht == T_CONST {
+                let class = h.core & CLASS;
+                if class == C_REC {
+                    self.counts[CORE] += 1;
+                    self.step(depth)?;
+                    return self.iota(s, env, val, depth);
+                }
+                if class == C_QUOT {
+                    self.step(depth)?;
+                    return self.quot(s, env, val, h, depth);
+                }
+                return Ok(0);
+            }
+            if ht == T_LAM {
+                self.counts[CORE] += 1;
+                self.step(depth)?;
+                return self.heap.beta(s, env, val.a, &[run]);
+            }
+            if ht == T_PROJ || ht == T_LET {
+                let f = self.core(s, env, val.a, depth + 1)?;
+                if f == val.a {
+                    return Ok(0);
+                }
+                return if self.heap.look(f).tag() == T_LAM { self.heap.beta(s, env, f, &[run]) } else { Ok(self.heap.apply(f, run)) };
+            }
+            return Ok(0);
+        }
+        self.counts[CORE] += 1;
+        self.step(depth)?;
+        if tag == T_PROJ { self.proj(s, env, val, depth) } else { self.heap.zeta(s, env, w) }
+    }
+
+    /// A projection of a constructor's application: the field, or 0.
+    fn proj(&mut self, s: &Store, env: &Env, p: Value, depth: u32) -> Result<u32, Stop> {
+        let m = self.whnf(s, env, p.c, depth + 1)?;
+        let mv = self.heap.look(m);
+        if mv.tag() == T_STR && p.a == self.known.string && p.b == 0 {
+            // `String` has eta, so a literal has its first projection.
+            return Ok(self.heap.make(T_BYTES, mv.a, mv.b, 0, 0));
+        }
+        if mv.tag() != T_APP {
+            return Ok(0);
+        }
+        let h = self.heap.look(mv.a);
+        if h.tag() != T_CONST || h.core & CLASS != C_CTOR {
+            return Ok(0);
+        }
+        let more = s.decls[h.a as usize].more as usize;
+        let at = s.lists[more + 2] + p.b;
+        if s.lists[more] != p.a || at >= mv.c {
+            return Ok(0);
+        }
+        Ok(self.heap.args[(mv.b + at) as usize])
+    }
+
+    /// `quot_reduce_rec`: `Quot.lift` and `Quot.ind` at a `Quot.mk`, or 0.
+    fn quot(&mut self, s: &Store, env: &Env, val: Value, h: Value, depth: u32) -> Result<u32, Stop> {
+        let name = s.decls[h.a as usize].name;
+        let at = if name == self.known.quot_lift {
+            5
+        } else if name == self.known.quot_ind {
+            4
+        } else {
+            return Ok(0);
+        };
+        if val.c <= at || env.quot >= self.heap.place {
+            return Ok(0);
+        }
+        let mk = self.whnf(s, env, self.heap.args[(val.b + at) as usize], depth + 1)?;
+        let mv = self.heap.look(mk);
+        if mv.tag() != T_APP || mv.c != 3 {
+            return Ok(0);
+        }
+        let mh = self.heap.look(mv.a);
+        if mh.tag() != T_CONST || s.decls[mh.a as usize].name != self.known.quot_mk {
+            return Ok(0);
+        }
+        let f = self.heap.args[val.b as usize + 3];
+        self.heap.beta(s, env, f, &[Run { at: mv.b + 2, n: 1 }, Run { at: val.b + at + 1, n: val.c - at - 1 }])
+    }
+
+    /// What there is to know of a recursor, by its constant; found once a session.
+    fn rec(&mut self, s: &Store, env: &Env, c: u32) -> Rec {
+        let cv = self.heap.look(c);
+        if cv.unfold != 0 {
+            return self.recs[cv.unfold as usize - 1];
+        }
+        let decl = s.decls[cv.a as usize];
+        let more = decl.more as usize;
+        let params = s.lists[more];
+        let first = params + s.lists[more + 2] + s.lists[more + 3];
+        let major = first + s.lists[more + 1];
+        let at = more + 5 + s.lists[more + 4] as usize;
+        let count = s.lists[at];
+        let mut flags = if decl.flags & K != 0 { R_K } else { 0 };
+        let mut induct = NONE;
+        // `get_major_induct`: the head of the major premise's type.
+        let mut t = decl.ty;
+        let mut k = 0;
+        while k < major && kind_of(s, t) == PI {
+            t = s.nodes[t as usize].b;
+            k += 1;
+        }
+        if kind_of(s, t) == PI {
+            let (h, _) = head_of(s, s.nodes[t as usize].a);
+            if kind_of(s, h) == CONST {
+                if let Ok(i) = self.heap.visible(s, env, s.nodes[h as usize].a) {
+                    let ind = s.decls[i as usize];
+                    if ind.kind == DeclKind::Induct {
+                        induct = i;
+                        // A type without large elimination has a recursor that never reduces.
+                        if count != 0 && ind.flags & HAS_LARGE_ELIM != 0 {
+                            flags |= R_REDUCES;
+                        }
+                        if ind.flags & HAS_ETA != 0 {
+                            flags |= R_ETA;
+                        }
+                        let mut e = ind.ty;
+                        while kind_of(s, e) == PI {
+                            e = s.nodes[e as usize].b;
+                        }
+                        if kind_of(s, e) == SORT && self.zero_or_not(s, s.nodes[e as usize].a) == 2 {
+                            flags |= R_DATA;
+                        }
+                    }
+                }
+            }
+        }
+        let rec = Rec { first, major, params, flags, induct, at: at as u32, values: self.rules.len() as u32 };
+        k = 0;
+        while k < count {
+            self.rules.push(0);
+            k += 1;
+        }
+        self.recs.push(rec);
+        self.heap.vals[c as usize].unfold = self.recs.len() as u32;
+        rec
+    }
+
+    /// A recursor's rule `k` as a value at the recursor's levels, or 0 if it hasn't a binder for
+    /// each argument that it is given.
+    fn rule(&mut self, s: &Store, env: &Env, c: u32, rec: Rec, k: u32) -> Result<u32, Stop> {
+        let slot = (rec.values + k) as usize;
+        if self.rules[slot] != 0 {
+            return Ok(self.rules[slot]);
+        }
+        let at = (rec.at + 1 + 3 * k) as usize;
+        let rhs = s.lists[at + 2];
+        if binders(s, rhs, LAM) < (rec.first + s.lists[at + 1]) as usize {
+            return Ok(0);
+        }
+        let v = self.heap.eval_for(s, env, self.heap.look(c), rhs)?;
+        self.rules[slot] = v;
+        Ok(v)
+    }
+
+    /// A recursor on a constructor, `inductive_reduce_rec` by Lean 4.38's rules, or 0. For a
+    /// major premise that is a proof Lean has rule K and no reduction of the premise; here the
+    /// recursor stays.
+    fn iota(&mut self, s: &Store, env: &Env, w: Value, depth: u32) -> Result<u32, Stop> {
+        let rec = self.rec(s, env, w.a);
+        if rec.flags & R_REDUCES == 0 || w.c <= rec.major {
+            return Ok(0);
+        }
+        let major = self.heap.args[(w.b + rec.major) as usize];
+        let mut fields = Run { at: 0, n: 0 };
+        let mut rule = NONE;
+        if rec.flags & R_K != 0 {
+            // `to_cnstr_when_K`: the premise is its type's one constructor, if that has the
+            // premise's type.
+            let ty = self.type_of(s, env, major, depth + 1)?;
+            let app = self.whnf(s, env, ty, depth + 1)?;
+            let av = self.heap.look(app);
+            let (h, n) = if av.tag() == T_APP { (av.a, av.c) } else { (app, 0) };
+            let hv = self.heap.look(h);
+            if hv.tag() == T_CONST && hv.a == rec.induct {
+                let more = s.decls[rec.induct as usize].more as usize;
+                let ctors = more + 4 + s.lists[more + 3] as usize;
+                if s.lists[ctors] > 0 {
+                    let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
+                    let c = self.heap.constant(s, ctor, hv.b);
+                    let keep = if rec.params < n { rec.params } else { n };
+                    let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep }) };
+                    let its = self.type_of(s, env, made, depth + 1)?;
+                    if self.same(s, env, app, its, depth + 1)? {
+                        rule = 0;
+                    }
+                }
+            }
+        }
+        if rule == NONE {
+            if rec.flags & R_DATA == 0 && self.is_proof(s, env, major, depth + 1)? {
+                return Ok(0);
+            }
+            let mut m = self.whnf(s, env, major, depth + 1)?;
+            if self.is_number(m) {
+                m = self.unary(s, env, m)?;
+            }
+            let mv = self.heap.look(m);
+            let (h, run) = if mv.tag() == T_APP { (mv.a, Run { at: mv.b, n: mv.c }) } else { (m, Run { at: 0, n: 0 }) };
+            let hv = self.heap.look(h);
+            if hv.tag() == T_CONST && hv.core & CLASS == C_CTOR {
+                let ctor = s.decls[hv.a as usize];
+                let count = s.lists[rec.at as usize];
+                // Its place among the constructors, where the rules are in order.
+                let mut k = s.lists[ctor.more as usize + 1];
+                if k >= count || s.lists[(rec.at + 1 + 3 * k) as usize] != ctor.name {
+                    k = 0;
+                    while k < count && s.lists[(rec.at + 1 + 3 * k) as usize] != ctor.name {
+                        k += 1;
+                    }
+                    if k == count {
+                        return Ok(0);
+                    }
+                }
+                let n = s.lists[(rec.at + 2 + 3 * k) as usize];
+                if n > run.n {
+                    return Ok(0);
+                }
+                fields = Run { at: run.at + run.n - n, n };
+                rule = k;
+            } else if rec.flags & R_ETA != 0 {
+                // `to_cnstr_when_structure`: anything of a structure's type is the constructor
+                // at its projections.
+                let ty = self.type_of(s, env, m, depth + 1)?;
+                let app = self.whnf(s, env, ty, depth + 1)?;
+                let av = self.heap.look(app);
+                let hv = if av.tag() == T_APP { self.heap.look(av.a) } else { av };
+                if hv.tag() != T_CONST || hv.a != rec.induct || s.lists[rec.at as usize] != 1 {
+                    return Ok(0);
+                }
+                let name = s.decls[rec.induct as usize].name;
+                let n = s.lists[(rec.at + 2) as usize];
+                let mut parts: Vec<u32> = Vec::new();
+                let mut k = 0;
+                while k < n {
+                    parts.push(self.heap.projection(name, k, m));
+                    k += 1;
+                }
+                fields = Run { at: self.heap.args.len() as u32, n };
+                self.heap.args.extend_from_slice(&parts);
+                rule = 0;
+            } else {
+                return Ok(0);
+            }
+        }
+        let f = self.rule(s, env, w.a, rec, rule)?;
+        if f == 0 {
+            return Ok(0);
+        }
+        self.counts[IOTA] += 1;
+        let after = rec.major + 1;
+        self.heap.beta(s, env, f, &[Run { at: w.b, n: rec.first }, fields, Run { at: w.b + after, n: w.c - after }])
+    }
+
+    // Numbers.
+
+    /// Whether a value is a literal of `Nat`.
+    fn is_number(&self, v: u32) -> bool {
+        let tag = self.heap.look(v).tag();
+        tag == T_NAT || tag == T_BIG
+    }
+
+    /// A number as `Nat.zero` or `Nat.succ` of a number.
+    fn unary(&mut self, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let limbs = self.heap.limbs(v);
+        if limbs.len() == 0 {
+            return self.heap.named(s, env, self.known.nat_zero);
+        }
+        let less = self.heap.number(&nat::sub(&limbs, &[1]));
+        let succ = self.heap.named(s, env, self.known.nat_succ)?;
+        Ok(self.heap.apply_one(succ, less))
+    }
+
+    /// A number literal, or `Nat.zero`, which is 0: the literal, or 0 for anything else.
+    fn literal(&mut self, s: &Store, v: u32) -> u32 {
+        let val = self.heap.look(v);
+        let tag = val.tag();
+        if tag == T_NAT || tag == T_BIG {
+            v
+        } else if tag == T_CONST && val.b == 0 && s.decls[val.a as usize].name == self.known.nat_zero {
+            self.heap.small(0)
+        } else {
+            0
+        }
+    }
+
+    /// `reduce_nat`: an operation on literals, each argument one after `whnf`. 0 if it isn't.
+    fn operate(&mut self, s: &Store, env: &Env, op: u32, run: Run, depth: u32) -> Result<u32, Stop> {
+        let want = if op == OP_SUCC || op == OP_SIZE { 1 } else { 2 };
+        if run.n != want {
+            return Ok(0);
+        }
+        let x = self.whnf(s, env, self.heap.args[run.at as usize], depth + 1)?;
+        if op == OP_SIZE || op == OP_GET {
+            let bytes = self.heap.look(x);
+            if bytes.tag() != T_BYTES {
+                return Ok(0);
+            }
+            if op == OP_SIZE {
+                return Ok(self.heap.small(bytes.b as u64));
+            }
+            let i = self.whnf(s, env, self.heap.args[run.at as usize + 1], depth + 1)?;
+            let i = self.literal(s, i);
+            if i == 0 {
+                return Ok(0);
+            }
+            let byte = match nat::to_u64(&self.heap.limbs(i)) {
+                Some(i) => if i < bytes.b as u64 { s.text[bytes.a as usize + i as usize] as u64 } else { 0 },
+                None => 0,
+            };
+            return Ok(self.heap.small(byte));
+        }
+        let x = self.literal(s, x);
+        if x == 0 {
+            return Ok(0);
+        }
+        if op == OP_SUCC {
+            let v = nat::add(&self.heap.limbs(x), &[1]);
+            if nat_bytes(v.len()) > self.nat_max {
+                return Err(self.fail(9));
+            }
+            return Ok(self.heap.number(&v));
+        }
+        let y = self.whnf(s, env, self.heap.args[run.at as usize + 1], depth + 1)?;
+        let y = self.literal(s, y);
+        if y == 0 {
+            return Ok(0);
+        }
+        let xv = self.heap.look(x);
+        let yv = self.heap.look(y);
+        if xv.tag() == T_NAT && yv.tag() == T_NAT && self.nat_max >= 16 {
+            let a = ((xv.b as u64) << 32) | xv.a as u64;
+            let b = ((yv.b as u64) << 32) | yv.a as u64;
+            if op == OP_BEQ || op == OP_BLE {
+                return self.truth(s, env, if op == OP_BEQ { a == b } else { a <= b });
+            }
+            if let Some(r) = nat_small_op((op - 1) as usize, a, b) {
+                return Ok(self.heap.small(r));
+            }
+        }
+        let a = self.heap.limbs(x);
+        let b = self.heap.limbs(y);
+        if op == OP_BEQ || op == OP_BLE {
+            let c = nat::cmp(&a, &b);
+            return self.truth(s, env, if op == OP_BEQ { c == 0 } else { c <= 0 });
+        }
+        let r = nat_big_op((op - 1) as usize, &a, &b, self.nat_max)?;
+        Ok(self.heap.number(&r))
+    }
+
+    fn truth(&mut self, s: &Store, env: &Env, holds: bool) -> Result<u32, Stop> {
+        self.heap.named(s, env, if holds { self.known.bool_true } else { self.known.bool_false })
+    }
+
+    // Unfolding.
+
+    /// One unfolding of the definition at a value's head, or under a projection at its head;
+    /// `NO` if there is none. An operation on literals is computed instead.
+    fn unfold(&mut self, s: &Store, env: &Env, w: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(w);
+        let applied = val.tag() == T_APP;
+        let h = if applied { val.a } else { w };
+        let hv = if applied { self.heap.look(h) } else { val };
+        let run = if applied { Run { at: val.b, n: val.c } } else { Run { at: 0, n: 0 } };
+        if hv.tag() == T_PROJ {
+            if val.unfold != 0 {
+                return Ok(val.unfold);
+            }
+            self.step(depth)?;
+            let inner = self.unfold(s, env, hv.c, depth + 1)?;
+            let mut r = NO;
+            if inner != NO {
+                r = self.heap.projection(hv.a, hv.b, inner);
+                if applied {
+                    r = self.heap.apply(r, run);
+                }
+            }
+            self.heap.vals[w as usize].unfold = r;
+            return Ok(r);
+        }
+        if hv.tag() != T_CONST {
+            return Ok(NO);
+        }
+        if applied {
+            if val.unfold != 0 && !self.eager {
+                return Ok(val.unfold);
+            }
+            let op = hv.core >> OP_SHIFT;
+            if op != 0 && (val.top() == 0 || self.eager) {
+                let r = self.operate(s, env, op, run, depth)?;
+                if r != 0 {
+                    if val.top() == 0 {
+                        self.heap.vals[w as usize].unfold = r;
+                    }
+                    return Ok(r);
+                }
+            }
+        }
+        if hv.core & CLASS != C_DEF {
+            if applied {
+                self.heap.vals[w as usize].unfold = NO;
+            }
+            return Ok(NO);
+        }
+        self.counts[UNFOLD] += 1;
+        self.step(depth)?;
+        let mut body = hv.unfold;
+        if body == 0 {
+            body = self.heap.eval_for(s, env, hv, s.decls[hv.a as usize].value)?;
+            self.heap.vals[h as usize].unfold = body;
+        }
+        if !applied {
+            return Ok(body);
+        }
+        let r = self.heap.beta(s, env, body, &[run])?;
+        self.heap.vals[w as usize].unfold = r;
+        Ok(r)
+    }
+
+    /// `whnf` on a value: `core` and unfolding by turns.
+    fn whnf(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(v);
+        let tag = val.tag();
+        if tag == T_CONST {
+            if val.core & CLASS != C_DEF {
+                return Ok(v);
+            }
+        } else if tag == T_APP || tag == T_PROJ {
+            if val.core == v && val.unfold == NO {
+                return Ok(v);
+            }
+        } else if tag != T_LET {
+            return Ok(v);
+        }
+        // With `eager` an open value may reduce further than was found without it.
+        let kept = !self.eager || val.top() == 0;
+        if kept && (v as usize) < self.full.len() && self.full[v as usize] != 0 {
+            return Ok(self.full[v as usize]);
+        }
+        let mut w = v;
+        loop {
+            w = self.core(s, env, w, depth + 1)?;
+            let next = self.unfold(s, env, w, depth + 1)?;
+            if next == NO {
+                break;
+            }
+            w = next;
+        }
+        if kept {
+            while self.full.len() <= v as usize {
+                self.full.push(0);
+            }
+            self.full[v as usize] = w;
+        }
+        Ok(w)
+    }
+
+    // Comparing.
+
+    /// Whether two values are equal by the rules K2 has. `false` is "not found equal".
+    fn same(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
+        if a == b {
+            return Ok(true);
+        }
+        let pair = if a < b { key(a, b) } else { key(b, a) };
+        if let Some(r) = self.pairs.get(pair) {
+            if r == 1 || !self.eager {
+                return Ok(r == 1);
+            }
+        }
+        self.counts[SAME] += 1;
+        self.step(depth)?;
+        let r = self.same_new(s, env, a, b, depth)?;
+        if r || !self.eager {
+            self.pairs.put(pair, if r { 1 } else { 2 });
+        }
+        Ok(r)
+    }
+
+    /// Where the kinds of two values settle it: 1 equal, 2 not, 0 not settled.
+    fn same_shape(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<u32, Stop> {
+        let vx = self.heap.look(x);
+        let vy = self.heap.look(y);
+        let tx = vx.tag();
+        let ty = vy.tag();
+        if tx == T_LAM && ty == T_LAM {
+            return Ok(if self.same_binders(s, env, x, y, depth)? { 1 } else { 2 });
+        }
+        let px = tx == T_PI || tx == T_TLAM;
+        let py = ty == T_PI || ty == T_TLAM;
+        if px && py {
+            return Ok(if self.same_binders(s, env, x, y, depth)? { 1 } else { 2 });
+        }
+        let fx = px || tx == T_SORT || tx == T_NAT || tx == T_BIG || tx == T_STR || tx == T_BYTES;
+        let fy = py || ty == T_SORT || ty == T_NAT || ty == T_BIG || ty == T_STR || ty == T_BYTES;
+        if fx && fy {
+            // Sorts of one universe, and numbers of one value, are one value.
+            if tx == ty && (tx == T_STR || tx == T_BYTES) && vx.b == vy.b {
+                let a = &s.text[vx.a as usize..(vx.a + vx.b) as usize];
+                let b = &s.text[vy.a as usize..(vy.a + vy.b) as usize];
+                return Ok(if *a == *b { 1 } else { 2 });
+            }
+            return Ok(2);
+        }
+        Ok(0)
+    }
+
+    /// Two functions, or two function types: equal domains, and equal bodies at a new variable.
+    fn same_binders(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        let vx = self.heap.look(x);
+        let vy = self.heap.look(y);
+        let mut dx = self.heap.domain(s, env, x)?;
+        let dy = self.heap.domain(s, env, y)?;
+        if !self.same(s, env, dx, dy, depth + 1)? {
+            return Ok(false);
+        }
+        let mut top = larger(vx.top(), vy.top());
+        if vx.tag() == T_TLAM || vy.tag() == T_TLAM {
+            let v = self.heap.variable(top, dx);
+            let bx = self.result(s, env, x, v, depth)?;
+            let by = self.result(s, env, y, v, depth)?;
+            return self.same(s, env, bx, by, depth + 1);
+        }
+        let kind = if vx.tag() == T_LAM { LAM } else { PI };
+        let mut tx = vx.a;
+        let mut ty = vy.a;
+        let mut fx = self.heap.open(s, vx, binders(s, tx, kind));
+        let mut fy = self.heap.open(s, vy, binders(s, ty, kind));
+        loop {
+            tx = s.nodes[tx as usize].b;
+            ty = s.nodes[ty as usize].b;
+            let v = if reads(s, tx) || reads(s, ty) {
+                let v = self.heap.variable(top, dx);
+                top += 1;
+                v
+            } else {
+                0
+            };
+            self.heap.bind(&mut fx, v);
+            self.heap.bind(&mut fy, v);
+            if kind_of(s, tx) != kind || kind_of(s, ty) != kind {
+                break;
+            }
+            dx = self.heap.eval_in(s, env, &fx, s.nodes[tx as usize].a)?;
+            let dy = self.heap.eval_in(s, env, &fy, s.nodes[ty as usize].a)?;
+            if !self.same(s, env, dx, dy, depth + 1)? {
+                self.heap.close(fx);
+                return Ok(false);
+            }
+        }
+        let bx = self.heap.eval_in(s, env, &fx, tx)?;
+        let by = self.heap.eval_in(s, env, &fy, ty)?;
+        self.heap.close(fx);
+        self.same(s, env, bx, by, depth + 1)
+    }
+
+    /// Two runs of arguments of one length, the last first.
+    fn same_args(&mut self, s: &Store, env: &Env, x: Run, y: Run, depth: u32) -> Result<bool, Stop> {
+        let mut k = x.n;
+        while k > 0 {
+            k -= 1;
+            let a = self.heap.args[(x.at + k) as usize];
+            let b = self.heap.args[(y.at + k) as usize];
+            if a != b && !self.same(s, env, a, b, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `same_args` within `most` steps: running out says nothing, and the caller unfolds.
+    fn probe(&mut self, s: &Store, env: &Env, x: Run, y: Run, most: u64, depth: u32) -> Result<bool, Stop> {
+        let before = self.fuel;
+        if before <= most {
+            return self.same_args(s, env, x, y, depth);
+        }
+        let limit = self.heap.limit;
+        let marks = self.heap.marks();
+        let evals = self.heap.steps + most * EVALS;
+        self.fuel = most;
+        self.heap.limit = if evals < limit { evals } else { limit };
+        let r = self.same_args(s, env, x, y, depth);
+        let used = most - self.fuel;
+        self.fuel = before - used;
+        self.heap.limit = limit;
+        match r {
+            Ok(yes) => Ok(yes),
+            Err(stop) => {
+                // Only the probe's own limits are forgiven: steps of either kind.
+                let out = self.reason == 1 && used == most || self.reason == 0 && self.heap.steps > evals;
+                if !out {
+                    return Err(stop);
+                }
+                self.reason = 0;
+                self.heap.back_to(marks);
+                Ok(false)
+            }
+        }
+    }
+
+    fn is_true(&self, s: &Store, v: u32) -> bool {
+        let val = self.heap.look(v);
+        val.tag() == T_CONST && val.b == 0 && s.decls[val.a as usize].name == self.known.bool_true
+    }
+
+    fn same_new(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
+        let mut x = a;
+        let mut y = b;
+        let shape = self.same_shape(s, env, x, y, depth)?;
+        if shape != 0 {
+            return Ok(shape == 1);
+        }
+        // Two proofs of one proposition are equal, whatever they are; and two of different
+        // propositions are nothing that is asked.
+        let cx = self.proof_class(s, x);
+        if cx != DATA {
+            let cy = self.proof_class(s, y);
+            if cy != DATA && (cx != 0 || cy != 0 || self.is_proof(s, env, x, depth + 1)?) {
+                let tx = self.type_of(s, env, x, depth + 1)?;
+                let ty = self.type_of(s, env, y, depth + 1)?;
+                return self.same(s, env, tx, ty, depth + 1);
+            }
+        }
+        // A computation against `Bool.true` is run, with nothing compared on the way.
+        if self.is_true(s, y) && (self.eager || self.heap.look(x).top() == 0) {
+            return Ok(self.whnf(s, env, x, depth + 1)? == y);
+        }
+        if self.is_true(s, x) && (self.eager || self.heap.look(y).top() == 0) {
+            return Ok(self.whnf(s, env, y, depth + 1)? == x);
+        }
+        loop {
+            let nx = self.core(s, env, x, depth + 1)?;
+            let ny = self.core(s, env, y, depth + 1)?;
+            if nx == ny {
+                return Ok(true);
+            }
+            if nx != a || ny != b {
+                x = nx;
+                y = ny;
+                let pair = if x < y { key(x, y) } else { key(y, x) };
+                if let Some(r) = self.pairs.get(pair) {
+                    if r == 1 || !self.eager {
+                        return Ok(r == 1);
+                    }
+                }
+                let shape = self.same_shape(s, env, x, y, depth)?;
+                if shape != 0 {
+                    return Ok(shape == 1);
+                }
+            }
+            let vx = self.heap.look(x);
+            let vy = self.heap.look(y);
+            if vx.tag() == T_LAM {
+                return self.eta(s, env, x, y, depth);
+            }
+            if vy.tag() == T_LAM {
+                return self.eta(s, env, y, x, depth);
+            }
+            let (hx, rx) = if vx.tag() == T_APP { (vx.a, Run { at: vx.b, n: vx.c }) } else { (x, Run { at: 0, n: 0 }) };
+            let (hy, ry) = if vy.tag() == T_APP { (vy.a, Run { at: vy.b, n: vy.c }) } else { (y, Run { at: 0, n: 0 }) };
+            let ux = self.heap.look(hx);
+            let uy = self.heap.look(hy);
+            let left = ux.tag() == T_CONST && ux.core & CLASS == C_DEF;
+            let right = uy.tag() == T_CONST && uy.core & CLASS == C_DEF;
+            // One head: its arguments first. Lean unfolds an abbreviation on both sides without
+            // looking at them, and so never compares the branches of a matcher that aren't
+            // taken: where an argument is a function, a few steps are all it gets.
+            if rx.n == ry.n && rx.n > 0 {
+                if hx == hy {
+                    let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
+                    let yes = if short { self.probe(s, env, rx, ry, PROBE, depth)? } else { self.same_args(s, env, rx, ry, depth)? };
+                    if yes {
+                        return Ok(true);
+                    }
+                } else if ux.tag() == T_PROJ && uy.tag() == T_PROJ && ux.a == uy.a && ux.b == uy.b {
+                    if self.same(s, env, ux.c, uy.c, depth + 1)? && self.same_args(s, env, rx, ry, depth)? {
+                        return Ok(true);
+                    }
+                }
+            } else if rx.n == 0 && ry.n == 0 && ux.tag() == T_PROJ && uy.tag() == T_PROJ && ux.a == uy.a && ux.b == uy.b {
+                if self.same(s, env, ux.c, uy.c, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            if !left && !right {
+                return self.same_stuck(s, env, x, y, depth);
+            }
+            // Unfold: the one that can be, and of two the one that Lean's hints choose, an
+            // abbreviation first, then the one of greater height, and both when they say
+            // nothing.
+            let c = if left && right && ux.a != uy.a { compare_hints(s, ux.a, uy.a) } else { 0 };
+            if left && c <= 0 {
+                x = self.unfold(s, env, x, depth + 1)?;
+            }
+            if right && c >= 0 {
+                y = self.unfold(s, env, y, depth + 1)?;
+            }
+            if x == NO || y == NO {
+                return Err(self.fail(4));
+            }
+        }
+    }
+
+    fn has_function(&self, run: Run) -> bool {
+        let mut k = 0;
+        while k < run.n {
+            if self.heap.look(self.heap.args[(run.at + k) as usize]).tag() == T_LAM {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// Eta: the function `f` against `other`, which isn't one, both at a new variable.
+    fn eta(&mut self, s: &Store, env: &Env, f: u32, other: u32, depth: u32) -> Result<bool, Stop> {
+        let ty = self.type_of(s, env, other, depth + 1)?;
+        let w = self.whnf(s, env, ty, depth + 1)?;
+        let tag = self.heap.look(w).tag();
+        if tag != T_PI && tag != T_TLAM {
+            return Ok(false);
+        }
+        let dom = self.heap.domain(s, env, f)?;
+        let wanted = self.heap.domain(s, env, w)?;
+        if !self.same(s, env, dom, wanted, depth + 1)? {
+            return Ok(false);
+        }
+        let v = self.heap.variable(larger(self.heap.look(f).top(), self.heap.look(other).top()), dom);
+        let bf = self.heap.body(s, env, f, v)?;
+        let bo = self.heap.apply_one(other, v);
+        self.same(s, env, bf, bo, depth + 1)
+    }
+
+    /// Two values with nothing left to unfold, whose arguments aren't all equal.
+    fn same_stuck(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        // A number against `Nat.zero` or `Nat.succ` of something.
+        let nx = self.is_number(x);
+        if nx || self.is_number(y) {
+            let (number, other) = if nx { (x, y) } else { (y, x) };
+            let ov = self.heap.look(other);
+            let h = if ov.tag() == T_APP { self.heap.look(ov.a) } else { ov };
+            if h.tag() != T_CONST || h.core & CLASS != C_CTOR {
+                return Ok(false);
+            }
+            let u = self.unary(s, env, number)?;
+            let uv = self.heap.look(u);
+            if u == other {
+                return Ok(true);
+            }
+            if uv.tag() != T_APP || ov.tag() != T_APP || uv.a != ov.a || ov.c != 1 {
+                return Ok(false);
+            }
+            return self.same_args(s, env, Run { at: uv.b, n: 1 }, Run { at: ov.b, n: 1 }, depth);
+        }
+        if self.eta_structure(s, env, x, y, depth)? || self.eta_structure(s, env, y, x, depth)? {
+            return Ok(true);
+        }
+        // Any two values of a type with one value and no more.
+        let ty = self.type_of(s, env, x, depth + 1)?;
+        if !self.unit_like(s, env, ty, depth + 1)? {
+            return Ok(false);
+        }
+        let other = self.type_of(s, env, y, depth + 1)?;
+        self.same(s, env, ty, other, depth + 1)
+    }
+
+    /// `try_eta_struct_core` where the constructor has all its arguments: `u` is a structure's
+    /// constructor at its fields, `t` has its type, and each projection of `t` is the field.
+    fn eta_structure(&mut self, s: &Store, env: &Env, t: u32, u: u32, depth: u32) -> Result<bool, Stop> {
+        let uv = self.heap.look(u);
+        let applied = uv.tag() == T_APP;
+        let h = if applied { self.heap.look(uv.a) } else { uv };
+        if h.tag() != T_CONST || h.core & CLASS != C_CTOR {
+            return Ok(false);
+        }
+        let tv = self.heap.look(t);
+        if applied && tv.tag() == T_APP && tv.a == uv.a {
+            // The same constructor: its arguments were compared.
+            return Ok(false);
+        }
+        let more = s.decls[h.a as usize].more as usize;
+        let (name, params, fields) = (s.lists[more], s.lists[more + 2], s.lists[more + 3]);
+        let i = self.heap.visible(s, env, name)?;
+        if s.decls[i as usize].flags & HAS_ETA == 0 || (if applied { uv.c } else { 0 }) != params + fields {
+            return Ok(false);
+        }
+        self.step(depth)?;
+        let tt = self.type_of(s, env, t, depth + 1)?;
+        let ut = self.type_of(s, env, u, depth + 1)?;
+        if !self.same(s, env, tt, ut, depth + 1)? {
+            return Ok(false);
+        }
+        let mut k = 0;
+        while k < fields {
+            let p = self.heap.projection(name, k, t);
+            let field = self.heap.args[(uv.b + params + k) as usize];
+            if !self.same(s, env, p, field, depth + 1)? {
+                return Ok(false);
+            }
+            k += 1;
+        }
+        Ok(true)
+    }
+
+    /// `is_unit_like`: a structure with eta whose fields are all propositions or of such types,
+    /// or a function type with such a result.
+    fn unit_like(&mut self, s: &Store, env: &Env, ty: u32, depth: u32) -> Result<bool, Stop> {
+        if let Some(r) = self.units.get(ty as u64) {
+            return Ok(r == 1);
+        }
+        self.step(depth)?;
+        let r = self.unit_like_core(s, env, ty, depth)?;
+        self.units.put(ty as u64, if r { 1 } else { 2 });
+        Ok(r)
+    }
+
+    fn unit_like_core(&mut self, s: &Store, env: &Env, ty: u32, depth: u32) -> Result<bool, Stop> {
+        let w = self.whnf(s, env, ty, depth + 1)?;
+        let wv = self.heap.look(w);
+        if wv.tag() == T_PI || wv.tag() == T_TLAM {
+            let dom = self.heap.domain(s, env, w)?;
+            let x = self.heap.variable(wv.top(), dom);
+            let body = self.result(s, env, w, x, depth)?;
+            return self.unit_like(s, env, body, depth + 1);
+        }
+        let (h, run) = if wv.tag() == T_APP { (wv.a, Run { at: wv.b, n: wv.c }) } else { (w, Run { at: 0, n: 0 }) };
+        let hv = self.heap.look(h);
+        if hv.tag() != T_CONST {
+            return Ok(false);
+        }
+        let decl = s.decls[hv.a as usize];
+        if decl.kind != DeclKind::Induct || decl.flags & HAS_ETA == 0 {
+            return Ok(false);
+        }
+        let more = decl.more as usize;
+        let ctor = self.heap.visible(s, env, s.lists[more + 5 + s.lists[more + 3] as usize])?;
+        // The fields are those of the constructor's type, whatever the file's count of them says.
+        let c = self.heap.constant(s, ctor, hv.b);
+        let its = self.type_of(s, env, c, depth + 1)?;
+        let mut its = self.type_at(s, env, its, run, depth)?;
+        loop {
+            let w = self.whnf(s, env, its, depth + 1)?;
+            let field = self.heap.look(w);
+            if field.tag() != T_PI && field.tag() != T_TLAM {
+                break;
+            }
+            let dom = self.heap.domain(s, env, w)?;
+            if !self.is_prop(s, env, dom, depth + 1)? && !self.unit_like(s, env, dom, depth + 1)? {
+                return Ok(false);
+            }
+            let x = self.heap.variable(field.top(), dom);
+            its = self.result(s, env, w, x, depth)?;
+        }
+        Ok(true)
+    }
+}

@@ -1,0 +1,1065 @@
+//! K2's values. **Experimental: no verdict rests on it.** `k2.rt` is what calls this module.
+//!
+//! The shape is that of the Arena's two fastest kernels, slean's `nbe` and AITP's `hc`:
+//! evaluation reduces nothing. It puts values in the places of a term's variables and levels
+//! and gives the one number that stands for the result. An application of a function is a value
+//! like any other, and is reduced when somebody asks for its weak-head form. So an evaluation
+//! costs no more than its term is large, an argument is always a value, and nothing is delayed:
+//! K1's delayed arguments were known by where they were written, and one instance reached by
+//! two ways was two.
+//!
+//! - A value is one record of eight words: what it is, in four, and what was found of it, in
+//!   four. One miss of the cache brings both.
+//! - An application is its head and a run of arguments in `args`. The head is never itself an
+//!   application.
+//! - A function, a function type or a `let` is its term, the levels it stands under, and a run
+//!   of the values of the variables that the term reads, the innermost first. Which variables
+//!   those are is the term's own mask, so a closure has no environment.
+//! - What a term is evaluated in is a frame of a plain stack of values. Evaluation never asks
+//!   for a reduction, so it never starts again inside itself, and a variable is one load.
+//! - A variable is a number and its type. Whoever opens a binder numbers its variable past
+//!   every variable in the values it is opened in (AITP's `eigen`), so what is under a binder
+//!   is the same value wherever the binder stands.
+//! - Every declaration's level parameters are the same ones, by their place, and of the levels
+//!   that are one universe the first met stands for all. So equal sorts and constants are one
+//!   value, and what was found of a value holds for every later declaration.
+//!
+//! Invariants, each kept by the one function that makes the thing:
+//! - value 0 is no value, and a value's parts are before it.
+//! - in a frame, every place that the frame's term reads holds a value.
+//! - a constant is made only once `Env` says that it is before the declaration being checked,
+//!   and with as many levels as its declaration has parameters.
+//! - a level is taken into a value only if each parameter it names is one of its declaration's.
+
+use crate::check::Env;
+use crate::level::{Levels, Stop};
+use crate::term::{own_u32, Memo, APP, BIGNAT, BVAR, BYTES, CONST, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
+use orleans_nat as nat;
+use orleans_term::expr::{self, Node};
+use orleans_term::{DeclKind, Store};
+
+/// `a` the head, `b` where its `c` arguments start in `args`.
+pub const T_APP: u32 = 1;
+/// A closure: `a` its term, `b` where the values its term reads start in `args`, `c` its levels
+/// (a place in `subs`).
+pub const T_LAM: u32 = 2;
+pub const T_PI: u32 = 3;
+/// The type of the function `a`, a `T_LAM`: a function type whose domain is the function's and
+/// whose result at an argument is the type of the body there.
+pub const T_TLAM: u32 = 4;
+pub const T_LET: u32 = 5;
+/// `a` its declaration, `b` its levels (a `T_LIST`, or 0 for none). `core` is its class
+/// (`C_STUCK` and the rest), and `unfold` its body, or for a recursor its place in K2's `recs`.
+pub const T_CONST: u32 = 6;
+/// `a` the level.
+pub const T_SORT: u32 = 7;
+/// `a` the low half, `b` the high half.
+pub const T_NAT: u32 = 8;
+/// A number of three limbs or more: `a` where they start in `bigs`, `b` how many.
+pub const T_BIG: u32 = 9;
+/// `a` where its bytes start in the store's text, `b` how many.
+pub const T_STR: u32 = 10;
+pub const T_BYTES: u32 = 11;
+/// A variable: `a` its number, `b` its type.
+pub const T_VAR: u32 = 12;
+/// `a` the structure's name, `b` the field, `c` the structure.
+pub const T_PROJ: u32 = 13;
+/// `c` levels from `b` on in `args`.
+pub const T_LIST: u32 = 14;
+
+const TAG: u32 = 15;
+const HASH_SHIFT: u32 = 8;
+
+/// `Value::bits`: checked, as Lean checks what it infers a type of.
+pub const OK: u32 = 1;
+/// Known to be a proof, and known not to be one.
+pub const PROOF: u32 = 2;
+pub const DATA: u32 = 4;
+/// From here on: one more than the highest number of a variable in it, or 0.
+const TOP_SHIFT: u32 = 8;
+
+/// What a constant may do at the head of an application.
+pub const C_STUCK: u32 = 1;
+pub const C_DEF: u32 = 2;
+pub const C_CTOR: u32 = 3;
+pub const C_REC: u32 = 4;
+pub const C_QUOT: u32 = 5;
+pub const CLASS: u32 = 15;
+/// And from here on one more than its place among the names of the operations on literals.
+pub const OP_SHIFT: u32 = 8;
+
+/// `Value::unfold` of what doesn't.
+pub const NO: u32 = 0xffff_ffff;
+
+/// A place of the index: a value's number, and above it nine bits of its hash.
+const ID_BITS: u32 = 23;
+const ID: u32 = (1 << ID_BITS) - 1;
+
+/// How many values one declaration may make before it is handed to K0.
+const MOST: usize = 6_000_000;
+/// How deep a term may be.
+const DEPTH: u32 = 100_000;
+/// The index starts, and starts again, at this many places.
+const INDEX: usize = 1 << 12;
+/// The index of a session that grew it past this is given back.
+const INDEX_KEPT: usize = 1 << 19;
+
+/// How many steps the canonical form of a level may take.
+const CANONICAL: u64 = 10_000;
+
+const CLOSED_BITS: u32 = 14;
+const OPEN_BITS: u32 = 10;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Value {
+    /// The tag, and from bit 8 on 24 bits of the content's hash.
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    /// Its type, once somebody asked.
+    pub ty: u32,
+    /// Its weak-head form without unfolding; a closure's domain; a constant's class.
+    pub core: u32,
+    /// What it unfolds to in one step, or `NO`.
+    pub unfold: u32,
+    /// `OK`, `PROOF`, `DATA` and its top.
+    pub bits: u32,
+}
+
+impl Value {
+    pub fn tag(&self) -> u32 {
+        self.kind & TAG
+    }
+
+    pub fn top(&self) -> u32 {
+        self.bits >> TOP_SHIFT
+    }
+}
+
+/// A part of `args`.
+#[derive(Clone, Copy, Drop)]
+pub struct Run {
+    pub at: u32,
+    pub n: u32,
+}
+
+/// An environment being used: the stack up to `top`, and the levels.
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    base: usize,
+    top: usize,
+    sub: u32,
+}
+
+/// One place of a table that forgets.
+#[derive(Clone, Copy, Drop)]
+struct Cell {
+    a: u32,
+    b: u32,
+    v: u32,
+    age: u32,
+}
+
+/// Levels in the places of parameters: the parameters' names, as the store lists them, and a
+/// `T_LIST`.
+#[derive(Clone, Copy, Drop)]
+struct Sub {
+    params: u32,
+    list: u32,
+}
+
+#[derive(Drop)]
+pub struct Heap {
+    pub vals: Vec<Value>,
+    pub args: Vec<u32>,
+    index: Vec<u32>,
+    bigs: Vec<u32>,
+    /// Frames, one above another, and of the one in use its top and its levels.
+    env: Vec<u32>,
+    top: usize,
+    sub: u32,
+    /// Counts evaluations in a frame.
+    ctx: u32,
+    /// Runs being made.
+    scratch: Vec<u32>,
+    /// What closed terms evaluated to, by term and levels.
+    closed: Vec<Cell>,
+    /// What terms with more than one parent evaluated to in the evaluation being done.
+    opens: Vec<Cell>,
+    age: u32,
+    pub levels: Levels,
+    subs: Vec<Sub>,
+    sub_of: Memo,
+    /// The parameters that stand for every declaration's, by place.
+    own: Vec<u32>,
+    /// A level under a substitution; the first level of each class; and the first level of
+    /// each universe, by its canonical form.
+    level_of: Memo,
+    level_first: Memo,
+    form_of: Memo,
+    forms: Vec<Vec<u32>>,
+    form_first: Vec<u32>,
+    pub steps: u64,
+    pub limit: u64,
+    most: usize,
+    began: usize,
+    /// The place in the replay of the declaration being checked.
+    pub place: u32,
+    /// The names of the operations on literals (`k2::OP_ADD` and the rest).
+    op_names: Vec<u32>,
+}
+
+fn key(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(26) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The best mixed 24 bits.
+fn top24(h: u64) -> u32 {
+    (h >> 40) as u32
+}
+
+fn cell(a: u32, b: u32, bits: u32) -> usize {
+    (key(a, b).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize
+}
+
+fn cells(bits: u32) -> Vec<Cell> {
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < 1_usize << bits {
+        v.push(Cell { a: 0, b: 0, v: 0, age: 0 });
+        k += 1;
+    }
+    v
+}
+
+const NOTHING: Value = Value { kind: 0, a: 0, b: 0, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 };
+
+impl Heap {
+    pub fn new(levels: Levels, op_names: Vec<u32>) -> Heap {
+        let mut heap = Heap {
+            vals: Vec::new(),
+            args: Vec::new(),
+            index: Vec::zeroed(INDEX),
+            bigs: Vec::new(),
+            env: Vec::new(),
+            top: 0,
+            sub: 0,
+            ctx: 0,
+            scratch: Vec::new(),
+            closed: cells(CLOSED_BITS),
+            opens: cells(OPEN_BITS),
+            age: 1,
+            levels,
+            subs: Vec::new(),
+            sub_of: Memo::new(),
+            own: Vec::new(),
+            level_of: Memo::new(),
+            level_first: Memo::new(),
+            form_of: Memo::new(),
+            forms: Vec::new(),
+            form_first: Vec::new(),
+            steps: 0,
+            limit: 0,
+            most: MOST,
+            began: 0,
+            place: 0,
+            op_names,
+        };
+        heap.vals.push(NOTHING);
+        heap.subs.push(Sub { params: 0, list: 0 });
+        heap
+    }
+
+    /// Forgets everything.
+    pub fn reset(&mut self) {
+        if self.vals.len() > INDEX_KEPT {
+            // One large declaration made it: its memory is spread over more than the caches
+            // hold, and it is one of sixteen threads'.
+            self.vals = Vec::new();
+            self.vals.push(NOTHING);
+            self.args = Vec::new();
+        } else {
+            self.vals.truncate(1);
+            self.args.truncate(0);
+        }
+        if self.index.len() > INDEX_KEPT {
+            self.index = Vec::zeroed(INDEX);
+        } else {
+            let mut k = 0;
+            while k < self.index.len() {
+                self.index[k] = 0;
+                k += 1;
+            }
+        }
+        self.bigs.truncate(0);
+        self.subs.truncate(1);
+        self.sub_of.clear();
+        self.own.truncate(0);
+        self.level_of.clear();
+        self.level_first.clear();
+        self.form_of.clear();
+        self.forms.truncate(0);
+        self.form_first.truncate(0);
+        self.levels.reset();
+        self.age += 1;
+    }
+
+    /// Before a declaration: what the last one left on the stacks goes, and it gets its limits.
+    pub fn next_declaration(&mut self, place: u32, limit: u64) {
+        self.env.truncate(0);
+        self.scratch.truncate(0);
+        self.steps = 0;
+        self.limit = limit;
+        self.began = self.vals.len();
+        self.most = self.began + MOST;
+        self.place = place;
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.vals.len() > self.most
+    }
+
+    /// How many values this declaration made.
+    pub fn made(&self) -> usize {
+        self.vals.len() - self.began
+    }
+
+    pub fn look(&self, v: u32) -> Value {
+        self.vals[v as usize]
+    }
+
+    /// The stacks as they are, for whoever catches a `Stop`.
+    pub fn marks(&self) -> (usize, usize) {
+        (self.env.len(), self.scratch.len())
+    }
+
+    pub fn back_to(&mut self, marks: (usize, usize)) {
+        self.env.truncate(marks.0);
+        self.scratch.truncate(marks.1);
+    }
+
+    // Making values.
+
+    fn add(&mut self, slot: usize, v: Value) -> u32 {
+        // Below 2^23: `eval` and `k2::step` stop a declaration at `most`.
+        let id = self.vals.len() as u32;
+        self.index[slot] = ((v.kind >> (HASH_SHIFT + 15)) << ID_BITS) | id;
+        self.vals.push(v);
+        if self.vals.len() * 2 > self.index.len() {
+            self.grow();
+        }
+        id
+    }
+
+    fn grow(&mut self) {
+        let size = self.index.len() * 2;
+        let mut index: Vec<u32> = Vec::zeroed(size);
+        own_u32(&mut index);
+        let mask = size - 1;
+        let mut id = 1;
+        while id < self.vals.len() {
+            let h = self.vals[id].kind >> HASH_SHIFT;
+            let mut slot = h as usize & mask;
+            while index[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            index[slot] = ((h >> 15) << ID_BITS) | id as u32;
+            id += 1;
+        }
+        self.index = index;
+    }
+
+    /// The value of this content, which is all in its three words.
+    pub fn make(&mut self, tag: u32, a: u32, b: u32, c: u32, top: u32) -> u32 {
+        let h = top24(mix(mix(tag as u64, key(a, c)), b as u64));
+        let mask = self.index.len() - 1;
+        let mark = (h >> 15) << ID_BITS;
+        let mut slot = h as usize & mask;
+        loop {
+            let there = self.index[slot];
+            if there == 0 {
+                break;
+            }
+            if there & !ID == mark {
+                let v = self.vals[(there & ID) as usize];
+                if v.kind & TAG == tag && v.a == a && v.b == b && v.c == c {
+                    return there & ID;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        self.add(slot, Value { kind: tag | (h << HASH_SHIFT), a, b, c, ty: 0, core: 0, unfold: 0, bits: top << TOP_SHIFT })
+    }
+
+    /// The value of the tag, two words and the run on `scratch` from `from` on, which is taken
+    /// off. `values` says that the run is of values, and `top` is that of `a` if it is one.
+    fn make_run(&mut self, tag: u32, a: u32, c: u32, from: usize, top: u32, values: bool) -> u32 {
+        let n = self.scratch.len() - from;
+        let mut h = mix(tag as u64, key(a, c));
+        let mut k = 0;
+        while k < n {
+            h = mix(h, self.scratch[from + k] as u64);
+            k += 1;
+        }
+        let h = top24(h);
+        let mask = self.index.len() - 1;
+        let mark = (h >> 15) << ID_BITS;
+        let mut slot = h as usize & mask;
+        loop {
+            let there = self.index[slot];
+            if there == 0 {
+                break;
+            }
+            if there & !ID == mark {
+                let v = self.vals[(there & ID) as usize];
+                // The run's length is the same: it is `c`, or the term `a` says it.
+                if v.kind & TAG == tag && v.a == a && v.c == c {
+                    let at = v.b as usize;
+                    k = 0;
+                    while k < n && self.args[at + k] == self.scratch[from + k] {
+                        k += 1;
+                    }
+                    if k == n {
+                        self.scratch.truncate(from);
+                        return there & ID;
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        let b = self.args.len() as u32;
+        let mut top = top;
+        k = 0;
+        while k < n {
+            let part = self.scratch[from + k];
+            if values {
+                let t = self.vals[part as usize].bits >> TOP_SHIFT;
+                if t > top {
+                    top = t;
+                }
+            }
+            self.args.push(part);
+            k += 1;
+        }
+        self.scratch.truncate(from);
+        self.add(slot, Value { kind: tag | (h << HASH_SHIFT), a, b, c, ty: 0, core: 0, unfold: 0, bits: top << TOP_SHIFT })
+    }
+
+    fn push_run(&mut self, at: u32, n: u32) {
+        let mut k = 0;
+        while k < n as usize {
+            let part = self.args[at as usize + k];
+            self.scratch.push(part);
+            k += 1;
+        }
+    }
+
+    /// `f` at the arguments on `scratch` from `from` on; `f` is no application.
+    fn make_app(&mut self, f: u32, from: usize) -> u32 {
+        let n = (self.scratch.len() - from) as u32;
+        if n == 0 {
+            return f;
+        }
+        let top = self.vals[f as usize].bits >> TOP_SHIFT;
+        self.make_run(T_APP, f, n, from, top, true)
+    }
+
+    /// `f`, with its own arguments on `scratch` if it is an application: the head.
+    fn unpack(&mut self, f: u32) -> u32 {
+        let fv = self.vals[f as usize];
+        if fv.kind & TAG == T_APP {
+            self.push_run(fv.b, fv.c);
+            fv.a
+        } else {
+            f
+        }
+    }
+
+    /// `f` at a run of arguments, with nothing reduced.
+    pub fn apply(&mut self, f: u32, run: Run) -> u32 {
+        let from = self.scratch.len();
+        let head = self.unpack(f);
+        self.push_run(run.at, run.n);
+        self.make_app(head, from)
+    }
+
+    /// `f` at one argument.
+    pub fn apply_one(&mut self, f: u32, arg: u32) -> u32 {
+        let from = self.scratch.len();
+        let head = self.unpack(f);
+        self.scratch.push(arg);
+        self.make_app(head, from)
+    }
+
+    /// The variable of a binder of the type `ty` opened in values whose tops are at most
+    /// `number`, that of `ty` among them.
+    pub fn variable(&mut self, number: u32, ty: u32) -> u32 {
+        let v = self.make(T_VAR, number, ty, 0, number + 1);
+        self.vals[v as usize].ty = ty;
+        v
+    }
+
+    pub fn projection(&mut self, name: u32, field: u32, of: u32) -> u32 {
+        let top = self.vals[of as usize].bits >> TOP_SHIFT;
+        self.make(T_PROJ, name, field, of, top)
+    }
+
+    pub fn type_of_function(&mut self, f: u32) -> u32 {
+        let top = self.vals[f as usize].bits >> TOP_SHIFT;
+        self.make(T_TLAM, f, 0, 0, top)
+    }
+
+    pub fn small(&mut self, x: u64) -> u32 {
+        self.make(T_NAT, (x & 0xffff_ffff) as u32, (x >> 32) as u32, 0, 0)
+    }
+
+    /// A number by its limbs, the lowest first and none of them a zero on top.
+    pub fn number(&mut self, limbs: &[u32]) -> u32 {
+        let n = limbs.len();
+        if n <= 2 {
+            let low = if n > 0 { limbs[0] } else { 0 };
+            let high = if n > 1 { limbs[1] } else { 0 };
+            return self.make(T_NAT, low, high, 0, 0);
+        }
+        let mut h = mix(T_BIG as u64, n as u64);
+        let mut k = 0;
+        while k < n {
+            h = mix(h, limbs[k] as u64);
+            k += 1;
+        }
+        let h = top24(h);
+        let mask = self.index.len() - 1;
+        let mark = (h >> 15) << ID_BITS;
+        let mut slot = h as usize & mask;
+        loop {
+            let there = self.index[slot];
+            if there == 0 {
+                break;
+            }
+            if there & !ID == mark {
+                let v = self.vals[(there & ID) as usize];
+                if v.kind & TAG == T_BIG && v.b as usize == n {
+                    let at = v.a as usize;
+                    k = 0;
+                    while k < n && self.bigs[at + k] == limbs[k] {
+                        k += 1;
+                    }
+                    if k == n {
+                        return there & ID;
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        let a = self.bigs.len() as u32;
+        self.bigs.extend_from_slice(limbs);
+        self.add(slot, Value { kind: T_BIG | (h << HASH_SHIFT), a, b: n as u32, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 })
+    }
+
+    /// The limbs of a value that is a number, and of any other nothing.
+    pub fn limbs(&self, v: u32) -> Vec<u32> {
+        let val = self.vals[v as usize];
+        let tag = val.kind & TAG;
+        if tag == T_NAT {
+            return nat::from_u64(((val.b as u64) << 32) | val.a as u64);
+        }
+        let mut limbs = Vec::new();
+        if tag == T_BIG {
+            limbs.extend_from_slice(&self.bigs[val.a as usize..val.a as usize + val.b as usize]);
+        }
+        limbs
+    }
+
+    // Levels.
+
+    /// The first level met that is the same universe as this one. Zero's is level 0.
+    pub fn first_level(&mut self, s: &Store, level: u32) -> Result<u32, Stop> {
+        let class = self.levels.class(level) as u64;
+        if let Some(first) = self.level_first.get(class) {
+            return Ok(first);
+        }
+        if self.forms.len() == 0 && level != 0 {
+            self.first_level(s, 0)?;
+        }
+        let words = match self.levels.canonical(s, level, CANONICAL) {
+            Ok(words) => words,
+            Err(_) => {
+                // Too much work: it stands for itself, and is found equal to less.
+                self.level_first.put(class, level);
+                return Ok(level);
+            }
+        };
+        let mut h = words.len() as u64;
+        let mut k = 0;
+        while k < words.len() {
+            h = mix(h, words[k] as u64);
+            k += 1;
+        }
+        let mut first = level;
+        match self.form_of.get(h >> 1) {
+            Some(form) => {
+                // Two forms of one hash: the second stays itself, and is found equal to less.
+                if self.forms[form as usize] == words {
+                    first = self.form_first[form as usize];
+                }
+            }
+            None => {
+                self.form_of.put(h >> 1, self.forms.len() as u32);
+                self.forms.push(words);
+                self.form_first.push(level);
+            }
+        }
+        self.level_first.put(class, first);
+        Ok(first)
+    }
+
+    /// A level of the store under a substitution, whose parameters have to be all it names.
+    fn level_in(&mut self, s: &Store, level: u32, sub: u32) -> Result<u32, Stop> {
+        if !self.levels.has_param(level) {
+            return self.first_level(s, level);
+        }
+        let k = key(level, sub);
+        if let Some(there) = self.level_of.get(k) {
+            return Ok(there);
+        }
+        if sub == 0 {
+            return Err(Stop::Later);
+        }
+        let of = self.subs[sub as usize];
+        let at = of.params as usize;
+        let n = s.lists[at] as usize;
+        if self.levels.has_undef_param(s, level, &s.lists[at + 1..at + 1 + n]) {
+            return Err(Stop::Later);
+        }
+        let from = self.vals[of.list as usize].b as usize;
+        let to = self.levels.instantiate(s, level, &s.lists[at + 1..at + 1 + n], &self.args[from..from + n])?;
+        let to = self.first_level(s, to)?;
+        self.level_of.put(k, to);
+        Ok(to)
+    }
+
+    pub fn sort(&mut self, s: &Store, level: u32) -> Result<u32, Stop> {
+        let level = self.first_level(s, level)?;
+        Ok(self.make(T_SORT, level, 0, 0, 0))
+    }
+
+    /// The parameters at `params` in the store's lists under the levels of `list`, as many.
+    fn sub_for(&mut self, params: u32, list: u32) -> u32 {
+        if list == 0 {
+            return 0;
+        }
+        let k = key(params, list);
+        if let Some(there) = self.sub_of.get(k) {
+            return there;
+        }
+        self.subs.push(Sub { params, list });
+        let sub = (self.subs.len() - 1) as u32;
+        self.sub_of.put(k, sub);
+        sub
+    }
+
+    /// The levels that a declaration with its parameters at `params` is checked under: the
+    /// session's own parameters, whose names are past the store's.
+    pub fn own_params(&mut self, s: &Store, params: u32) -> Result<u32, Stop> {
+        let n = s.lists[params as usize] as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        while self.own.len() < n {
+            let level = self.levels.param((s.names.nodes.len() + self.own.len()) as u32)?;
+            let level = self.first_level(s, level)?;
+            self.own.push(level);
+        }
+        let from = self.scratch.len();
+        let mut k = 0;
+        while k < n {
+            let level = self.own[k];
+            self.scratch.push(level);
+            k += 1;
+        }
+        let list = self.make_run(T_LIST, 0, n as u32, from, 0, false);
+        Ok(self.sub_for(params, list))
+    }
+
+    // Constants.
+
+    /// The constant of the declaration `d`, which is visible, at the levels of `list`, as many
+    /// as it has parameters.
+    pub fn constant(&mut self, s: &Store, d: u32, list: u32) -> u32 {
+        let v = self.make(T_CONST, d, list, 0, 0);
+        if self.vals[v as usize].core == 0 {
+            let class = self.class_of(s, d);
+            self.vals[v as usize].core = class;
+        }
+        v
+    }
+
+    /// The constant of this name with no levels, if it is visible.
+    pub fn named(&mut self, s: &Store, env: &Env, name: u32) -> Result<u32, Stop> {
+        let d = self.visible(s, env, name)?;
+        if s.lists[s.decls[d as usize].params as usize] != 0 {
+            return Err(Stop::Later);
+        }
+        Ok(self.constant(s, d, 0))
+    }
+
+    pub fn visible(&self, s: &Store, env: &Env, name: u32) -> Result<u32, Stop> {
+        if name as usize >= s.decl_of.len() || s.decl_of[name as usize] == 0 {
+            return Err(Stop::Later);
+        }
+        let d = s.decl_of[name as usize] - 1;
+        if env.pos[d as usize] < self.place { Ok(d) } else { Err(Stop::Later) }
+    }
+
+    fn class_of(&self, s: &Store, d: u32) -> u32 {
+        let decl = s.decls[d as usize];
+        let mut class = if decl.kind == DeclKind::Def {
+            C_DEF
+        } else if decl.kind == DeclKind::Ctor {
+            C_CTOR
+        } else if decl.kind == DeclKind::Rec {
+            C_REC
+        } else if decl.kind == DeclKind::Quot && decl.hint >= 2 {
+            C_QUOT
+        } else {
+            C_STUCK
+        };
+        if s.lists[decl.params as usize] == 0 {
+            let mut k = 0;
+            while k < self.op_names.len() {
+                if self.op_names[k] == decl.name {
+                    class |= (k as u32 + 1) << OP_SHIFT;
+                }
+                k += 1;
+            }
+        }
+        class
+    }
+
+    /// The type, body or rule of a constant's declaration, a closed term of the store, at the
+    /// constant's levels.
+    pub fn eval_for(&mut self, s: &Store, env: &Env, constant: Value, term: u32) -> Result<u32, Stop> {
+        let sub = self.sub_for(s.decls[constant.a as usize].params, constant.b);
+        self.eval_closed(s, env, term, sub)
+    }
+
+    // Evaluation.
+
+    /// The frame that a closure's term stands in, with room for this many variables more.
+    pub fn open(&mut self, s: &Store, closure: Value, room: usize) -> Frame {
+        let base = self.env.len();
+        let t = s.nodes[closure.a as usize];
+        let at = closure.b as usize;
+        let mut i = t.loose() as usize;
+        if t.mask_is_exact() {
+            let mut k = t.mask.count_ones() as usize;
+            while i > 0 {
+                i -= 1;
+                if (t.mask >> (i as u32)) & 1 != 0 {
+                    k -= 1;
+                    let v = self.args[at + k];
+                    self.env.push(v);
+                } else {
+                    self.env.push(0);
+                }
+            }
+        } else {
+            while i > 0 {
+                i -= 1;
+                let v = self.args[at + i];
+                self.env.push(v);
+            }
+        }
+        let top = self.env.len();
+        let mut r = 0;
+        while r < room {
+            self.env.push(0);
+            r += 1;
+        }
+        Frame { base, top, sub: closure.c }
+    }
+
+    /// One more variable, the innermost, in a frame that has room. 0 for one that nothing reads.
+    pub fn bind(&mut self, f: &mut Frame, v: u32) {
+        self.env[f.top] = v;
+        f.top += 1;
+    }
+
+    /// Takes a frame off, and what is above it.
+    pub fn close(&mut self, f: Frame) {
+        self.env.truncate(f.base);
+    }
+
+    /// A term's value in a frame.
+    pub fn eval_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
+        self.top = f.top;
+        self.sub = f.sub;
+        self.ctx += 1;
+        self.eval(s, env, term, 0)
+    }
+
+    /// A closed term's value under the levels `sub`.
+    pub fn eval_closed(&mut self, s: &Store, env: &Env, term: u32, sub: u32) -> Result<u32, Stop> {
+        if s.nodes[term as usize].loose() != 0 {
+            return Err(Stop::Later);
+        }
+        self.top = 0;
+        self.sub = sub;
+        self.eval(s, env, term, 0)
+    }
+
+    fn eval(&mut self, s: &Store, env: &Env, term: u32, depth: u32) -> Result<u32, Stop> {
+        let t = s.nodes[term as usize];
+        if t.head & 15 == BVAR {
+            let i = t.a as usize;
+            let v = if i < self.top { self.env[self.top - 1 - i] } else { 0 };
+            // A variable that nothing in sight binds: not a term K2 is given.
+            return if v != 0 { Ok(v) } else { Err(Stop::Later) };
+        }
+        if t.head >> expr::LOOSE_SHIFT != 0 {
+            if t.head & 15 != APP || s.shared[term as usize] == 0 {
+                return self.eval_new(s, env, t, term, depth);
+            }
+            let slot = cell(term, 0, OPEN_BITS);
+            let there = self.opens[slot];
+            if there.a == term && there.b == self.ctx {
+                return Ok(there.v);
+            }
+            let v = self.eval_new(s, env, t, term, depth)?;
+            self.opens[slot] = Cell { a: term, b: self.ctx, v, age: 0 };
+            return Ok(v);
+        }
+        let sub = if t.head & expr::HAS_PARAM != 0 { self.sub } else { 0 };
+        let slot = cell(term, sub, CLOSED_BITS);
+        let there = self.closed[slot];
+        if there.a == term && there.b == sub && there.age == self.age {
+            return Ok(there.v);
+        }
+        let v = self.eval_new(s, env, t, term, depth)?;
+        self.closed[slot] = Cell { a: term, b: sub, v, age: self.age };
+        Ok(v)
+    }
+
+    fn eval_new(&mut self, s: &Store, env: &Env, t: Node, term: u32, depth: u32) -> Result<u32, Stop> {
+        self.steps += 1;
+        if self.steps > self.limit || self.vals.len() > self.most || depth > DEPTH {
+            return Err(Stop::Later);
+        }
+        let kind = t.head & 15;
+        if kind == APP {
+            let from = self.scratch.len();
+            let mut n = 1;
+            let mut head = t.a;
+            loop {
+                let h = s.nodes[head as usize];
+                if h.head & 15 != APP {
+                    break;
+                }
+                head = h.a;
+                n += 1;
+            }
+            let f = self.eval(s, env, head, depth + 1)?;
+            let f = self.unpack(f);
+            let first = self.scratch.len();
+            let mut k = 0;
+            while k < n {
+                self.scratch.push(0);
+                k += 1;
+            }
+            // From the last argument in, which is how the term is walked.
+            let mut arg = t.b;
+            let mut rest = t.a;
+            loop {
+                let v = self.eval(s, env, arg, depth + 1)?;
+                n -= 1;
+                self.scratch[first + n] = v;
+                if n == 0 {
+                    break;
+                }
+                let h = s.nodes[rest as usize];
+                arg = h.b;
+                rest = h.a;
+            }
+            return Ok(self.make_app(f, from));
+        }
+        if kind == LAM {
+            return self.closure(s, T_LAM, t, term);
+        }
+        if kind == PI {
+            return self.closure(s, T_PI, t, term);
+        }
+        if kind == LET {
+            return self.closure(s, T_LET, t, term);
+        }
+        if kind == PROJ {
+            let of = self.eval(s, env, t.c, depth + 1)?;
+            return Ok(self.projection(t.a, t.b, of));
+        }
+        if kind == MDATA {
+            return self.eval(s, env, t.a, depth + 1);
+        }
+        if kind == CONST {
+            let d = self.visible(s, env, t.a)?;
+            let at = t.b as usize;
+            let n = s.lists[at] as usize;
+            if s.lists[s.decls[d as usize].params as usize] as usize != n {
+                return Err(Stop::Later);
+            }
+            let list = self.list(s, at + 1, n)?;
+            return Ok(self.constant(s, d, list));
+        }
+        if kind == SORT {
+            let level = self.level_in(s, t.a, self.sub)?;
+            return Ok(self.make(T_SORT, level, 0, 0, 0));
+        }
+        if kind == NAT {
+            return Ok(self.make(T_NAT, t.a, t.b, 0, 0));
+        }
+        if kind == BIGNAT {
+            let limbs = nat::from_decimal(&s.text[t.a as usize..(t.a + t.b) as usize]);
+            return Ok(self.number(&limbs));
+        }
+        if kind == STR {
+            return Ok(self.make(T_STR, t.a, t.b, 0, 0));
+        }
+        if kind == BYTES {
+            return Ok(self.make(T_BYTES, t.a, t.b, 0, 0));
+        }
+        Err(Stop::Later)
+    }
+
+    /// The `n` levels from `at` on in the store's lists, under the levels in force.
+    fn list(&mut self, s: &Store, at: usize, n: usize) -> Result<u32, Stop> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let from = self.scratch.len();
+        let mut k = 0;
+        while k < n {
+            let level = self.level_in(s, s.lists[at + k], self.sub)?;
+            self.scratch.push(level);
+            k += 1;
+        }
+        Ok(self.make_run(T_LIST, 0, n as u32, from, 0, false))
+    }
+
+    /// The values of the variables that a term reads, and the levels if it names a parameter.
+    fn closure(&mut self, s: &Store, tag: u32, t: Node, term: u32) -> Result<u32, Stop> {
+        let from = self.scratch.len();
+        let top = self.top;
+        if t.loose() as usize > top {
+            return Err(Stop::Later);
+        }
+        if t.mask_is_exact() {
+            let mut mask = t.mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                let v = self.env[top - 1 - i];
+                self.scratch.push(v);
+                mask &= mask - 1;
+            }
+        } else {
+            let mut i = 0;
+            while i < t.loose() as usize {
+                let v = self.env[top - 1 - i];
+                self.scratch.push(v);
+                i += 1;
+            }
+        }
+        let sub = if t.has_param() { self.sub } else { 0 };
+        Ok(self.make_run(tag, term, sub, from, 0, true))
+    }
+
+    /// A function at runs of arguments: down its binders with as many as there are, and what is
+    /// left over is applied to the body's value. What isn't a function gets them all.
+    pub fn beta(&mut self, s: &Store, env: &Env, f: u32, runs: &[Run]) -> Result<u32, Stop> {
+        let fv = self.vals[f as usize];
+        let mut r = 0;
+        let mut k = 0;
+        let mut v = f;
+        if fv.kind & TAG == T_LAM {
+            let mut n = 0;
+            while r < runs.len() {
+                n += runs[r].n as usize;
+                r += 1;
+            }
+            let mut frame = self.open(s, fv, n);
+            let mut term = fv.a;
+            r = 0;
+            while r < runs.len() {
+                if k == runs[r].n {
+                    r += 1;
+                    k = 0;
+                    continue;
+                }
+                let t = s.nodes[term as usize];
+                if t.head & 15 != LAM {
+                    break;
+                }
+                let x = self.args[(runs[r].at + k) as usize];
+                self.bind(&mut frame, x);
+                k += 1;
+                term = t.b;
+            }
+            v = self.eval_in(s, env, &frame, term)?;
+            self.close(frame);
+            if r == runs.len() {
+                return Ok(v);
+            }
+        }
+        let from = self.scratch.len();
+        let head = self.unpack(v);
+        while r < runs.len() {
+            self.push_run(runs[r].at + k, runs[r].n - k);
+            r += 1;
+            k = 0;
+        }
+        Ok(self.make_app(head, from))
+    }
+
+    /// A `let`'s body with its value in the place of its variable.
+    pub fn zeta(&mut self, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let val = self.vals[v as usize];
+        let t = s.nodes[val.a as usize];
+        let mut frame = self.open(s, val, 1);
+        let x = self.eval_in(s, env, &frame, t.b)?;
+        self.bind(&mut frame, x);
+        let r = self.eval_in(s, env, &frame, t.c)?;
+        self.close(frame);
+        Ok(r)
+    }
+
+    /// The domain of a function or of a function type. Kept in `core`, which they have no other
+    /// use for.
+    pub fn domain(&mut self, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let mut v = v;
+        let mut val = self.vals[v as usize];
+        if val.kind & TAG == T_TLAM {
+            v = val.a;
+            val = self.vals[v as usize];
+        }
+        if val.core != 0 {
+            return Ok(val.core);
+        }
+        let frame = self.open(s, val, 0);
+        let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].a)?;
+        self.close(frame);
+        self.vals[v as usize].core = r;
+        Ok(r)
+    }
+
+    /// The body of a function, or the result of a `T_PI`, at a value for its variable.
+    pub fn body(&mut self, s: &Store, env: &Env, v: u32, x: u32) -> Result<u32, Stop> {
+        let val = self.vals[v as usize];
+        let mut frame = self.open(s, val, 1);
+        self.bind(&mut frame, x);
+        let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].b)?;
+        self.close(frame);
+        Ok(r)
+    }
+}

@@ -53,6 +53,12 @@ impl Checker {
     /// Whether K1 accepts the definition or theorem `d`: its level parameters, its type, for a
     /// theorem that the type is a proposition, and its value. `false` says nothing.
     pub fn k1_decl(&mut self, s: &Store, env: &Env, d: usize) -> bool {
+        if self.k2_on {
+            self.k2.nat_max = self.nat_max;
+            let yes = self.k2.decl(s, env, d, self.limit, self.k1_budget);
+            self.k1_reason = self.k2.reason;
+            return yes;
+        }
         std::mem::swap(&mut self.terms, &mut self.k1_own_terms);
         std::mem::swap(&mut self.levels, &mut self.k1_own_levels);
         self.k1_begin();
