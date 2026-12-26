@@ -1,0 +1,87 @@
+diff --git a/export/src/ahead.rt b/export/src/ahead.rt
+index fdcee4e..c3b0e57 100644
+--- a/export/src/ahead.rt
++++ b/export/src/ahead.rt
+@@ -119,7 +119,9 @@ impl Rows {
+         if head == 0 {
+             return Node::NONE;
+         }
+-        Node { head, a: 0, b: 0, c: 0, mask: unsafe { (*self.at.add(id as usize)).mask } }
++        // The acquire above publishes both the spine summary and the mask.
++        let c = unsafe { (*self.at.add(id as usize)).c };
++        Node { head, a: 0, b: 0, c, mask: unsafe { (*self.at.add(id as usize)).mask } }
+     }
+
+     /// Fills in a row that waited, if all below it are there by now.
+diff --git a/kernel/src/heap.rt b/kernel/src/heap.rt
+index 06515ff..3f60c17 100644
+--- a/kernel/src/heap.rt
++++ b/kernel/src/heap.rt
+@@ -1015,15 +1015,19 @@ impl Heap {
+         let kind = t.head & 15;
+         if kind == APP {
+             let from = self.scratch.len();
+-            let mut n = 1;
+-            let mut head = t.a;
+-            loop {
+-                let h = s.nodes[head as usize];
+-                if h.head & 15 != APP {
+-                    break;
++            let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
++            let mut head = t.c & (expr::SPINE_LIMIT - 1);
++            if n == 0 {
++                n = 1;
++                head = t.a;
++                loop {
++                    let h = s.nodes[head as usize];
++                    if h.head & 15 != APP {
++                        break;
++                    }
++                    head = h.a;
++                    n += 1;
+                 }
+-                head = h.a;
+-                n += 1;
+             }
+             let f = self.eval(s, env, head, depth + 1)?;
+             let f = self.unpack(f);
+diff --git a/term/src/expr.rt b/term/src/expr.rt
+index 981bd44..d2388d3 100644
+--- a/term/src/expr.rt
++++ b/term/src/expr.rt
+@@ -12,7 +12,8 @@ pub enum Kind {
+     Sort,
+     /// `a`: the name. `b`: where its levels start in the list pool, after their count.
+     Const,
+-    /// `a`: the function. `b`: the argument.
++    /// `a`: the function. `b`: the argument. If nonzero, `c` holds the
++    /// number of arguments in its high five bits and the head id below.
+     App,
+     /// `a`: the binder's type. `b`: the body. `c`: the binder's name.
+     Lam,
+@@ -147,12 +148,24 @@ pub fn sealed(node: Node) -> Node {
+ // The nodes of terms made of others: their words, and what the nodes of the others give. Both
+ // ways of filling a store make their nodes here.
+
++pub const SPINE_SHIFT: u32 = 27;
++pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
++
+ /// `f` is the node of `function`, `x` that of `argument`.
+ #[inline(always)]
+ pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
+     let bits = (f.head | x.head) & CARRIED;
+     let head = head(Kind::App, bits, larger(f.loose(), x.loose()));
+-    sealed(Node { head, a: function, b: argument, c: 0, mask: f.mask | x.mask })
++    // Zero propagates if either field cannot fit. An application of
++    // another application inherits its head and adds exactly one argument.
++    let c = if f.head & 15 == Kind::App as u32 {
++        if f.c == 0 || f.c >> SPINE_SHIFT == 31 { 0 } else { f.c + SPINE_LIMIT }
++    } else if function < SPINE_LIMIT {
++        function | SPINE_LIMIT
++    } else {
++        0
++    };
++    sealed(Node { head, a: function, b: argument, c, mask: f.mask | x.mask })
+ }
+
+ /// A lambda or a function type, by `kind`. `info` is below 4.

@@ -1,0 +1,60 @@
+diff --git a/kernel/src/heap.rt b/kernel/src/heap.rt
+index 908c674..ce67a56 100644
+--- a/kernel/src/heap.rt
++++ b/kernel/src/heap.rt
+@@ -189,6 +189,9 @@ pub struct Heap {
+     closed: Vec<Cell>,
+     /// What terms with more than one parent evaluated to in the evaluation being done.
+     opens: Vec<Cell>,
++    /// Single-variable applications. Here age holds the captured value id.
++    /// Zero means empty. Clear every slot before reusing ids.
++    single: Vec<Cell>,
+     age: u32,
+     /// How many terms `is` and `is_copy` may still look at.
+     room: u32,
+@@ -257,6 +260,7 @@ impl Heap {
+             scratch: Vec::new(),
+             closed: cells(CLOSED_BITS),
+             opens: cells(OPEN_BITS),
++            single: cells(13),
+             age: 1,
+             room: 0,
+             levels,
+@@ -311,6 +315,11 @@ impl Heap {
+         self.forms.truncate(0);
+         self.form_first.truncate(0);
+         self.levels.reset();
++        let mut slot = 0;
++        while slot < self.single.len() {
++            self.single[slot].age = 0;
++            slot += 1;
++        }
+         self.age += 1;
+     }
+
+@@ -979,6 +988,25 @@ impl Heap {
+             return if v != 0 { Ok(v) } else { Err(Stop::Later) };
+         }
+         if t.head >> expr::LOOSE_SHIFT != 0 {
++            // Reuse across frames only for a complete, exact one-bit mask.
++            // All three components must match. Hash collisions just evict.
++            if t.head & 15 == APP && t.mask_is_exact() && t.mask.count_ones() == 1 {
++                let i = t.mask.trailing_zeros() as usize;
++                if i < self.top {
++                    let x = self.env[self.top - 1 - i];
++                    if x != 0 {
++                        let sub = if t.head & expr::HAS_PARAM != 0 { self.sub } else { 0 };
++                        let slot = cell(term, x ^ sub, 13);
++                        let hit = self.single[slot];
++                        if hit.a == term && hit.b == sub && hit.age == x {
++                            return Ok(hit.v);
++                        }
++                        let v = self.eval_new(s, env, t, term, depth)?;
++                        self.single[slot] = Cell { a: term, b: sub, age: x, v };
++                        return Ok(v);
++                    }
++                }
++            }
+             if t.head & 15 != APP || t.head & expr::SHARED == 0 {
+                 return self.eval_new(s, env, t, term, depth);
+             }

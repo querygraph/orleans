@@ -12,7 +12,8 @@ pub enum Kind {
     Sort,
     /// `a`: the name. `b`: where its levels start in the list pool, after their count.
     Const,
-    /// `a`: the function. `b`: the argument.
+    /// `a`: the function. `b`: the argument. If nonzero, `c` holds the
+    /// number of arguments in its high five bits and the head id below.
     App,
     /// `a`: the binder's type. `b`: the body. `c`: the binder's name.
     Lam,
@@ -147,12 +148,24 @@ pub fn sealed(node: Node) -> Node {
 // The nodes of terms made of others: their words, and what the nodes of the others give. Both
 // ways of filling a store make their nodes here.
 
+pub const SPINE_SHIFT: u32 = 27;
+pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
+
 /// `f` is the node of `function`, `x` that of `argument`.
 #[inline(always)]
 pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
     let bits = (f.head | x.head) & CARRIED;
     let head = head(Kind::App, bits, larger(f.loose(), x.loose()));
-    sealed(Node { head, a: function, b: argument, c: 0, mask: f.mask | x.mask })
+    // Zero propagates if either field cannot fit. An application of
+    // another application inherits its head and adds exactly one argument.
+    let c = if f.head & 15 == Kind::App as u32 {
+        if f.c == 0 || f.c >> SPINE_SHIFT == 31 { 0 } else { f.c + SPINE_LIMIT }
+    } else if function < SPINE_LIMIT {
+        function | SPINE_LIMIT
+    } else {
+        0
+    };
+    sealed(Node { head, a: function, b: argument, c, mask: f.mask | x.mask })
 }
 
 /// A lambda or a function type, by `kind`. `info` is below 4.
@@ -177,4 +190,30 @@ pub fn proj(structure: u32, index: u32, of: u32, e: Node) -> Node {
 pub fn mdata(of: u32, e: Node) -> Node {
     let head = head(Kind::MData, e.head & CARRIED, e.loose());
     sealed(Node { head, a: of, b: 0, c: 0, mask: e.mask })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{app, head, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
+
+    #[test]
+    fn spine_summary_never_truncates() {
+        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0 };
+        let mut f = x;
+        let mut n = 1u32;
+        while n <= 33 {
+            f = app(n - 1, 0, f, x);
+            if n <= 31 {
+                assert!(f.c == n << SPINE_SHIFT);
+            } else {
+                assert!(f.c == 0);
+            }
+            n += 1;
+        }
+        let last = app(SPINE_LIMIT - 1, 0, x, x);
+        assert!(last.c == (SPINE_LIMIT | (SPINE_LIMIT - 1)));
+        let wide = app(SPINE_LIMIT, 0, x, x);
+        assert!(wide.c == 0);
+        assert!(app(SPINE_LIMIT + 1, 0, wide, x).c == 0);
+    }
 }

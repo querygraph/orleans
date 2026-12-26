@@ -1,4 +1,4 @@
-//! K2's values. **Experimental: no verdict rests on it.** `k2.rt` is what calls this module.
+//! K2's values. On Lean 4.38, acceptance by `k2.rt` is a final verdict for a declaration.
 //!
 //! The shape is that of the Arena's two fastest kernels, slean's `nbe` and AITP's `hc`:
 //! evaluation reduces nothing. It puts values in the places of a term's variables and levels
@@ -1015,15 +1015,19 @@ impl Heap {
         let kind = t.head & 15;
         if kind == APP {
             let from = self.scratch.len();
-            let mut n = 1;
-            let mut head = t.a;
-            loop {
-                let h = s.nodes[head as usize];
-                if h.head & 15 != APP {
-                    break;
+            let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
+            let mut head = t.c & (expr::SPINE_LIMIT - 1);
+            if n == 0 {
+                n = 1;
+                head = t.a;
+                loop {
+                    let h = s.nodes[head as usize];
+                    if h.head & 15 != APP {
+                        break;
+                    }
+                    head = h.a;
+                    n += 1;
                 }
-                head = h.a;
-                n += 1;
             }
             let f = self.eval(s, env, head, depth + 1)?;
             let f = self.unpack(f);

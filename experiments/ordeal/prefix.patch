@@ -1,0 +1,82 @@
+--- a/kernel/src/k2.rt
++++ b/kernel/src/k2.rt
+@@ -96,6 +96,10 @@
+     eager: bool,
+     /// Pairs of values, the lower first: 1 if they are equal, 2 if they weren't found so.
+     pairs: Memo,
++    // Most recent successful argument run by initial function type.
++    // Three words per slot: type id, start in heap.args, length.
++    // Zero type means empty. The run and value ids live for a session.
++    checked_runs: Vec<u32>,
+     /// Each value's weak-head normal form, or 0.
+     full: Vec<u32>,
+     recs: Vec<Rec>,
+@@ -197,6 +201,7 @@
+             reason: 0,
+             eager: false,
+             pairs: Memo::new(),
++            checked_runs: Vec::zeroed(3 * 4096),
+             full: Vec::new(),
+             recs: Vec::new(),
+             rules: Vec::new(),
+@@ -237,6 +242,11 @@
+         }
+         if self.heap.vals.len() > SESSION {
+             self.heap.reset();
++            let mut slot = 0;
++            while slot < self.checked_runs.len() {
++                self.checked_runs[slot] = 0;
++                slot += 3;
++            }
+             self.pairs.clear();
+             self.full.truncate(0);
+             self.recs.truncate(0);
+@@ -751,6 +761,23 @@
+     /// The arguments of a function of the type `ty`, each checked against its domain: the
+     /// result's type.
+     fn check_args(&mut self, s: &Store, env: &Env, ty: u32, run: Run, depth: u32) -> Result<u32, Stop> {
++        // Reuse only in ordinary mode. Each equal prefix sees precisely
++        // the same dependent domains. A mismatch invalidates the entire
++        // suffix, even if later arguments have identical value ids.
++        let initial = ty;
++        let slot = (ty as usize & 4095) * 3;
++        let reuse = !self.eager && run.n >= 3;
++        let mut skip = 0;
++        if reuse && self.checked_runs[slot] == ty {
++            let at = self.checked_runs[slot + 1];
++            let n = self.checked_runs[slot + 2];
++            while skip < n && skip < run.n {
++                if self.heap.args[(at + skip) as usize] != self.heap.args[(run.at + skip) as usize] {
++                    break;
++                }
++                skip += 1;
++            }
++        }
+         let mut ty = ty;
+         let mut i = 0;
+         while i < run.n {
+@@ -766,6 +793,12 @@
+             while i < run.n && kind_of(s, term) == want {
+                 let t = s.nodes[term as usize];
+                 let x = self.heap.args[(run.at + i) as usize];
++                if i < skip {
++                    self.heap.bind(&mut frame, x);
++                    term = t.b;
++                    i += 1;
++                    continue;
++                }
+                 let xv = self.heap.look(x);
+                 let mut found = 0;
+                 if xv.bits & OK != 0 && xv.ty != 0 {
+@@ -805,5 +838,11 @@
+                 ty = self.type_of(s, env, ty, depth + 1)?;
+             }
+         }
++        // Publish only after the entire application succeeded.
++        if reuse {
++            self.checked_runs[slot] = initial;
++            self.checked_runs[slot + 1] = run.at;
++            self.checked_runs[slot + 2] = run.n;
++        }
+         Ok(ty)
+     }

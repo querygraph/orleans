@@ -1,0 +1,59 @@
+diff --git a/kernel/src/replay.rt b/kernel/src/replay.rt
+index 8c9dd85..b69fd27 100644
+--- a/kernel/src/replay.rt
++++ b/kernel/src/replay.rt
+@@ -1127,21 +1127,42 @@ pub fn plan(store: &Store, threads: usize, v438: bool, in_file_order: bool, slow
+         k += 1;
+     }
+     if in_file_order {
+-        // The rest as the file has them: neighbours in it share terms, and neighbours in the
+-        // replay, which goes by the hashes of names, don't.
+-        let mut place_of: Vec<u32> = Vec::zeroed(n);
+-        k = 0;
+-        while k < units.len() {
+-            place_of[units[k] as usize] = k as u32 + 1;
++        // Namespace preorder for scheduling only. Keep Lean's visibility
++        // positions and the heavy prefix unchanged. Prefix ids precede
++        // children. Count the jobs in each subtree, then reserve each
++        // child's contiguous interval from the end of its parent's.
++        let names = store.names.nodes.len();
++        let mut count: Vec<u32> = Vec::zeroed(names);
++        k = heavy;
++        while k < order.len() {
++            let name = store.decls[units[order[k] as usize] as usize].name;
++            count[name as usize] += 1;
+             k += 1;
+         }
+-        order.truncate(heavy);
+-        d = 0;
+-        while d < n {
+-            if place_of[d] != 0 && (bucket_of[(place_of[d] - 1) as usize] as usize) < cut {
+-                order.push(place_of[d] - 1);
++        k = names;
++        while k > 1 {
++            k -= 1;
++            let pre = store.names.nodes[k].pre as usize;
++            let size = count[k];
++            count[pre] += size;
++        }
++        let mut end: Vec<u32> = Vec::zeroed(names);
++        end[0] = order.len() as u32;
++        k = 1;
++        while k < names {
++            let pre = store.names.nodes[k].pre as usize;
++            end[k] = end[pre];
++            end[pre] -= count[k];
++            k += 1;
++        }
++        k = units.len();
++        while k > 0 {
++            k -= 1;
++            if (bucket_of[k] as usize) < cut {
++                let name = store.decls[units[k] as usize].name as usize;
++                end[name] -= 1;
++                order[end[name] as usize] = k as u32;
+             }
+-            d += 1;
+         }
+     }
+     Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom, uses: w.uses }

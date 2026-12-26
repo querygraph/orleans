@@ -1244,6 +1244,17 @@ K2 accepted none that K0 refuses, Lean accepts all 1,358 that Orleans did, and
 nothing crashed; 23 that Lean takes and Orleans doesn't are the rule that
 `Nat.add`, `String` and the like have to be Lean's own.
 
+**Ordeal, 2026-12-26.** In the isolated checkout at `90b1ec3`, K2 is
+already close to the local Rust reference. [Review 4](ASTRA-REVIEW4.md)
+records the eight- and sixteen-worker tests and the exact builds. The
+checkout stores the head and length of short applications in their spare
+word. Longer spines and larger ids take the original path. The combined
+experiment with namespace scheduling took 22.10 s median at eight workers
+on the Arena Mathlib input. Scheduling and the two cache experiments remain
+[separate patches](experiments/ordeal/). All 18 workspace tests passed on
+the packed build. Five builds matched 331 verdicts each. A full Arena run
+is still outstanding. These are local results, with no Arena entry change.
+
 ### Next
 
 1. **K2's steps**: first copies of functions as their names, by a table of shapes
