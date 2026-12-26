@@ -119,7 +119,9 @@ impl Rows {
         if head == 0 {
             return Node::NONE;
         }
-        Node { head, a: 0, b: 0, c: 0, mask: unsafe { (*self.at.add(id as usize)).mask } }
+        // The acquire above publishes both the spine summary and the mask.
+        let c = unsafe { (*self.at.add(id as usize)).c };
+        Node { head, a: 0, b: 0, c, mask: unsafe { (*self.at.add(id as usize)).mask } }
     }
 
     /// Fills in a row that waited, if all below it are there by now.

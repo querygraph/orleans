@@ -1024,15 +1024,19 @@ impl Heap {
         let kind = t.head & 15;
         if kind == APP {
             let from = self.scratch.len();
-            let mut n = 1;
-            let mut head = t.a;
-            loop {
-                let h = s.nodes[head as usize];
-                if h.head & 15 != APP {
-                    break;
+            let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
+            let mut head = t.c & (expr::SPINE_LIMIT - 1);
+            if n == 0 {
+                n = 1;
+                head = t.a;
+                loop {
+                    let h = s.nodes[head as usize];
+                    if h.head & 15 != APP {
+                        break;
+                    }
+                    head = h.a;
+                    n += 1;
                 }
-                head = h.a;
-                n += 1;
             }
             let f = self.eval(s, env, head, depth + 1)?;
             let f = self.unpack(f);

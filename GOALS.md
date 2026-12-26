@@ -1244,12 +1244,26 @@ K2 accepted none that K0 refuses, Lean accepts all 1,358 that Orleans did, and
 nothing crashed; 23 that Lean takes and Orleans doesn't are the rule that
 `Nat.add`, `String` and the like have to be Lean's own.
 
+**Arena PR 606, 2026-12-26.** K2 now gets the head and argument count of
+short applications from the spare word in each application. If either field
+would overflow, the whole spine keeps the old walk. After the heavy jobs,
+workers take runs in namespace order. The visibility of declarations still
+follows Lean's replay. The frame counter fix in `591d856` is included.
+
+In the [Ordeal trials](https://github.com/querygraph/orleans/blob/5491e5d5b0b62a9cc62be7a6f374b4e3a48b74b8/experiments/ordeal/mathlib.tsv)
+on `90b1ec3`, the two changes together took the eight-thread median on
+`mathlib` from 23.00 s to 22.10 s (three runs each without build overlap).
+The submission build accepted `init`, `std`, Lean 4.38, `mathlib` and
+`reachability` on eight threads. It matched all 331 regression verdicts.
+On the 505 small Arena tests it gave no wrong verdicts and declined the
+same four as before. All 18 unit tests passed. The VM was busy, so this
+run checks acceptance only.
+
 ### Next
 
 1. **K2's steps**: first copies of functions as their names, by a table of shapes
    (lojok had 16% and 7% fewer steps, Diesis 7.5% and 5%); arguments that decide
-   for inductive heads; declarations in the order of the tree of names (slean, 10%
-   fewer instructions); huge pages, which Rattle's library can't ask for.
+   for inductive heads and huge pages, which Rattle's library can't ask for.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
