@@ -1,8 +1,8 @@
 # rat writes this file. Commit it, and don't edit it.
 format = 1
 rattle = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-inputs = "49a9eb23a21c30a13fb4512ad5876fe4"
-members = ["orleans", "orleans_export", "orleans_kernel", "orleans_term"]
+inputs = "84ae81400840052a6b5ad2ddcb7752d6"
+members = ["orleans", "orleans_export", "orleans_kernel", "orleans_nat", "orleans_term"]
 
 [[package]]
 name = "orleans"
@@ -24,7 +24,13 @@ name = "orleans_kernel"
 version = "0.1.0"
 source = "path:kernel"
 root = "src/lib.rt"
-dependencies = ["orleans_term"]
+dependencies = ["orleans_nat", "orleans_term"]
+
+[[package]]
+name = "orleans_nat"
+version = "0.1.0"
+source = "path:nat"
+root = "src/lib.rt"
 
 [[package]]
 name = "orleans_term"

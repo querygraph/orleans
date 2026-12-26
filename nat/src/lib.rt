@@ -1,9 +1,10 @@
-//! Natural numbers of any size, for the literals that Lean's kernel computes with
-//! (`reduce_nat` in `type_checker.cpp`, over GMP there).
+//! Natural numbers of any size. Orleans uses them for the literals that Lean's kernel computes
+//! with (`reduce_nat` in `type_checker.cpp`, over GMP there), and nothing here knows of Lean.
 //!
 //! A number is its 32-bit limbs, the lowest first, with no zero limb at the top: zero has none.
-//! The algorithms are the schoolbook ones. Division by more than one limb goes bit by bit, which
-//! is slow and right; the den has no `num-bigint` yet (UPSTREAM.md).
+//! Multiplication is Karatsuba's above 40 limbs and the schoolbook's by 64-bit words below;
+//! division is Knuth's algorithm D. `mul_limbs` and `divmod_slow` are the plain forms that the
+//! tests hold the fast ones against.
 
 pub fn trim(v: &mut Vec<u32>) {
     while v.len() > 0 && v[v.len() - 1] == 0 {
@@ -118,8 +119,9 @@ const KARATSUBA: usize = 40;
 /// The limbs `from..to` of `a`, or as many as it has, without zeros on top.
 fn part(a: &[u32], from: usize, to: usize) -> Vec<u32> {
     let mut v: Vec<u32> = Vec::new();
-    if from < a.len() {
-        v.extend_from_slice(&a[from..if to < a.len() { to } else { a.len() }]);
+    let end = if to < a.len() { to } else { a.len() };
+    if from < end {
+        v.extend_from_slice(&a[from..end]);
     }
     trim(&mut v);
     v

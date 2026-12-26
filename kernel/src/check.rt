@@ -11,7 +11,7 @@
 //! `replay` doesn't call a file with an inductive type accepted yet.
 
 use crate::level::{Levels, Stop};
-use crate::nat;
+use orleans_nat as nat;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};

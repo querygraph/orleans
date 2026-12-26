@@ -14,7 +14,7 @@
 //! or in `lists` here, after its count.
 
 use crate::level::{Levels, Stop};
-use crate::nat;
+use orleans_nat as nat;
 use orleans_term::expr;
 use orleans_term::Store;
 

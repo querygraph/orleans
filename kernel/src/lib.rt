@@ -13,7 +13,6 @@
 pub mod check;
 pub mod inductive;
 pub mod level;
-pub mod nat;
 pub mod replay;
 pub mod term;
 pub mod value;
