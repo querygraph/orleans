@@ -1163,6 +1163,21 @@ small tests. What is left there is 850 to 930 thousand comparisons and 600
 thousand types of values where K0 gets by on a second: next, the trace of
 which pairs are compared again and again, 70 deep.
 
+**Why K1 lost on the category theory, 2026-12-26.** Not the comparisons:
+the sharing. Past 2^18 values of a kind K1 fell back to the table that
+forgets, the same value was made again under another number, and every
+memo by value missed: `Pentagon.secondMap` made 10.8 M values in 14 s
+with no bound, and 2.2 M in 3.1 s with exact sharing throughout (K0 1.0 s).
+`EXACT` is now 2^22 and `VALS_MOST` 4 M; `init` and
+`magma-list-deep-n36` are unchanged by it. Mode 3 on `mathlib`, 16
+threads, a quiet pair: 86.5 s, 1,115 s of processor and 8.9 GB against K0
+alone 88.5 s, 1,133 s and 12.3 GB; K1 accepts 256 of the 288. A gain of
+2% only, because the 288 are a third of the time at most: the other
+1,000 s are K0's ordinary cost on 820 thousand declarations, where
+slean's 4.38 kernel takes 202 s for everything and Gruszka 157 s. Mode 3
+can't close that; K1 as the first kernel with values kept across
+declarations can, and that is the design change to review.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each

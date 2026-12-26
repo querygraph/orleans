@@ -164,7 +164,7 @@ struct Trim {
 
 /// More values than this on one declaration and K1 gives it up: where it has run out of
 /// steps on Mathlib it had made many times more, slowly, and K0 was the faster.
-const VALS_MOST: usize = 2_000_000;
+const VALS_MOST: usize = 4_000_000;
 /// Whether environments are cut down to what a term reads.
 const TRIM: bool = true;
 const TRIM_BITS: usize = 12;
@@ -172,7 +172,7 @@ const TRIM_BITS: usize = 12;
 /// the last one made in each place of a table that doesn't: a table over the caches' size
 /// made the Arena's long computations three times slower, and one that forgets let
 /// `init` make 7 GB of the same things over again once environments were cut down.
-const EXACT: usize = 1 << 18;
+const EXACT: usize = 1 << 22;
 
 /// How many of the things on one environment or spine are in its list.
 /// Two: with the exact tables behind them, 8 was 5% slower on `init` and 1 was 2% slower; none, 20%.
