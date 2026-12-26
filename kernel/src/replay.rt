@@ -983,8 +983,10 @@ pub struct Run<'a> {
     pub k1_fuel: u64,
 }
 
-/// How many records a thread takes at a time.
-const CHUNK: usize = 16;
+/// How many records a thread takes at a time. One: with sixteen, the four long proofs of the
+/// Arena's `reachability`, small terms next to each other, went to one thread, 21 s where
+/// four threads take 7; no other file was slower for it.
+const CHUNK: usize = 1;
 /// About how many of the largest records go first (LeanOx's number).
 const HEAVY: usize = 512;
 

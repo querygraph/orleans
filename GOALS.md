@@ -955,6 +955,13 @@ were not built: each builds Mathlib, and the shared disk went down to
 experiment of mine was part of it; experiments now run with `ulimit -c 0`
 and a memory limit). Gruszka is 3 to 9 times ahead on every one.
 
+**One declaration to a claim, 2026-12-26.** A worker took sixteen records
+at a time, and `reachability`'s four long proofs sit side by side: one
+thread did all four. With one record a claim, on a loaded machine and 8
+threads: 21.0 s to **6.8 s** wall for the same 18.7 s of processor time;
+`init`, cedar and `con-leche` the same as before. The longest of the four
+is the floor now.
+
 ### Next
 
 1. **Reader**: place terms in parallel, as slean does: ids are places, each
