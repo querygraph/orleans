@@ -1474,6 +1474,35 @@ sections 7, 15 and 16 of DESIGN.md. One switch says now which kernels run: `ORLE
 and with `both` the exit code is 4 if K2 accepts what K0 doesn't. Before, that mode always ended with 3,
 which looked like a result and was none.
 
+**lojok's test files, 2026-12-27.** lojok (MIT) keeps 3,336 small exports, each with its verdict; `tools/lojok.sh` runs them, and
+asks Lean wherever Orleans and lojok differ. The first run found what no check of ours had:
+
+- *A crash* on five valid files: a nested inductive type whose recursors the file leaves out. The build merged into the Arena
+  and `6957560` have it. No Arena test is such a file. Fixed.
+- *Malformed JSON taken* in 54 files: in values that the reader passes over, objects with a name twice among them, and numbers with a leading
+  zero. Lean's readers refuse them, and now ours does: 0.6 G of 166 on `mathlib`.
+- *True equations taken that Lean refuses for a number's size*, in 31 files (`2 ^ 33554432 = 2 ^ (33554431 + 1)`). Both kernels
+  compute closed arithmetic now before they compare its arguments (DESIGN.md 17.8), and all 52 files about limits get Lean's verdicts.
+
+What still differs is in `tests/lojok/known.tsv`: 134 files declined that Lean takes (numbers written as `1e1`, escapes in the format's own
+words, lone surrogates, blocks of format 3.1 without recursors), 453 declined that Lean refuses, and 21 refused that Lean takes, because their
+`Nat` or `String` isn't Lean's own. None is accepted that Lean refuses.
+`cli/src/verdicts.rt` holds 17 whole files of our own, so `rat test` now goes from bytes to a verdict with either kernel.
+
+**Seven ideas timed at once, 2026-12-27.** Sixteen builds, each with half of the seven, 67 runs on `mathlib` with 8 threads (`tools/factorial.py`): each
+effect is known to 0.3 s of 65 s of processor time, for which one build against another would need four times the runs. Looking up values
+of up to 12 variables first costs 5.0 s, a second table of copies 2.0 s, reading in smaller pieces 0.4 s and as much system time: dropped, though
+the first two save instructions. Entries of one word for closed terms and half as large tables of evaluated terms save 0.5 and 0.4 s, and are in: they
+cost 1% more instructions. Two more save 0.3 and 0.5 s, for code that is harder to read, and wait.
+
+17 more runs were spoilt, up to twice as slow. The VM's memory was full of cached files, and each huge page had to be made free by moving
+others: 20 s of system time for 4.5. A run needs 4.9 GB of them.
+
+**Copies are nearly all found, and all needed, 2026-12-27.** The reader's shared table finds 98.4% of the rows that repeat a term up to the numbers of
+its variables (`orleans stat`, against an exact count). Tables of each thread's own would save the reader 1.6 to 2.8 G and up to 2 GB, but the kernel then
+spends 11 to 22% more. Even copies further back than a million rows are worth 19% of its instructions. No two closed terms differ in the names of
+their binders only: the exporter has merged those.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is

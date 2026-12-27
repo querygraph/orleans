@@ -821,7 +821,7 @@ What K2 does by this claim, and what it would have to give up without it:
 | Shortcut | Without the claim |
 | --- | --- |
 | classes of values found equal (`Equals`) | plain pairs |
-| the arguments of two applications of an abbreviation are compared before it is unfolded | only for a definition of a regular height, as Lean does |
+| the arguments of two applications of an abbreviation are compared before it is unfolded, if either has variables | only for a definition of a regular height, as Lean does |
 | two functions of one term are equal if what they hold is | down the binders |
 | a function is checked against the wanted type, and keeps that as its type | the function's own type is made and compared |
 | a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
@@ -871,9 +871,16 @@ numbers against `Nat.succ`, eta for structures, and types with one value.
 A declaration has 500,000 steps, 32 evaluated arguments for each, 6 million values, and a depth of 20,000. Whether K2 stays within
 them may depend on what the session holds, so on the threads. The answer doesn't, as long as K0 accepts whatever K2 does.
 
-It doesn't always. Lean stops at a number over its limits, at an exponent past 32 bits, and where its own stack ends; K2 may compare arguments there and be
-done (`2 ^ 33554432 = 2 ^ (33554431 + 1)`; `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps). All cases
-found are true equations. For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. No such file is known.
+It doesn't always. Lean refuses a declaration for which it has to compute a number of more than 128 MiB, or a power or shift by
+more than 32 bits say, and it stops where its own stack ends. A true equation can so be refused: `2 ^ 33554432 = 2 ^ (33554431 + 1)`, which
+K2 used to find by the arguments, while Lean computes both sides first. So both kernels compute closed arithmetic before they compare its arguments:
+a power, a shift or a product whatever it takes, and any other operation within a few steps (256 in K2, 512 in K0). Where these run out, its arguments
+are slow to compute and are compared first, which Lean doesn't do. An abbreviation at the heads of two closed values is unfolded in both before their arguments
+are looked at, as in Lean. K2 gives a declaration up if a number is over the limit, without a second try, and K0 refuses it.
+
+lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`). What is left are true equations that take Lean past a limit only after many steps:
+`[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps, and what a shorter way of a second try finds. For such a file, if it takes about as
+many steps as the budget, the answer could differ from run to run. No such file is known.
 
 ### 17.9 Sessions and the order of work
 

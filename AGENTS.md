@@ -108,6 +108,9 @@ and the VM killed it.
   and the exit code is 4 if K2 accepted a declaration that K0 doesn't; standard error names it.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
   a file from another Lean than the default's is declined in 5 ms, which says nothing.
+- `tools/lojok.sh check BINARY` runs lojok's 3,336 test files (odd JSON, numbers at Lean's limits, blocks without
+  recursors) and asks Lean about each new difference; `tests/lojok/known.tsv` has the known ones.
+- Don't edit a shell script while it runs: bash reads on from where it was.
 - K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the
   keys that 3.2 adds. To have both kernels on one, write it as 3.2 first.
 
@@ -123,6 +126,11 @@ The Arena ranks by the instructions on `mathlib`. The VM has no hardware counter
 Arena's within 0.1% (234.1 and 234.3 G for `6dd2fb5`). The Arena's CPU is
 1.7 times as fast as the VM's. Fewer instructions don't mean less time: `6dd2fb5` took 41% of the
 instructions of `9c418c8` there, and as long.
+
+To choose among several small changes, build them in the combinations of a fractional factorial design and
+give the times to `tools/factorial.py`: one build against another needs four times the runs.
+Look at `/proc/buddyinfo` before a timed run: a run wants 4.9 GB of huge pages, and where cached files fill the
+memory each has to be made free first, which has doubled a run's time.
 
 The VM is shared with other sessions' containers (BLean's `blean-arena` among
 them). Agreed with BLean on 2026-12-26: a timed run, or anything over a minute
