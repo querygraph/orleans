@@ -2292,7 +2292,10 @@ impl Checker {
 
     /// The value of an argument of `Nat`'s arithmetic after `whnf`, if it is a literal.
     fn nat_arg(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<Vec<u32>>, Stop> {
+        // `whnf` asks for the arguments of an argument, and so on.
+        self.down()?;
         let w = self.whnf(s, env, e)?;
+        self.depth -= 1;
         if !self.is_nat_lit_ext(s, w) {
             return Ok(None);
         }

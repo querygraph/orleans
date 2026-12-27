@@ -114,6 +114,11 @@ pub struct K2 {
     pub counts: Vec<u64>,
     /// Whether every constant that the next declaration names is before it (`Plan::sound`).
     pub sound: bool,
+    /// Whether this is a declaration's second try, in which comparisons look for a `short_way`.
+    second: bool,
+    /// The fuel of a try, and how much of it went into short ways that led nowhere.
+    given: u64,
+    in_vain: u64,
     /// The place of the last of the constants that K2 brings in by itself, for a literal's type
     /// or a number's constructor.
     base: u32,
@@ -188,6 +193,20 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
     base
 }
 
+/// A limit of some steps, and what was in force before it (`K2::limit`).
+#[derive(Drop)]
+struct Limits {
+    /// The steps allowed, and those of evaluation.
+    most: u64,
+    evals: i64,
+    /// What was left of both.
+    before: u64,
+    left: i64,
+    /// The ends of the stack and of the scopes.
+    mark: usize,
+    scope: usize,
+}
+
 /// `check::Checker::compare_hints` on declarations of the store.
 fn compare_hints(s: &Store, d1: u32, d2: u32) -> i32 {
     let h1 = s.decls[d1 as usize].hint;
@@ -238,6 +257,9 @@ impl K2 {
             units: Memo::new(),
             counts: Vec::zeroed(16),
             sound: false,
+            second: false,
+            given: 0,
+            in_vain: 0,
             base: 0,
             data_base: 0,
             has_data: false,
@@ -269,17 +291,40 @@ impl K2 {
         // Where one of the constants of a literal's data isn't declared yet, Lean doesn't see
         // through it, and a session that has made such data knows more.
         if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base {
-            self.has_data = false;
-            self.heap.reset();
-            self.pairs.clear();
-            self.equals.clear();
-            self.fields.clear();
-            self.full.truncate(0);
-            self.recs.truncate(0);
-            self.rules.truncate(0);
-            self.units.clear();
+            self.new_session();
         }
-        self.fuel = if budget != 0 { budget } else { FUEL };
+        self.second = false;
+        self.given = if budget != 0 { budget } else { FUEL };
+        if self.try_decl(s, env, d, place) {
+            return true;
+        }
+        if self.reason != 1 && self.reason != 10 {
+            return false;
+        }
+        // Its budget is spent: Lean's order of unfolding may have been the long way. What the
+        // first try left would take the room of the second.
+        self.new_session();
+        self.second = true;
+        self.try_decl(s, env, d, place)
+    }
+
+    /// Starts a new session.
+    fn new_session(&mut self) {
+        self.has_data = false;
+        self.heap.reset();
+        self.pairs.clear();
+        self.equals.clear();
+        self.fields.clear();
+        self.full.truncate(0);
+        self.recs.truncate(0);
+        self.rules.truncate(0);
+        self.units.clear();
+    }
+
+    fn try_decl(&mut self, s: &Store, env: &Env, d: usize, place: u32) -> bool {
+        self.reason = 0;
+        self.in_vain = 0;
+        self.fuel = self.given;
         self.pairs.start(self.fuel);
         self.eager = false;
         self.heap.next_declaration(s, env, place, evals(self.fuel));
@@ -1921,38 +1966,102 @@ impl K2 {
 
     /// `same_args` within `most` steps: running out says nothing, and the caller unfolds.
     fn probe(&mut self, s: &Store, env: &Env, x: Run, y: Run, proofs: u32, most: u64, depth: u32) -> Result<bool, Stop> {
-        let before = self.fuel;
-        if before <= most {
+        if self.fuel <= most {
             return self.same_args(s, env, x, y, proofs, depth);
         }
-        let left = self.heap.left;
-        let mark = self.heap.mark();
-        let scope = self.heap.scope();
+        let limits = self.limit(most);
+        let r = self.same_args(s, env, x, y, proofs, depth);
+        self.unlimit(limits, r)
+    }
+
+    /// Sets a limit of `most` steps, which are fewer than are left, to what comes next.
+    fn limit(&mut self, most: u64) -> Limits {
+        let (before, left) = (self.fuel, self.heap.left);
         let evals = evals(most);
         let own = evals < left;
         self.fuel = most;
         self.heap.left = if own { evals } else { left };
-        let r = self.same_args(s, env, x, y, proofs, depth);
-        let used = most - self.fuel;
-        self.fuel = before - used;
+        Limits { most, evals: self.heap.left, before, left, mark: self.heap.mark(), scope: self.heap.scope() }
+    }
+
+    /// Takes the limit away. That what was tried ran into it is no failure: it found nothing.
+    fn unlimit(&mut self, limits: Limits, r: Result<bool, Stop>) -> Result<bool, Stop> {
+        let used = limits.most - self.fuel;
+        self.fuel = limits.before - used;
+        let own = limits.evals < limits.left;
         let ran_out = own && self.heap.left < 0;
-        if own {
-            self.heap.left += left - evals;
-        }
+        self.heap.left += limits.left - limits.evals;
         match r {
             Ok(yes) => Ok(yes),
             Err(stop) => {
-                // Only the probe's own limits are forgiven: steps of either kind.
-                let out = self.reason == 1 && used == most || self.reason == 0 && ran_out;
+                // Only these limits are forgiven: steps of either kind.
+                let out = self.reason == 1 && used == limits.most || self.reason == 0 && ran_out;
                 if !out {
                     return Err(stop);
                 }
                 self.reason = 0;
-                self.heap.back_to(mark);
-                self.heap.leave(scope);
+                self.heap.back_to(limits.mark);
+                self.heap.leave(limits.scope);
                 Ok(false)
             }
         }
+    }
+
+    /// In a second try: whether two values, of which one at least can be unfolded, are found equal
+    /// in a few steps in an order that isn't Lean's. Of two definitions the lower is unfolded first,
+    /// if neither is an abbreviation, and one definition is unfolded on both sides before its
+    /// arguments are compared. So `if c then a else b` is `a` without evaluating `a`, and
+    /// `false && a` is `false && b` without comparing `a` with `b`.
+    ///
+    /// The rules are those of `same`, so what is found equal is. Of all steps no more than half go
+    /// into short ways that lead nowhere.
+    #[inline(never)]
+    fn short_way(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        if self.fuel <= PROBE || 2 * self.in_vain > self.given - self.fuel + 16 * PROBE {
+            return Ok(false);
+        }
+        let before = self.fuel;
+        let limits = self.limit(PROBE);
+        let r = self.same_from_below(s, env, x, y, depth);
+        let found = self.unlimit(limits, r)?;
+        if !found {
+            self.in_vain += before - self.fuel;
+        }
+        Ok(found)
+    }
+
+    fn same_from_below(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<bool, Stop> {
+        let mut x = x;
+        let mut y = y;
+        loop {
+            let left = self.definition(x);
+            let right = self.definition(y);
+            if left == NO && right == NO {
+                return self.same(s, env, x, y, depth + 1);
+            }
+            let mut c = if left != NO && right != NO && left != right { compare_hints(s, left, right) } else { 0 };
+            if c != 0 && s.decls[left as usize].hint != HINT_ABBREV && s.decls[right as usize].hint != HINT_ABBREV {
+                c = -c;
+            }
+            if left != NO && c <= 0 {
+                x = self.unfold(s, env, x, depth + 1)?;
+                x = self.core(s, env, x, depth + 1)?;
+            }
+            if right != NO && c >= 0 {
+                y = self.unfold(s, env, y, depth + 1)?;
+                y = self.core(s, env, y, depth + 1)?;
+            }
+            if x == y {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// The definition at a value's head, or `NO`.
+    fn definition(&self, v: u32) -> u32 {
+        let val = self.heap.look(v);
+        let h = if val.tag() == T_APP { self.heap.look(val.a) } else { val };
+        if h.tag() == T_CONST && h.core & CLASS == C_DEF { h.a } else { NO }
     }
 
     fn is_true(&self, s: &Store, v: u32) -> bool {
@@ -2029,6 +2138,9 @@ impl K2 {
             let uy = self.heap.look(hy);
             let left = ux.tag() == T_CONST && ux.core & CLASS == C_DEF;
             let right = uy.tag() == T_CONST && uy.core & CLASS == C_DEF;
+            if self.second && (left || right) && self.short_way(s, env, x, y, depth)? {
+                return Ok(true);
+            }
             // One head: its arguments first. Lean unfolds an abbreviation on both sides without
             // looking at them, and so never compares the branches of a matcher that aren't
             // taken: where an argument is a function, a few steps are all it gets.
