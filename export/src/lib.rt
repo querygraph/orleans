@@ -23,7 +23,7 @@ pub use record::What;
 mod tests {
     use super::ahead::read_ahead;
     use super::{Failure, Info, What, read_bytes, read_file_by};
-    use orleans_term::{DeclKind, Fault, Kind, Store};
+    use orleans_term::{DeclKind, Fault, Kind, Node, Set, Store};
     use std::fs::{self, File};
 
     const META: &[u8] = b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"x\",\"version\":\"4.37.0\"}}}\n";
@@ -95,14 +95,106 @@ mod tests {
     }
 
     #[test]
-    fn says_when_a_mask_is_not_exact() {
-        // Variable 32 has no bit. Under one binder it is variable 31, and its bit is still clear,
-        // so the lambda's mask must not be trusted, though its loose bound is 32.
-        let lines = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"bvar\":32,\"ie\":0}\n{\"ie\":1,\"sort\":0}\n{\"ie\":2,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":1,\"type\":1}}\n{\"bvar\":31,\"ie\":3}\n";
+    fn says_which_variables_a_term_reads() {
+        // Variable 32 has no bit in a mask. Under one binder it is variable 31, which has one.
+        // Variable 128 has no place in a set either, and what it is under a binder isn't known.
+        let lines = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"bvar\":32,\"ie\":0}\n{\"ie\":1,\"sort\":0}\n{\"ie\":2,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":1,\"type\":1}}\n{\"bvar\":31,\"ie\":3}\n{\"bvar\":128,\"ie\":4}\n{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":1,\"type\":1}}\n";
         let Ok((store, _)) = read_bytes(&with_meta(lines), 1) else { panic!() };
-        assert!(!store.nodes[0].mask_is_exact() && store.nodes[0].mask == 0);
-        assert!(store.nodes[2].loose() == 32 && store.nodes[2].mask == 0 && !store.nodes[2].mask_is_exact());
+        let sets = store.deep.sets();
+        assert!(!store.nodes[0].mask_is_exact() && sets.of(&store.nodes[0]) == Some(Set::one(32)));
+        assert!(store.nodes[2].mask_is_exact() && store.nodes[2].loose() == 32 && store.nodes[2].mask == 1 << 31);
         assert!(store.nodes[3].mask_is_exact() && store.nodes[3].mask == 1 << 31 && store.nodes[1].mask_is_exact());
+        assert!(sets.of(&store.nodes[4]) == None && sets.of(&store.nodes[5]) == None && store.nodes[5].loose() == 128);
+    }
+
+    /// Every term's variables, from those of its parts one by one.
+    #[test]
+    fn terms_read_what_their_parts_read() {
+        const ALL: usize = 160;
+        let path = "orleans-sets.ndjson";
+        let (mut deep, mut back, mut lost) = (0, 0, 0);
+        let mut seed = 1u64;
+        while seed <= 16 {
+            let all = random_terms(seed.wrapping_mul(0xd6e8_feb8_6659_fd93), 600);
+            assert!(fs::write(path, &all).is_ok());
+            for ahead in [false, true] {
+                let store = if ahead {
+                    let Ok(file) = File::open(path) else { panic!() };
+                    let Some((s, _)) = read_ahead(&file, all.len() as u64, 3, 0, 700) else { panic!() };
+                    s
+                } else {
+                    let Ok((s, _)) = read_bytes(&all, 2) else { panic!() };
+                    s
+                };
+                let sets = store.deep.sets();
+                // For each term what it reads, and at the end whether a part of it reads a
+                // variable that no set has.
+                let mut reads: Vec<Vec<bool>> = Vec::new();
+                let mut k = 0;
+                while k < store.nodes.len() {
+                    let node = store.nodes[k];
+                    let mut own: Vec<bool> = Vec::zeroed(ALL + 1);
+                    let mut part = |of: u32, under: usize| {
+                        let mut i = under;
+                        while i < ALL {
+                            own[i - under] |= reads[of as usize][i];
+                            i += 1;
+                        }
+                        own[ALL] |= reads[of as usize][ALL];
+                    };
+                    match node.kind() {
+                        Kind::App => {
+                            part(node.a, 0);
+                            part(node.b, 0);
+                        }
+                        Kind::Lam | Kind::Pi => {
+                            part(node.a, 0);
+                            part(node.b, 1);
+                        }
+                        Kind::Let => {
+                            part(node.a, 0);
+                            part(node.b, 0);
+                            part(node.c, 1);
+                        }
+                        Kind::Proj => part(node.c, 0),
+                        Kind::MData => part(node.a, 0),
+                        _ => {}
+                    }
+                    if node.kind() == Kind::BVar {
+                        own[node.a as usize] = true;
+                        own[ALL] = node.a >= Set::MOST;
+                    }
+                    let mut most = 0;
+                    let mut i = 0;
+                    while i < ALL {
+                        if own[i] {
+                            most = i + 1;
+                        }
+                        i += 1;
+                    }
+                    assert!(node.loose() as usize == most);
+                    if let Some(set) = sets.of(&node) {
+                        i = 0;
+                        while i < ALL {
+                            assert!(set.has(i as u32) == own[i]);
+                            i += 1;
+                        }
+                        // The mask says them all if it can.
+                        assert!(node.mask_is_exact() == (most <= 32));
+                        deep += (most > 32) as usize;
+                        back += (most <= 32 && reads.len() > 0 && node.kind() != Kind::BVar && most > 28) as usize;
+                    } else {
+                        assert!(own[ALL] && most > 0);
+                        lost += 1;
+                    }
+                    reads.push(own);
+                    k += 1;
+                }
+            }
+            seed += 1;
+        }
+        assert!(deep > 500 && back > 100 && lost > 50, "{} {} {}", deep, back, lost);
+        assert!(fs::remove_file(path).is_ok());
     }
 
     #[test]
@@ -208,7 +300,7 @@ mod tests {
         let mut k = 0;
         while same && k < x.nodes.len() {
             let (a, b) = (x.nodes[k], y.nodes[k]);
-            same = a.head == b.head && a.a == b.a && a.b == b.b && a.c == b.c && a.mask == b.mask;
+            same = a.head == b.head && a.a == b.a && a.b == b.b && a.c == b.c && x.deep.sets().of(&a) == y.deep.sets().of(&b);
             k += 1;
         }
         k = 0;
@@ -327,21 +419,49 @@ mod tests {
         assert!(fs::remove_file(path).is_ok());
     }
 
+    /// Whether the threads look for copies of a term that reads the variables `set`.
+    fn has_copies(node: &Node, set: Set) -> bool {
+        match node.kind() {
+            Kind::BVar | Kind::Proj => true,
+            Kind::App | Kind::Lam | Kind::Pi => set.count() <= 17,
+            _ => false,
+        }
+    }
+
     /// Writes what says all of a term inside another: a loose variable of the other, whose
     /// variables are `of`, by its place among them, and a closed term by its id. The names and
     /// the kinds of binders are left out, for a copy may have others.
-    fn shape(s: &Store, e: u32, depth: u32, of: u32, out: &mut Vec<u8>) {
+    fn shape(s: &Store, e: u32, depth: u32, of: Set, out: &mut Vec<u8>) {
         let node = s.nodes[e as usize];
         let variable = |i: u32, out: &mut Vec<u8>| {
             if i < depth {
                 out.extend_from_slice(format!("b{} ", i).as_bytes());
             } else {
-                let below = of & ((1_u32 << (i - depth)) - 1);
-                out.extend_from_slice(format!("v{} ", below.count_ones()).as_bytes());
+                let mut below = 0;
+                let mut k = 0;
+                while k < i - depth {
+                    below += of.has(k) as u32;
+                    k += 1;
+                }
+                out.extend_from_slice(format!("v{} ", below).as_bytes());
             }
         };
         if node.loose() == 0 {
             out.extend_from_slice(format!("#{} ", e).as_bytes());
+            return;
+        }
+        let Some(set) = s.deep.sets().of(&node) else { panic!() };
+        if !has_copies(&node, set) {
+            // The term itself, and its variables.
+            out.extend_from_slice(format!("#{}[", e).as_bytes());
+            let mut i = 0;
+            while i < Set::MOST {
+                if set.has(i) {
+                    variable(i, out);
+                }
+                i += 1;
+            }
+            out.extend_from_slice(b"]");
             return;
         }
         match node.kind() {
@@ -363,22 +483,12 @@ mod tests {
                 shape(s, node.c, depth, of, out);
                 out.extend_from_slice(b")");
             }
-            _ => {
-                // Nobody looks for a copy of these: the term itself, and its variables.
-                out.extend_from_slice(format!("#{}[", e).as_bytes());
-                let mut i = 0;
-                while i < 31 {
-                    if node.mask >> i & 1 != 0 {
-                        variable(i, out);
-                    }
-                    i += 1;
-                }
-                out.extend_from_slice(b"]");
-            }
+            _ => panic!(),
         }
     }
 
-    /// A file of terms over variables, some closed and some with a variable that no mask has.
+    /// A file of terms over variables, some closed, some with a variable that no mask has, and a
+    /// few with one that no set has.
     fn random_terms(seed: u64, rows: u32) -> Vec<u8> {
         let mut x = seed;
         let mut next = |below: u32| -> u32 {
@@ -399,7 +509,10 @@ mod tests {
             };
             let (a, b, c) = (near(), near(), near());
             let line = match if i < 8 { 0 } else { next(12) } {
-                0 | 1 => format!("{{\"bvar\":{},\"ie\":{}}}\n", if next(20) == 0 { 30 + next(4) } else { next(7) }, i),
+                0 | 1 => {
+                    let variable = if next(12) == 0 { 28 + next(8) } else if next(100) == 0 { 120 + next(20) } else { next(7) };
+                    format!("{{\"bvar\":{},\"ie\":{}}}\n", variable, i)
+                }
                 2 | 3 => format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", i, a, b),
                 4 | 5 => format!("{{\"forallE\":{{\"binderInfo\":\"implicit\",\"body\":{},\"name\":0,\"type\":{}}},\"ie\":{}}}\n", a, b, i),
                 6 => format!("{{\"ie\":{},\"proj\":{{\"idx\":{},\"struct\":{},\"typeName\":1}}}}\n", i, next(2), a),
@@ -419,6 +532,8 @@ mod tests {
     fn copies_are_the_same_but_for_numbers() {
         let path = "orleans-copies.ndjson";
         let mut found = 0;
+        // Of those, pairs of a term that reads past the mask and one that doesn't.
+        let mut mixed = 0;
         let mut seed = 1u64;
         while seed <= 24 {
             let all = random_terms(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 400);
@@ -431,16 +546,10 @@ mod tests {
                 while k < s.nodes.len() {
                     let node = s.nodes[k];
                     let mut text: Vec<u8> = Vec::new();
-                    let looked = match node.kind() {
-                        Kind::App | Kind::Lam | Kind::Pi | Kind::Proj => node.loose() != 0 && node.mask_is_exact(),
-                        _ => false,
-                    };
-                    if looked && node.mask.count_ones() <= 17 {
-                        shape(&s, k as u32, 0, node.mask, &mut text);
-                    } else if node.kind() == Kind::BVar {
-                        assert!(node.copy == orleans_term::expr::ANY_VARIABLE);
-                    } else {
-                        assert!(node.copy == k as u32);
+                    match s.deep.sets().of(&node) {
+                        _ if node.kind() == Kind::BVar => assert!(node.copy == orleans_term::expr::ANY_VARIABLE),
+                        Some(set) if !set.is_empty() && has_copies(&node, set) => shape(&s, k as u32, 0, set, &mut text),
+                        _ => assert!(node.copy == k as u32),
                     }
                     shapes.push(text);
                     k += 1;
@@ -453,6 +562,7 @@ mod tests {
                             let one = s.nodes[k].copy == s.nodes[j].copy;
                             assert!(one == (shapes[k] == shapes[j]));
                             found += one as usize;
+                            mixed += (one && s.nodes[k].mask_is_exact() != s.nodes[j].mask_is_exact()) as usize;
                         }
                         j += 1;
                     }
@@ -461,7 +571,7 @@ mod tests {
             }
             seed += 1;
         }
-        assert!(found > 1000);
+        assert!(found > 1000 && mixed > 20, "{} {}", found, mixed);
         assert!(fs::remove_file(path).is_ok());
     }
 

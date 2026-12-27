@@ -77,8 +77,14 @@ fn digest(store: &Store) -> u64 {
         ((a as u64) << 32) | b as u64
     }
     let mut h = mix(store.nodes.len() as u64, store.blocks as u64);
+    let sets = store.deep.sets();
     for node in store.nodes.iter() {
-        h = mix(mix(mix(h, two(node.head, node.a)), two(node.b, node.c)), node.mask as u64);
+        h = mix(mix(h, two(node.head, node.a)), two(node.b, node.c));
+        // The number of a set is another one in every run.
+        h = match sets.of(node) {
+            Some(set) if !node.mask_is_exact() => mix(mix(h, set.words()[0]), set.words()[1]),
+            _ => mix(h, node.mask as u64),
+        };
     }
     h = mix(h, store.names.len() as u64);
     for name in &store.names.nodes {

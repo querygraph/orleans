@@ -14,7 +14,7 @@
 //! Terms that read variables are made of others here, so none of them is a file's first row,
 //! whose id is 0.
 
-use orleans_term::Pages;
+use orleans_term::{Pages, Set};
 use orleans_term::expr::{ANY_VARIABLE, Kind, Node};
 use std::hint;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,29 +136,40 @@ impl Copies {
         unsafe { &*(self.at.add(k) as *const AtomicU64) }
     }
 
-    /// The first copy of an application `id`, whose parts are `f` and `x`.
+    /// The first copy of an application `id`, whose parts are `f` and `x`. Both masks are exact.
     #[inline(always)]
-    pub fn of_app(&self, id: u32, node: &Node, f: Node, x: Node) -> u32 {
-        if node.mask == 0 || !node.mask_is_exact() {
-            return id;
-        }
-        self.look(id, node.mask, APP, f.copy, x.copy, f.mask, x.mask, 0)
+    pub fn of_app(&self, id: u32, mask: u32, f: Node, x: Node) -> u32 {
+        if mask == 0 { id } else { self.look(id, mask, APP, f.copy, x.copy, f.mask, x.mask, 0) }
     }
 
     /// The same of a binder over the type `t` and the body `b`.
     #[inline(always)]
     pub fn of_binder(&self, id: u32, node: &Node, t: Node, b: Node) -> u32 {
-        if node.mask == 0 || !node.mask_is_exact() {
+        if node.mask == 0 {
             return id;
         }
-        let kind = (node.head as u64 & 15) - ABOVE;
-        self.look(id, node.mask, kind, t.copy, b.copy, t.mask, b.mask >> 1, b.mask as u64 & 1)
+        self.look(id, node.mask, binds(node), t.copy, b.copy, t.mask, b.mask >> 1, b.mask as u64 & 1)
+    }
+
+    /// `of_app` where a part reads a variable past the mask. The parts read `f_reads` and
+    /// `x_reads`, and the term `set`.
+    #[inline(always)]
+    pub fn of_deep_app(&self, id: u32, set: Set, f: Node, x: Node, f_reads: Set, x_reads: Set) -> u32 {
+        self.look_deep(id, set, APP, f.copy, x.copy, f_reads, x_reads, 0)
+    }
+
+    /// `of_binder` for the same.
+    pub fn of_deep_binder(&self, id: u32, node: &Node, t: Node, b: Node, t_reads: Option<Set>, b_reads: Option<Set>) -> u32 {
+        let (Some(t_reads), Some(b_reads)) = (t_reads, b_reads) else { return id };
+        let outside = b_reads.outside();
+        self.look_deep(id, t_reads.with(outside), binds(node), t.copy, b.copy, t_reads, outside, b_reads.has(0) as u64)
     }
 
     /// The same of a projection from `e`.
     #[inline(never)]
     pub fn of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
-        if !is_open(node) || node.a as u64 > ID || !self.on {
+        // Its mask is 0 if it reads nothing, or nobody knows what.
+        if node.mask == 0 || node.a as u64 > ID || !self.on {
             return id;
         }
         // It reads all variables that `e` does.
@@ -192,6 +203,42 @@ impl Copies {
                 | self.pair(x >> 24, y >> 24) << (set & 0xff_ffff).count_ones()
         };
         self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | parts | bound)
+    }
+
+    /// The same for variables that a mask has no room for. `set` has those of both parts.
+    #[inline(always)]
+    fn look_deep(&self, id: u32, set: Set, kind: u64, first: u32, second: u32, x: Set, y: Set, bound: u64) -> u32 {
+        if !self.on || set.is_empty() || set.count() > VARIABLES {
+            return id;
+        }
+        let parts = self.pairs(set, x, y);
+        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | parts | bound)
+    }
+
+    /// Which of the variables of `set`, by their places among them, `x` and `y` have.
+    #[inline(always)]
+    fn pairs(&self, set: Set, x: Set, y: Set) -> u64 {
+        let below = set.first();
+        let [mut left, more] = set.down(below).words();
+        if more != 0 {
+            return pairs_far(set, x, y);
+        }
+        let ([mut x, _], [mut y, _]) = (x.down(below).words(), y.down(below).words());
+        let mut parts = 0;
+        let mut n = 0;
+        loop {
+            // Eight at a time, and none before the first that is left.
+            parts |= self.pair((x & 255) as u32, (y & 255) as u32) << n;
+            n += (left & 255).count_ones();
+            left >>= 8;
+            if left == 0 {
+                return parts;
+            }
+            let below = left.trailing_zeros();
+            left >>= below;
+            x = x >> 8 >> below;
+            y = y >> 8 >> below;
+        }
     }
 
     /// The term that has the place of these words, with the id in the first of them. `second`
@@ -272,15 +319,32 @@ fn published(slot: *mut u64) -> u64 {
     }
 }
 
-/// Whether a term reads variables, and its mask has all of them.
+/// `Copies::pairs` where the last variable is more than a word from the first.
+#[cold]
+#[inline(never)]
+fn pairs_far(set: Set, x: Set, y: Set) -> u64 {
+    let mut set = set;
+    let mut parts = 0;
+    let mut k = set.count();
+    while k > 0 {
+        k -= 1;
+        let (i, rest) = set.split();
+        parts |= (x.has(i) as u64) << (18 + k) | (y.has(i) as u64) << (1 + k);
+        set = rest;
+    }
+    parts
+}
+
+/// What the first word of a place has for a function or a function type.
 #[inline(always)]
-fn is_open(node: &Node) -> bool {
-    node.loose() != 0 && node.mask_is_exact()
+fn binds(node: &Node) -> u64 {
+    (node.head as u64 & 15) - ABOVE
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ABOVE, APP, LAM, PI, Table};
+    use super::{ABOVE, APP, LAM, PI, Table, pairs_far};
+    use orleans_term::Set;
     use orleans_term::expr::{ANY_VARIABLE, Kind};
 
     /// Walk both operands a bit at a time, without using the table.
@@ -329,6 +393,44 @@ mod tests {
         assert!(t.look(30, 4, LAM, 1, 2, 4, 0, 0) == 30);
         assert!(t.look(31, 4, LAM, 1, 2, 4, 0, 1) == 31);
         assert!(t.look(32, 8, LAM, 1, 2, 8, 0, 1) == 31);
+        // Variables past the mask are told apart as those in it are.
+        let far = |x: u32| if x == 0 { Set::of(0) } else { Set::one(40 + x.trailing_zeros()) };
+        let deep = |id: u32, kind: u64, x: Set, y: Set, bound: u64| t.look_deep(id, x.with(y), kind, 5, 6, x, y, bound);
+        for (x, y) in [(4u32, 0u32), (0, 4), (4, 4), (4, 8), (8, 4)] {
+            for bound in 0..2 {
+                let near = t.look(id, x | y, PI, 5, 6, x, y, bound);
+                assert!(near == id && deep(id + 1, PI, far(x), far(y), bound) == id);
+                id += 2;
+            }
+        }
+        // None for a term that reads nothing outside, or more than there is room for.
+        assert!(deep(id, PI, far(0), far(0), 1) == id && deep(id + 1, PI, far(0), far(0), 1) == id + 1);
+        let mut many = Set::of(0);
+        for i in 30..48 {
+            assert!(i == 30 || deep(id + i, APP, many, many, 0) == id + i);
+            many = many.with(Set::one(i));
+        }
+        assert!(many.count() == 18);
+        assert!(deep(id + 60, APP, many, many, 0) == id + 60 && deep(id + 61, APP, many, many, 0) == id + 61);
+        // Eight at a time is as one by one, whatever is between them.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..3000 {
+            let (mut a, mut b) = (Set::of(0), Set::of(0));
+            for _ in 0..1 + round % 17 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let i = (x >> 20) as u32 % [9, 33, 64, 128][(x >> 50) as usize & 3];
+                if x >> 40 & 3 != 0 {
+                    a = a.with(Set::one(i));
+                }
+                if x >> 42 & 3 != 0 {
+                    b = b.with(Set::one(i));
+                }
+            }
+            let all = a.with(b);
+            assert!(all.is_empty() || t.pairs(all, a, b) == pairs_far(all, a, b));
+        }
         let mut disabled = Table::new(ANY_VARIABLE as usize);
         assert!(disabled.copies().look(40, 1, APP, 1, 2, 1, 0, 0) == 40);
     }

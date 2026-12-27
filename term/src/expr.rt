@@ -44,9 +44,8 @@ pub const HAS_PARAM: u32 = 1 << 4;
 pub const BINDER_SHIFT: u32 = 5;
 /// Set on a `let` that Lean marked as not dependent.
 pub const NONDEP: u32 = 1 << 5;
-/// Set if `mask` doesn't say everything: the term, or a term inside it, has a loose variable of
-/// index 32 or more. Such a variable can come down into the mask's range under binders without
-/// its bit ever being set, so a mask with this flag is never used: ask by walking the term.
+/// Set if `mask` isn't the mask: the term has a loose variable of index 32 or more, and `mask` is
+/// the number of the set of its variables (`deep.rt`); or that isn't known, and it is 0.
 pub const INEXACT: u32 = 1 << 7;
 /// What a term has if a term inside it has it.
 pub const CARRIED: u32 = HAS_PARAM | INEXACT;
@@ -63,11 +62,12 @@ pub struct Node {
     pub a: u32,
     pub b: u32,
     pub c: u32,
-    /// Bit `i` is set if the loose variable `i` occurs, for `i` below 32.
+    /// Bit `i` is set if the loose variable `i` occurs, for `i` below 32. With `INEXACT` in the
+    /// head it is something else.
     pub mask: u32,
     /// A term that this one is a copy of: the two are one term, once each loose variable is known
     /// by its place among those that the term reads. Such a term reads as many variables as this
-    /// one, and `mask` has all of them in both. The term itself, if nobody looked for another or
+    /// one, and which they are is known of both. The term itself, if nobody looked for another or
     /// there is none; and `ANY_VARIABLE` of a variable, for each is a copy of each.
     pub copy: u32,
 }
@@ -120,7 +120,7 @@ impl Node {
         self.head & HAS_PARAM != 0
     }
 
-    /// Whether `mask` is exactly the set of loose variables below 32 that occur, and none above do.
+    /// Whether `mask` is the set of all loose variables that occur.
     pub fn mask_is_exact(&self) -> bool {
         self.head & INEXACT == 0
     }
@@ -146,18 +146,10 @@ fn larger(x: u32, y: u32) -> u32 {
     if x < y { y } else { x }
 }
 
-/// A variable's node with `INEXACT` set if its index asks for it. A term made of others has a
-/// loose bound past the mask only if one of those has, and that one has `INEXACT`.
-pub fn sealed(node: Node) -> Node {
-    let mut node = node;
-    if node.head >= 33 << LOOSE_SHIFT {
-        node.head |= INEXACT;
-    }
-    node
-}
-
 // The nodes of terms made of others: their words, and what the nodes of the others give. Both
-// ways of filling a store make their nodes here, and fill in `copy` themselves.
+// ways of filling a store make their nodes here, and fill in `copy` themselves. Where one of the
+// others has `INEXACT` so has the node made here, with a mask that says nothing: `Sets` puts that
+// right.
 
 pub const SPINE_SHIFT: u32 = 27;
 pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
@@ -215,7 +207,7 @@ pub fn mdata(of: u32, e: Node) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{alone, app, binder, binds, head, let_in, mdata, proj, sealed, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
+    use super::{alone, app, binder, binds, head, let_in, mdata, proj, INEXACT, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
 
     #[test]
     fn spine_summary_never_truncates() {
@@ -250,8 +242,8 @@ mod tests {
 
     #[test]
     fn a_bound_past_the_mask_comes_with_its_mark() {
-        let x = sealed(Node { head: head(Kind::BVar, 0, 40), a: 39, b: 0, c: 7, mask: 0, copy: 0 });
-        let y = sealed(Node { head: head(Kind::BVar, 0, 32), a: 31, b: 0, c: 7, mask: 1 << 31, copy: 0 });
+        let x = Node { head: head(Kind::BVar, INEXACT, 40), a: 39, b: 0, c: 7, mask: 1, copy: 0 };
+        let y = Node { head: head(Kind::BVar, 0, 32), a: 31, b: 0, c: 7, mask: 1 << 31, copy: 0 };
         assert!(!x.mask_is_exact() && y.mask_is_exact());
         assert!(!app(1, 2, x, y).mask_is_exact() && !app(1, 2, y, x).mask_is_exact() && app(1, 2, y, y).mask_is_exact());
         let mut t = binder(binds(true, 0), 5, 1, 2, y, x);

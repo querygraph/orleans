@@ -37,7 +37,7 @@ use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BIGNAT, BVAR, BYTES, CONST, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_nat as nat;
 use orleans_term::expr::{self, Node};
-use orleans_term::{DeclKind, Pages, Store};
+use orleans_term::{DeclKind, Pages, Set, Sets, Store};
 use std::ptr;
 
 /// `a` the head, `b` where its `c` arguments start in `args`.
@@ -260,6 +260,7 @@ pub struct Heap {
     /// of them outlive the checking. The evaluator calls itself with a term and nothing else.
     store: *const Store,
     nodes: *const Node,
+    sets: Sets,
     env: *const Env,
     pub vals: Pages<Value>,
     pub args: Pages<u32>,
@@ -458,6 +459,7 @@ impl Heap {
         let mut heap = Heap {
             store: ptr::null(),
             nodes: ptr::null(),
+            sets: Sets::none(),
             env: ptr::null(),
             vals: Pages::with_room(VALUES),
             args: stack(),
@@ -587,6 +589,7 @@ impl Heap {
     pub fn next_declaration(&mut self, s: &Store, env: &Env, place: u32, limit: i64) {
         self.store = s;
         self.nodes = s.nodes.as_ptr();
+        self.sets = s.deep.sets();
         self.env = env;
         self.sp = EIGHT;
         self.left = limit;
@@ -1320,13 +1323,12 @@ impl Heap {
         if top > ROOF {
             return 0;
         }
-        let mask = t.mask;
         if !t.mask_is_exact() {
-            // All that it may read was kept: under 65,536 binders that is as many for each of
-            // them, and has to be paid for here and in `closure`.
-            self.left -= n as i64 >> COPIED;
+            self.spread_deep(t, held, top);
+            return top;
         }
-        if !t.mask_is_exact() || mask & mask.wrapping_add(1) == 0 {
+        let mask = t.mask;
+        if mask & mask.wrapping_add(1) == 0 {
             self.copy(held, base, n);
             return top;
         }
@@ -1483,6 +1485,28 @@ impl Heap {
         at.i += 1;
     }
 
+    /// `spread` for a term that reads a variable past the mask, into a frame that ends at `top`.
+    #[inline(never)]
+    fn spread_deep(&mut self, t: &Node, held: usize, top: usize) {
+        let Some(set) = self.sets.of(t) else {
+            // All that it may read was kept: under 65,536 binders that is as many for each of
+            // them, and has to be paid for here and in `closure_deep`.
+            let n = t.loose() as usize;
+            self.left -= n as i64 >> COPIED;
+            self.copy(held, top - n, n);
+            return;
+        };
+        self.left -= set.count() as i64 >> COPIED;
+        let mut set = set;
+        let mut from = held;
+        while !set.is_empty() {
+            let (i, rest) = set.split();
+            self.args[top - 1 - i as usize] = self.args[from];
+            from += 1;
+            set = rest;
+        }
+    }
+
     /// Whether a term's value in a frame is `v`, found with no value made for the term: most
     /// types that are compared are the same one, and to look is cheaper than to make it again.
     /// `false` says only that somebody has to evaluate it.
@@ -1501,25 +1525,54 @@ impl Heap {
     fn known(&self, s: &Store, term: u32, as_is: u64) -> u32 {
         let t = &s.nodes[term as usize];
         let head = t.head;
-        if head & 15 != APP || head >> expr::LOOSE_SHIFT == 0 || head & expr::INEXACT != 0 {
+        if head & 15 != APP || head >> expr::LOOSE_SHIFT == 0 {
             return 0;
         }
         let k = t.copy as u64 | self.held(head) | as_is;
+        if head & expr::INEXACT != 0 {
+            return self.known_deep(t, k);
+        }
         let (end, set) = self.row(t.mask);
         if set < 16 {
-            let read = unsafe { Four::among(end, set) };
-            let there = &self.near[near_slot(k, read)];
-            return if there.key == k && there.read.is(&read) { there.v as u32 } else { 0 };
+            return self.in_near(k, end, set);
         }
         if set < 256 {
-            let read = unsafe { Eight::among(end, set) };
-            let there = &self.seen[seen_slot(k, read)];
-            return if there.key == k && there.read.is(&read) { there.v } else { 0 };
+            return self.in_seen(k, end, set);
         }
-        if t.mask.count_ones() > 12 {
-            return 0;
+        if t.mask.count_ones() > 12 { 0 } else { self.in_wide(k, unsafe { Twelve::among(self.end, t.mask) }) }
+    }
+
+    /// `known` for a term that reads a variable past the mask.
+    #[inline(never)]
+    fn known_deep(&self, t: &Node, k: u64) -> u32 {
+        let Some(set) = self.sets.of(t) else { return 0 };
+        let (end, row) = self.row_of(set);
+        if row < 16 {
+            return self.in_near(k, end, row);
         }
-        let read = unsafe { Twelve::among(self.end, t.mask) };
+        if row < 256 {
+            return self.in_seen(k, end, row);
+        }
+        if set.count() > 12 { 0 } else { self.in_wide(k, unsafe { Twelve::of(self.end, set) }) }
+    }
+
+    /// What `near` has for a key and those of the words before `end` that `set` has, or 0.
+    #[inline(always)]
+    fn in_near(&self, k: u64, end: *const u32, set: usize) -> u32 {
+        let read = unsafe { Four::among(end, set) };
+        let there = &self.near[near_slot(k, read)];
+        if there.key == k && there.read.is(&read) { there.v as u32 } else { 0 }
+    }
+
+    #[inline(always)]
+    fn in_seen(&self, k: u64, end: *const u32, set: usize) -> u32 {
+        let read = unsafe { Eight::among(end, set) };
+        let there = &self.seen[seen_slot(k, read)];
+        if there.key == k && there.read.is(&read) { there.v } else { 0 }
+    }
+
+    #[inline(always)]
+    fn in_wide(&self, k: u64, read: Twelve) -> u32 {
         let there = &self.wide[wide_slot(k, read)];
         if there.key == k && there.read.is(&read) { there.v as u32 } else { 0 }
     }
@@ -1532,6 +1585,18 @@ impl Heap {
         // In bounds, and eight words before it too: that variable is in the frame, and no frame
         // starts in the first `EIGHT` words.
         (unsafe { self.end.sub(below as usize) }, (mask >> below) as usize)
+    }
+
+    /// The same for a set. What it gives in place of a mask is above 255 if a table has to take
+    /// the variables one by one.
+    #[inline(always)]
+    fn row_of(&self, set: Set) -> (*const u32, usize) {
+        let below = set.first();
+        let row = match set.down(below).mask() {
+            Some(row) => row as usize,
+            None => 256,
+        };
+        (unsafe { self.end.sub(below as usize) }, row)
     }
 
     /// Whether a term's value in the frame in force is `v`, with none made for what reads
@@ -1569,16 +1634,19 @@ impl Heap {
 
     /// Whether the variables that a term reads have the values in `args` from `at` on.
     fn holds(&self, t: &Node, at: usize) -> bool {
+        let Some(set) = self.sets.of(t) else {
+            let n = t.loose() as usize;
+            return self.args[at..at + n] == self.args[self.top - n..self.top];
+        };
+        let mut set = set;
         let mut at = at;
-        let mut i = t.loose() as usize;
-        while i > 0 {
-            i -= 1;
-            if !t.mask_is_exact() || (t.mask >> (i as u32)) & 1 != 0 {
-                if self.args[at] != self.args[self.top - 1 - i] {
-                    return false;
-                }
-                at += 1;
+        while !set.is_empty() {
+            let (i, rest) = set.split();
+            if self.args[at] != self.args[self.top - 1 - i as usize] {
+                return false;
             }
+            at += 1;
+            set = rest;
         }
         true
     }
@@ -1643,8 +1711,12 @@ impl Heap {
 
     /// The values that a closure holds.
     pub fn captured(&self, s: &Store, closure: Value) -> Run {
-        let t = s.nodes[closure.a as usize];
-        Run { at: closure.b, n: if t.mask_is_exact() { t.mask.count_ones() } else { t.loose() } }
+        let t = &s.nodes[closure.a as usize];
+        let n = match self.sets.of(t) {
+            Some(set) => set.count(),
+            None => t.loose(),
+        };
+        Run { at: closure.b, n }
     }
 
     /// Whether two terms, each in a frame of its own, have one value for being copies of one term
@@ -1653,8 +1725,11 @@ impl Heap {
     pub fn are_one(&self, tx: u32, fx: &Frame, ty: u32, fy: &Frame) -> bool {
         let x = self.node(tx);
         let y = self.node(ty);
-        if x.copy != y.copy || (x.head | y.head) & expr::INEXACT != 0 || x.has_param() && fx.sub != fy.sub {
+        if x.copy != y.copy || x.has_param() && fx.sub != fy.sub {
             return false;
+        }
+        if (x.head | y.head) & expr::INEXACT != 0 {
+            return self.are_one_deep(x, fx, y, fy);
         }
         // Two copies read as many variables.
         let (mut mx, mut my) = (x.mask, y.mask);
@@ -1681,15 +1756,28 @@ impl Heap {
         true
     }
 
+    #[inline(never)]
+    fn are_one_deep(&self, x: &Node, fx: &Frame, y: &Node, fy: &Frame) -> bool {
+        let (Some(mut mx), Some(mut my)) = (self.sets.of(x), self.sets.of(y)) else { return false };
+        while !mx.is_empty() {
+            let ((i, x_rest), (j, y_rest)) = (mx.split(), my.split());
+            if self.args[fx.top - 1 - i as usize] != self.args[fy.top - 1 - j as usize] {
+                return false;
+            }
+            mx = x_rest;
+            my = y_rest;
+        }
+        true
+    }
+
     /// Whether two closures of different terms are one function: the same levels and the same
     /// captured values, and terms that differ only in where the variables they read are bound.
     pub fn are_copies(&mut self, s: &Store, x: Value, y: Value) -> bool {
-        let tx = s.nodes[x.a as usize];
-        let ty = s.nodes[y.a as usize];
-        if x.c != y.c || !tx.mask_is_exact() || !ty.mask_is_exact() || tx.mask.count_ones() != ty.mask.count_ones() {
+        let (Some(mx), Some(my)) = (self.sets.of(&s.nodes[x.a as usize]), self.sets.of(&s.nodes[y.a as usize])) else { return false };
+        if x.c != y.c || mx.count() != my.count() {
             return false;
         }
-        let mut k = tx.mask.count_ones() as usize;
+        let mut k = mx.count() as usize;
         while k > 0 {
             k -= 1;
             if self.args[x.b as usize + k] != self.args[y.b as usize + k] {
@@ -1697,15 +1785,14 @@ impl Heap {
             }
         }
         self.room = ROOM;
-        self.is_copy(s, x.a, y.a, 0, tx.mask, ty.mask)
+        self.is_copy(s, x.a, y.a, 0, &mx, &my)
     }
 
     /// Whether the terms `a` and `b`, below `k` binders of two terms that read the variables of
     /// `ma` and of `mb`, are one term once each variable is known by its place among those.
-    /// The masks are exact, so no variable is past them.
-    fn is_copy(&mut self, s: &Store, a: u32, b: u32, k: u32, ma: u32, mb: u32) -> bool {
+    fn is_copy(&mut self, s: &Store, a: u32, b: u32, k: u32, ma: &Set, mb: &Set) -> bool {
         let ta = s.nodes[a as usize];
-        if a == b && (ta.loose() <= k || ma == mb) {
+        if a == b && (ta.loose() <= k || *ma == *mb) {
             return true;
         }
         let tb = s.nodes[b as usize];
@@ -1716,8 +1803,7 @@ impl Heap {
         }
         self.room -= 1;
         if kind == BVAR {
-            let below = |mask: u32, i: u32| (mask & ((1 << i) - 1)).count_ones();
-            return below(ma, ta.a - k) == below(mb, tb.a - k);
+            return ma.below(ta.a - k) == mb.below(tb.a - k);
         }
         if kind == APP {
             return self.is_copy(s, ta.b, tb.b, k, ma, mb) && self.is_copy(s, ta.a, tb.a, k, ma, mb);
@@ -1839,7 +1925,7 @@ impl Heap {
         let head = t.head;
         if head & (15 | expr::INEXACT) != APP {
             if head & 15 == APP {
-                return self.eval_far(t, like);
+                return self.eval_deep(t, like);
             }
             if like != 0 {
                 self.room = ROOM;
@@ -1851,23 +1937,29 @@ impl Heap {
         }
         let (end, set) = self.row(t.mask);
         let k = self.key_of(t.copy, head);
-        if set < 16 {
-            let read = unsafe { Four::among(end, set) };
-            let slot = near_slot(k, read);
-            // In bounds: the table has `1 << NEAR_BITS` places.
-            let there = unsafe { &*self.near.as_ptr().add(slot) };
-            if there.key == k && there.read.is(&read) {
-                return there.v as u32;
-            }
-            let v = self.new_app(t, like);
-            if v != 0 {
-                self.near[slot] = Near { read, key: k, v: v as u64 };
-            }
-            return v;
+        if set < 16 { self.by_near(t, k, end, set, like) } else if set < 256 { self.by_seen(t, k, end, set, like) } else { self.eval_far(t, like) }
+    }
+
+    /// The value that `near` has for the key and those of the words before `end` that `set` has,
+    /// or a new one, which it has from then on.
+    #[inline(always)]
+    fn by_near(&mut self, t: &Node, k: u64, end: *const u32, set: usize, like: u32) -> u32 {
+        let read = unsafe { Four::among(end, set) };
+        let slot = near_slot(k, read);
+        // In bounds: the table has `1 << NEAR_BITS` places.
+        let there = unsafe { &*self.near.as_ptr().add(slot) };
+        if there.key == k && there.read.is(&read) {
+            return there.v as u32;
         }
-        if set >= 256 {
-            return self.eval_far(t, like);
+        let v = self.new_app(t, like);
+        if v != 0 {
+            self.near[slot] = Near { read, key: k, v: v as u64 };
         }
+        v
+    }
+
+    #[inline(always)]
+    fn by_seen(&mut self, t: &Node, k: u64, end: *const u32, set: usize, like: u32) -> u32 {
         let read = unsafe { Eight::among(end, set) };
         let slot = seen_slot(k, read);
         // In bounds: the table has `1 << SEEN_BITS` places.
@@ -1882,26 +1974,52 @@ impl Heap {
         v
     }
 
-    /// The value of an application that `seen` has no room for. One that `wide` has none for
-    /// either is kept for its frame.
+    #[inline(always)]
+    fn by_wide(&mut self, t: &Node, k: u64, read: Twelve, like: u32) -> u32 {
+        let slot = wide_slot(k, read);
+        // In bounds: the table has `1 << WIDE_BITS` places.
+        let there = unsafe { &*self.wide.as_ptr().add(slot) };
+        if there.key == k && there.read.is(&read) {
+            return there.v as u32;
+        }
+        let v = self.new_app(t, like);
+        if v != 0 {
+            self.wide[slot] = Wide { read, key: k, v: v as u64 };
+        }
+        v
+    }
+
+    /// The value of an application that `seen` has no room for.
     #[inline(never)]
     fn eval_far(&mut self, t: &Node, like: u32) -> u32 {
-        let head = t.head;
-        if head & expr::INEXACT == 0 && t.mask.count_ones() <= 12 {
-            let k = self.key_of(t.copy, head);
-            let read = unsafe { Twelve::among(self.end, t.mask) };
-            let slot = wide_slot(k, read);
-            // In bounds: the table has `1 << WIDE_BITS` places.
-            let there = unsafe { &*self.wide.as_ptr().add(slot) };
-            if there.key == k && there.read.is(&read) {
-                return there.v as u32;
-            }
-            let v = self.new_app(t, like);
-            if v != 0 {
-                self.wide[slot] = Wide { read, key: k, v: v as u64 };
-            }
-            return v;
+        if t.mask.count_ones() > 12 {
+            return self.by_frame(t, like);
         }
+        let k = self.key_of(t.copy, t.head);
+        self.by_wide(t, k, unsafe { Twelve::among(self.end, t.mask) }, like)
+    }
+
+    /// The value of an application that reads a variable past the mask.
+    #[inline(never)]
+    fn eval_deep(&mut self, t: &Node, like: u32) -> u32 {
+        let Some(set) = self.sets.of(t) else { return self.by_frame(t, like) };
+        let k = self.key_of(t.copy, t.head);
+        let (end, row) = self.row_of(set);
+        if row < 16 {
+            return self.by_near(t, k, end, row, like);
+        }
+        if row < 256 {
+            return self.by_seen(t, k, end, row, like);
+        }
+        if set.count() > 12 {
+            return self.by_frame(t, like);
+        }
+        self.by_wide(t, k, unsafe { Twelve::of(self.end, set) }, like)
+    }
+
+    /// The value of an application that no other table has room for: it is kept for its frame.
+    #[inline(never)]
+    fn by_frame(&mut self, t: &Node, like: u32) -> u32 {
         if self.ctx == 0 {
             self.frames += 1;
             self.ctx = self.frames;
@@ -2185,9 +2303,7 @@ impl Heap {
         let sub = if t.has_param() { self.sub() } else { 0 };
         let loose = t.loose() as usize;
         if !t.mask_is_exact() {
-            // All that it may read, which are the frame's own last places.
-            self.left -= loose as i64 >> COPIED;
-            return self.make_run(tag, t.copy, sub, self.top - loose, loose, true);
+            return self.closure_deep(tag, t, sub);
         }
         let mut mask = t.mask;
         if mask == 0 {
@@ -2218,6 +2334,32 @@ impl Heap {
             mask ^= 0x8000_0000 >> k;
         }
         self.make_run(tag, t.copy, sub, from, to - from, true)
+    }
+
+    /// `closure` for a term that reads a variable past the mask.
+    #[inline(never)]
+    fn closure_deep(&mut self, tag: u32, t: &Node, sub: u32) -> u32 {
+        let Some(set) = self.sets.of(t) else {
+            // All that it may read, which are the frame's own last places.
+            let loose = t.loose() as usize;
+            self.left -= loose as i64 >> COPIED;
+            return self.make_run(tag, t.copy, sub, self.top - loose, loose, true);
+        };
+        let n = set.count() as usize;
+        self.left -= n as i64 >> COPIED;
+        let from = self.sp;
+        if from + n > STACK {
+            return 0;
+        }
+        let mut set = set;
+        let mut to = from;
+        while !set.is_empty() {
+            let (i, rest) = set.split();
+            self.args[to] = self.args[self.top - 1 - i as usize];
+            to += 1;
+            set = rest;
+        }
+        self.make_run(tag, t.copy, sub, from, n, true)
     }
 
     /// A function at runs of arguments: down its binders with as many as there are, and what is

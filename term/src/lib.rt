@@ -13,6 +13,7 @@
 //! The layout (five 32-bit words a term) follows LeanOx's `Store`; see GOALS.md, G6.
 
 pub mod decl;
+pub mod deep;
 pub mod expr;
 pub mod level;
 pub mod name;
@@ -20,6 +21,7 @@ pub mod pages;
 pub mod store;
 
 pub use decl::{Decl, DeclKind};
+pub use deep::{Deep, Set, Sets};
 pub use expr::{Kind, Node};
 pub use level::LevelNode;
 pub use pages::Pages;

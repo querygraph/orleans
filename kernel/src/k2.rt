@@ -143,8 +143,10 @@ fn binders(s: &Store, term: u32, kind: u32) -> usize {
 
 /// Whether the body of a binder may read its variable.
 fn reads(s: &Store, body: u32) -> bool {
-    let t = s.nodes[body as usize];
-    !t.mask_is_exact() || t.mask & 1 != 0
+    match s.deep.sets().of(&s.nodes[body as usize]) {
+        Some(set) => set.has(0),
+        None => true,
+    }
 }
 
 fn past_mdata(s: &Store, term: u32) -> u32 {

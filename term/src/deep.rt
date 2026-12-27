@@ -1,0 +1,373 @@
+//! The variables of terms that read one past the mask of their node.
+//!
+//! A node's mask has a bit for each of the 32 innermost variables. In Mathlib one application in
+//! twenty reads one further out, and long proofs consist of such terms. Theirs are the `Set`s
+//! here, of 128 variables: the node has `INEXACT`, and the number of its set where others have
+//! their mask. Number 0 says that they aren't known: the term reads a variable past those too, or
+//! there was no room for its set.
+//!
+//! `Sets` makes the nodes of terms as `expr` does, and gives those with `INEXACT` their number.
+//! Under enough binders a term reads no variable past the mask any more, and has one again.
+
+use crate::expr::{self, INEXACT, Kind, Node};
+use crate::pages::Pages;
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Some of the variables 0 to 127.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Set {
+    low: u64,
+    high: u64,
+}
+
+impl Set {
+    /// How many variables there can be.
+    pub const MOST: u32 = 128;
+
+    /// Those of a mask that says them all.
+    #[inline(always)]
+    pub fn of(mask: u32) -> Set {
+        Set { low: mask as u64, high: 0 }
+    }
+
+    /// The variable `i`, below `MOST`.
+    pub fn one(i: u32) -> Set {
+        if i < 64 { Set { low: 1 << i, high: 0 } } else { Set { low: 0, high: 1 << (i - 64) } }
+    }
+
+    #[inline(always)]
+    pub fn with(self, other: Set) -> Set {
+        Set { low: self.low | other.low, high: self.high | other.high }
+    }
+
+    /// Those of a binder's body, as they are called outside of the binder.
+    #[inline(always)]
+    pub fn outside(self) -> Set {
+        Set { low: self.low >> 1 | self.high << 63, high: self.high >> 1 }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.low | self.high == 0
+    }
+
+    /// The innermost of them, which are some.
+    #[inline(always)]
+    pub fn first(self) -> u32 {
+        if self.low != 0 { self.low.trailing_zeros() } else { 64 + self.high.trailing_zeros() }
+    }
+
+    /// Those from the variable `n` on, below `MOST`, each called by `n` less.
+    #[inline(always)]
+    pub fn down(self, n: u32) -> Set {
+        if n == 0 {
+            self
+        } else if n < 64 {
+            Set { low: self.low >> n | self.high << (64 - n), high: self.high >> n }
+        } else {
+            Set { low: self.high >> (n - 64), high: 0 }
+        }
+    }
+
+    /// How many of them are below `i`, which is at most `MOST`.
+    pub fn below(self, i: u32) -> u32 {
+        self.count() - if i < Set::MOST { self.down(i).count() } else { 0 }
+    }
+
+    pub fn words(self) -> [u64; 2] {
+        [self.low, self.high]
+    }
+
+    #[inline(always)]
+    pub fn count(self) -> u32 {
+        self.low.count_ones() + self.high.count_ones()
+    }
+
+    pub fn has(self, i: u32) -> bool {
+        if i < 64 { self.low >> i & 1 != 0 } else { i < Set::MOST && self.high >> (i - 64) & 1 != 0 }
+    }
+
+    /// The outermost of them, which are some, and the rest.
+    #[inline(always)]
+    pub fn split(self) -> (u32, Set) {
+        if self.high != 0 {
+            let i = 63 - self.high.leading_zeros();
+            (64 + i, Set { low: self.low, high: self.high ^ 1 << i })
+        } else {
+            let i = 63 - self.low.leading_zeros();
+            (i, Set { low: self.low ^ 1 << i, high: 0 })
+        }
+    }
+
+    /// The same as a mask, if that has room for them.
+    #[inline(always)]
+    pub fn mask(self) -> Option<u32> {
+        if self.high == 0 && self.low >> 32 == 0 { Some(self.low as u32) } else { None }
+    }
+}
+
+/// The table of a store's sets: two words for each number, and in the first word of all the
+/// number given last.
+#[derive(Drop)]
+pub struct Deep {
+    words: Pages<u64>,
+}
+
+impl Deep {
+    /// With room for the numbers below `room`, which costs nothing until they are given.
+    pub fn with_room(room: usize) -> Deep {
+        Deep { words: Pages::zeros(2 * room) }
+    }
+
+    /// Makes room for one set more, for a store that one thread fills.
+    pub fn grow(&mut self) {
+        let room = self.words.len() / 2;
+        let last = if room == 0 { 0 } else { self.words[0] as usize };
+        if last + 1 < room {
+            return;
+        }
+        let mut more = Deep::with_room(2 * room + 64);
+        let mut k = 0;
+        while k < self.words.len() {
+            more.words[k] = self.words[k];
+            k += 1;
+        }
+        *self = more;
+    }
+
+    pub fn sets(&self) -> Sets {
+        Sets { at: self.words.as_ptr() as *mut u64, room: self.words.len() / 2 }
+    }
+}
+
+/// The table, as each thread has it.
+#[derive(Clone, Copy, Drop)]
+pub struct Sets {
+    at: *mut u64,
+    room: usize,
+}
+
+// SAFETY: a set's words are written once, by the thread that was given its number, before that
+// thread releases the head of the first node that has it; whoever reads them has acquired such a
+// head. The first word is only used atomically. The table outlives the threads.
+unsafe impl Send for Sets {}
+
+unsafe impl Sync for Sets {}
+
+impl Sets {
+    /// Those of no store.
+    pub const fn none() -> Sets {
+        Sets { at: ptr::null_mut(), room: 0 }
+    }
+
+    /// The variables that the term of this node reads, or nothing if they aren't known.
+    #[inline(always)]
+    pub fn of(&self, node: &Node) -> Option<Set> {
+        if node.head & INEXACT == 0 {
+            Some(Set::of(node.mask))
+        } else if node.mask == 0 {
+            None
+        } else {
+            Some(self.get(node.mask))
+        }
+    }
+
+    /// The set of a number that a node has.
+    #[inline(always)]
+    fn get(&self, number: u32) -> Set {
+        // In bounds: only `keep` gives numbers, and they are below `room`.
+        unsafe { Set { low: *self.at.add(2 * number as usize), high: *self.at.add(2 * number as usize + 1) } }
+    }
+
+    /// The number of a set that no mask has room for, of a term made of two parts that read `a` and
+    /// `b`. Mostly one of them reads all that the term does, and has the number.
+    #[inline(always)]
+    pub fn number(&self, set: Set, f: &Node, a: Set, x: &Node, b: Set) -> u32 {
+        if a == set { f.mask } else if b == set { x.mask } else { self.keep(set) }
+    }
+
+    /// Keeps a set: its number, or 0 if there is no room.
+    #[inline(never)]
+    fn keep(&self, set: Set) -> u32 {
+        if self.room == 0 {
+            return 0;
+        }
+        // SAFETY: the word is the table's.
+        let last = unsafe { &*(self.at as *const AtomicU64) };
+        let number = last.fetch_add(1, Ordering::Relaxed) as usize + 1;
+        if number >= self.room || number > 0xffff_ffff {
+            return 0;
+        }
+        unsafe {
+            *self.at.add(2 * number) = set.low;
+            *self.at.add(2 * number + 1) = set.high;
+        }
+        number as u32
+    }
+
+    /// The variable `index`, below `expr::MAX_LOOSE`.
+    pub fn variable(&self, index: u32) -> Node {
+        let mut node = Node { head: expr::head(Kind::BVar, 0, index + 1), a: index, b: 0, c: 0, mask: 0, copy: 0 };
+        if index < 32 {
+            node.mask = 1 << index;
+            return node;
+        }
+        node.head |= INEXACT;
+        self.seal(node, if index < Set::MOST { Some(Set::one(index)) } else { None }, &[])
+    }
+
+    pub fn app(&self, function: u32, argument: u32, f: Node, x: Node) -> Node {
+        let node = expr::app(function, argument, f, x);
+        if node.mask_is_exact() { node } else { self.seal(node, both(self.of(&f), self.of(&x)), &[f, x]) }
+    }
+
+    pub fn binder(&self, own: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) -> Node {
+        let node = expr::binder(own, name, ty, body, t, b);
+        if node.mask_is_exact() { node } else { self.seal(node, both(self.of(&t), outside(self.of(&b))), &[t]) }
+    }
+
+    pub fn let_in(&self, nondep: bool, ty: u32, value: u32, body: u32, t: Node, v: Node, b: Node) -> Node {
+        let node = expr::let_in(nondep, ty, value, body, t, v, b);
+        if node.mask_is_exact() {
+            return node;
+        }
+        self.seal(node, both(both(self.of(&t), self.of(&v)), outside(self.of(&b))), &[t, v])
+    }
+
+    pub fn proj(&self, structure: u32, index: u32, of: u32, e: Node) -> Node {
+        let node = expr::proj(structure, index, of, e);
+        if node.mask_is_exact() { node } else { self.seal(node, self.of(&e), &[e]) }
+    }
+
+    pub fn mdata(&self, of: u32, e: Node) -> Node {
+        let node = expr::mdata(of, e);
+        if node.mask_is_exact() { node } else { self.seal(node, self.of(&e), &[e]) }
+    }
+
+    /// `node`, one of whose parts has `INEXACT`, with the variables `set`, or with none known.
+    /// `parts` are nodes that may have the same set: mostly one does, and gives its number.
+    #[inline(never)]
+    fn seal(&self, node: Node, set: Option<Set>, parts: &[Node]) -> Node {
+        let mut node = node;
+        node.mask = 0;
+        // A closed term reads none, whatever is known of its parts.
+        if node.loose() == 0 {
+            node.head &= !INEXACT;
+        }
+        let Some(set) = set else { return node };
+        if let Some(mask) = set.mask() {
+            node.head &= !INEXACT;
+            node.mask = mask;
+            return node;
+        }
+        for part in parts {
+            if part.head & INEXACT != 0 && part.mask != 0 && self.get(part.mask) == set {
+                node.mask = part.mask;
+                return node;
+            }
+        }
+        node.mask = self.keep(set);
+        node
+    }
+}
+
+/// Those of two parts together.
+fn both(a: Option<Set>, b: Option<Set>) -> Option<Set> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.with(b)),
+        _ => None,
+    }
+}
+
+/// Those of a binder's body from outside.
+fn outside(a: Option<Set>) -> Option<Set> {
+    match a {
+        Some(a) => Some(a.outside()),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Deep, Set, both, outside};
+    use crate::expr::{self, INEXACT, Kind, Node};
+
+    fn node(kind: Kind, bits: u32, loose: u32, mask: u32) -> Node {
+        Node { head: expr::head(kind, bits, loose), a: 0, b: 0, c: 0, mask, copy: 0 }
+    }
+
+    #[test]
+    fn a_set_is_what_was_put_in() {
+        let all = [0u32, 1, 31, 32, 63, 64, 65, 126, 127];
+        let mut set = Set::of(0);
+        for i in all {
+            set = set.with(Set::one(i));
+        }
+        assert!(set.count() == 9);
+        let mut rest = set;
+        let mut k = all.len();
+        while k > 0 {
+            k -= 1;
+            let (i, less) = rest.split();
+            assert!(i == all[k] && rest.has(i) && !less.has(i));
+            rest = less;
+        }
+        assert!(rest.is_empty());
+        // From outside of a binder variable 0 is gone, and the others are one less.
+        let mut i = 0;
+        while i < Set::MOST {
+            assert!(set.outside().has(i) == set.has(i + 1));
+            let down = set.down(i);
+            let mut k = 0;
+            while k < Set::MOST {
+                assert!(down.has(k) == set.has(i + k));
+                k += 1;
+            }
+            let mut least = i;
+            while least < Set::MOST && !set.has(least) {
+                least += 1;
+            }
+            assert!(if least == Set::MOST { down.is_empty() } else { i + down.first() == least });
+            assert!(set.below(i) + down.count() == 9);
+            i += 1;
+        }
+        assert!(Set::of(1 << 31).mask() == Some(1 << 31) && Set::one(32).mask() == None && Set::one(64).mask() == None);
+    }
+
+    #[test]
+    fn a_set_comes_down_into_the_mask() {
+        let deep = Deep::with_room(4);
+        let sets = deep.sets();
+        let far = sets.seal(node(Kind::BVar, INEXACT, 34, 0), Some(Set::one(33)), &[]);
+        assert!(far.mask == 1 && sets.of(&far) == Some(Set::one(33)));
+        let near = node(Kind::BVar, 0, 1, 1);
+        // A set that a part has isn't kept twice, and one that no part has is.
+        let same = sets.seal(node(Kind::App, INEXACT, 34, 0), sets.of(&far), &[near, far]);
+        assert!(same.mask == 1);
+        let two = both(sets.of(&far), sets.of(&near));
+        let app = sets.seal(node(Kind::App, INEXACT, 34, 0), two, &[far, near]);
+        assert!(app.mask == 2 && sets.of(&app) == two);
+        // Two binders on, the mask has all of them again.
+        let one = outside(two);
+        let lam = sets.seal(node(Kind::Lam, INEXACT, 33, 0), one, &[app]);
+        assert!(lam.mask == 3 && sets.of(&lam) == Some(Set::one(32)));
+        let lam = sets.seal(node(Kind::Lam, INEXACT, 32, 0), outside(one), &[lam]);
+        assert!(lam.mask_is_exact() && lam.mask == 1 << 31);
+        // The table is full, and what is made of an unknown set is unknown.
+        let none = sets.seal(node(Kind::BVar, INEXACT, 41, 0), Some(Set::one(40)), &[]);
+        assert!(!none.mask_is_exact() && sets.of(&none) == None && both(sets.of(&none), sets.of(&near)) == None);
+    }
+
+    #[test]
+    fn grows() {
+        let mut deep = Deep::with_room(0);
+        let mut k = 0u32;
+        while k < 300 {
+            deep.grow();
+            let set = Set::one(32 + k % 96);
+            let made = deep.sets().seal(node(Kind::BVar, INEXACT, 33 + k % 96, 0), Some(set), &[]);
+            assert!(made.mask == k + 1 && deep.sets().of(&made) == Some(set));
+            k += 1;
+        }
+    }
+}

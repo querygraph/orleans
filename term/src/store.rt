@@ -1,6 +1,7 @@
 //! Building a store, with every id checked as it comes in.
 
 use crate::decl::{self, Decl, DeclKind};
+use crate::deep::{Deep, Sets};
 use crate::expr::{self, Kind, Node};
 use crate::level::{self, LevelNode};
 use crate::name::{MAX_NUMBER, Names};
@@ -37,6 +38,8 @@ pub struct Store {
     pub text: Vec<u8>,
     pub levels: Vec<LevelNode>,
     pub nodes: Pages<Node>,
+    /// The variables of those that read one past the mask.
+    pub deep: Deep,
     /// Lists of ids and the words that declarations add, each list after its count.
     pub lists: Vec<u32>,
     /// For each hash, where the last list of names or levels with it is, or 0 (`list`).
@@ -175,6 +178,7 @@ impl Store {
             text: Vec::new(),
             levels,
             nodes: Pages::new(),
+            deep: Deep::with_room(0),
             lists,
             list_at: Vec::new(),
             decls: Vec::new(),
@@ -433,7 +437,7 @@ impl Store {
             return Err(Fault::TooLarge);
         }
         let id = self.nodes.len() as u32;
-        let mut node = expr::sealed(node);
+        let mut node = node;
         node.copy = id;
         if let Kind::BVar | Kind::Sort | Kind::Const | Kind::Nat | Kind::BigNat | Kind::Str | Kind::Bytes = node.kind() {
             node.c = expr::alone(id);
@@ -442,13 +446,21 @@ impl Store {
         Ok(id)
     }
 
+    /// What makes the nodes of terms, with room for one more that reads variables past the mask.
+    fn sets(&mut self) -> Sets {
+        // A reader that fills `nodes` itself has all of its threads look at the table.
+        if !self.ahead {
+            self.deep.grow();
+        }
+        self.deep.sets()
+    }
+
     pub fn bvar(&mut self, index: u64) -> Result<u32, Fault> {
         if index >= expr::MAX_LOOSE as u64 {
             return Err(Fault::TooLarge);
         }
-        let index = index as u32;
-        let mask = if index < 32 { 1 << index } else { 0 };
-        self.push(Node { head: expr::head(Kind::BVar, 0, index + 1), a: index, b: 0, c: 0, mask, copy: 0 })
+        let node = self.sets().variable(index as u32);
+        self.push(node)
     }
 
     pub fn sort(&mut self, level: u32) -> Result<u32, Fault> {
@@ -478,7 +490,8 @@ impl Store {
     pub fn app(&mut self, function: u32, argument: u32) -> Result<u32, Fault> {
         let f = self.node(function)?;
         let x = self.node(argument)?;
-        self.push(expr::app(function, argument, f, x))
+        let node = self.sets().app(function, argument, f, x);
+        self.push(node)
     }
 
     /// A lambda, or a function type. `info` is below 4.
@@ -486,7 +499,8 @@ impl Store {
         self.name(name)?;
         let t = self.node(ty)?;
         let b = self.node(body)?;
-        self.push(expr::binder(expr::binds(lambda, info), name, ty, body, t, b))
+        let node = self.sets().binder(expr::binds(lambda, info), name, ty, body, t, b);
+        self.push(node)
     }
 
     /// The name is checked and not kept: the kernel never reads a `let`'s name, and Lean's reader
@@ -496,7 +510,8 @@ impl Store {
         let t = self.node(ty)?;
         let v = self.node(value)?;
         let b = self.node(body)?;
-        self.push(expr::let_in(nondep, ty, value, body, t, v, b))
+        let node = self.sets().let_in(nondep, ty, value, body, t, v, b);
+        self.push(node)
     }
 
     pub fn proj(&mut self, structure: u32, index: u64, of: u32) -> Result<u32, Fault> {
@@ -505,7 +520,8 @@ impl Store {
         if index > LIMIT as u64 {
             return Err(Fault::TooLarge);
         }
-        self.push(expr::proj(structure, index as u32, of, e))
+        let node = self.sets().proj(structure, index as u32, of, e);
+        self.push(node)
     }
 
     /// A natural number, from its decimal digits. Zeros in front are not kept.
@@ -577,7 +593,8 @@ impl Store {
     /// Metadata around a term.
     pub fn mdata(&mut self, of: u32) -> Result<u32, Fault> {
         let e = self.node(of)?;
-        self.push(expr::mdata(of, e))
+        let node = self.sets().mdata(of, e);
+        self.push(node)
     }
 
     // Declarations.

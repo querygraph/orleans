@@ -4,6 +4,7 @@
 //! Most of what is evaluated reads variables that are neighbours: of the applications of Mathlib
 //! that read any, nearly all read them among eight in a row.
 
+use orleans_term::Set;
 use std::mem;
 use std::simd::prelude::*;
 
@@ -123,6 +124,22 @@ impl Twelve {
             *words.as_mut_ptr().add(n) = *first.wrapping_add(k as usize);
             n += 1;
             set ^= 0x8000_0000 >> k;
+        }
+        let at = words.as_ptr();
+        Twelve { parts: [half(at), half(at.add(4)), half(at.add(8))] }
+    }
+
+    /// Those of the words before `end` that a set has, twelve at most.
+    #[inline(always)]
+    pub unsafe fn of(end: *const u32, set: Set) -> Twelve {
+        let mut words = [0u32; 12];
+        let mut set = set;
+        let mut n = 0;
+        while !set.is_empty() {
+            let (i, rest) = set.split();
+            *words.as_mut_ptr().add(n) = *end.sub(1 + i as usize);
+            n += 1;
+            set = rest;
         }
         let at = words.as_ptr();
         Twelve { parts: [half(at), half(at.add(4)), half(at.add(8))] }
@@ -278,7 +295,7 @@ mod tests {
                 assert!(words[n] == 0);
                 n += 1;
             }
-            assert!(got.is(&got));
+            assert!(got.is(&got) && got.is(&unsafe { Twelve::of(end, Set::of(few)) }));
             for k in 0..32 {
                 let other = few ^ (1 << k);
                 if other.count_ones() <= 12 {
