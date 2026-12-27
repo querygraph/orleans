@@ -378,6 +378,90 @@ mod tests {
         assert!(fs::remove_file(path).is_ok());
     }
 
+    /// Where the numbers of these lines begin that aren't part of a string.
+    fn numbers(text: &[u8]) -> Vec<usize> {
+        let mut all = Vec::new();
+        let mut quoted = false;
+        let mut at = 0;
+        while at < text.len() {
+            if text[at] == b'"' {
+                quoted = !quoted;
+            }
+            let digit = |k: usize| text[k] >= b'0' && text[k] <= b'9';
+            if !quoted && digit(at) && !digit(at - 1) {
+                all.push(at);
+            }
+            at += 1;
+        }
+        all
+    }
+
+    /// `01` is no number of JSON, wherever it stands, and both of Lean's readers refuse it.
+    #[test]
+    fn refuses_a_number_that_begins_with_a_zero() {
+        let path = "orleans-zero.ndjson";
+        for meta in [META, META_3_2] {
+            let mut all: Vec<u8> = Vec::new();
+            all.extend_from_slice(meta);
+            all.extend_from_slice(SMALL);
+            all.extend_from_slice(MORE);
+            assert!(read_bytes(&all, 1).is_ok());
+            let places = numbers(&all);
+            assert!(places.len() > 60);
+            for at in places {
+                let mut other = all[..at].to_vec();
+                other.push(b'0');
+                other.extend_from_slice(&all[at..]);
+                assert!(read_bytes(&other, 1).is_err(), "{}", at);
+                assert!(fs::write(path, &other).is_ok());
+                assert!(read_file_by(path, 2, 0, 1 << 16).is_err(), "{}", at);
+            }
+        }
+        assert!(fs::remove_file(path).is_ok());
+    }
+
+    /// What nobody reads has to be JSON too: in the first line, and in a term's metadata.
+    #[test]
+    fn what_is_passed_over_has_to_be_json() {
+        let good: [&str; 13] = [
+            "0", "-1", "102", "true", "null", "\"\"", "\"a\\u00e9\\n\"", "[]", "{}", "[1, [2,{\"a\":[]}] ,3]",
+            "{ \"a\" : {\"b\":false,\"a\":null}, \"c\":\"}\" }", "[[[[]]],\"]\"]", "[{\"a\":{\"b\":1}},{\"b\":1,\"a\":2}]",
+        ];
+        // An object that has a name twice: 4.38 doesn't look, where it passes over one.
+        let twice: [&str; 4] = [
+            "{\"b\":false,\"b\":null}", "[{\"a\":1,\"\\u0061\":2}]", "{\"a\":{\"c\":1,\"d\":{}},\"b\":2,\"a\":3}", "{\"\":0,\"\":0}",
+        ];
+        // Lean 4.38 takes no other number here than an integer, and 4.37 does.
+        let numbers: [&str; 5] = ["1.5", "-0.25", "1e3", "2E-7", "0.0e+0"];
+        let bad: [&str; 24] = [
+            "", "01", "-", "+1", "1.", ".5", "1e", "tru", "nulls", "a", "[", "[1", "[1,]", "[,1]", "[1 2]", "{\"a\"}", "{\"a\":}",
+            "{\"a\":1,}", "{1:2}", "[1}", "{\"a\":1]", "\"\\q\"", "\"\\u12\"", "\"a",
+        ];
+        for (version, lean, integers) in [("3.1.0", "4.37.0", false), ("3.2.0", "4.38.0", true)] {
+            let takes = |value: &str| {
+                let first = format!("{{\"meta\":{{\"x\":{},\"format\":{{\"y\":{},\"version\":\"{}\"}},\"lean\":{{\"version\":\"{}\"}}}}}}\n", value, value, version, lean);
+                let plain = format!("{{\"meta\":{{\"format\":{{\"version\":\"{}\"}},\"lean\":{{\"version\":\"{}\"}}}}}}\n", version, lean);
+                let data = format!("{}{{\"ie\":0,\"sort\":0}}\n{{\"ie\":1,\"mdata\":{{\"data\":{{\"x\":{}}},\"expr\":0}}}}\n", plain, value);
+                let a = read_bytes(first.as_bytes(), 1).is_ok();
+                let b = read_bytes(data.as_bytes(), 1).is_ok();
+                assert!(a == b, "{}", value);
+                a
+            };
+            for value in good {
+                assert!(takes(value), "{}", value);
+            }
+            for value in twice {
+                assert!(takes(value) == integers, "{}", value);
+            }
+            for value in numbers {
+                assert!(takes(value) != integers, "{}", value);
+            }
+            for value in bad {
+                assert!(!takes(value), "{}", value);
+            }
+        }
+    }
+
     #[test]
     fn reads_ahead_as_it_reads_in_order() {
         let path = "orleans-ahead.ndjson";

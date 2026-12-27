@@ -54,6 +54,12 @@ fn eight_digits(x: u64) -> u64 {
     fours.wrapping_mul(42_949_672_960_001) >> 32
 }
 
+/// Whether a number of `count` digits at `p` is one in JSON: none begins with a 0 and goes on.
+#[inline(always)]
+unsafe fn is_plain(p: *const u8, count: usize) -> bool {
+    *p != b'0' || count == 1
+}
+
 /// The number at `p` and where it ends, if it has one digit at least. Of ten digits or more it is
 /// the first nine: then a digit follows, which is nothing that any caller takes.
 #[inline(always)]
@@ -158,6 +164,9 @@ unsafe fn operands(p: *const u8) -> Option<(u64, *const u8)> {
     }
     let x = p.add(m);
     if four(x) != u32::from_le_bytes(*b",\"fn") || four(x.add(2)) != u32::from_le_bytes(*b"fn\":") {
+        return None;
+    }
+    if !is_plain(p, m) || !is_plain(x.add(6), n) {
         return None;
     }
     let y = x.add(6 + n);
@@ -379,6 +388,9 @@ unsafe fn other_row(line: *const u8, coming: &mut Between) -> bool {
         return false;
     }
     let Some((id, q)) = digits(end.add(7)) else { return false };
+    if !is_plain(end.add(7), q as usize - end as usize - 7) {
+        return false;
+    }
     *coming = Between::of(id as u64);
     two(q) == CLOSE
 }
@@ -536,6 +548,9 @@ unsafe fn parts(p: *const u8) -> Option<Parts> {
     if word(body.end) != eight(b",\"name\":") || word(name.end) != eight(b",\"type\":") {
         return None;
     }
+    if !is_plain(p, body.count) || !is_plain(body.end.add(8), name.count) || !is_plain(name.end.add(8), ty.count) {
+        return None;
+    }
     Some(Parts { body, name, ty })
 }
 
@@ -543,7 +558,7 @@ unsafe fn parts(p: *const u8) -> Option<Parts> {
 #[inline(always)]
 unsafe fn number(p: *const u8) -> Option<Number> {
     let count = others_among(p).trailing_zeros() as usize;
-    if *COUNTS.get_unchecked(count) == 0 {
+    if *COUNTS.get_unchecked(count) == 0 || !is_plain(p, count) {
         return None;
     }
     Some(Number { end: p.add(count), count })

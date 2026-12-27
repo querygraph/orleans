@@ -416,7 +416,7 @@ fn value(scan: &mut Scan, batch: &mut Batch, key: usize) -> Result<u64, What> {
     if key == DATA {
         // Read as JSON and dropped; an `mdata` wants an object.
         let object = scan.peek() == b'{';
-        if !scan.skip() {
+        if !scan.skip(batch.strict) {
             return Err(What::Syntax);
         }
         return Ok(object as u64);
@@ -476,7 +476,7 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
             if batch.strict {
                 return Err(What::Unknown);
             }
-            if !scan.skip() {
+            if !scan.skip(batch.strict) {
                 return Err(What::Syntax);
             }
         } else {
@@ -687,7 +687,7 @@ fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
             if batch.strict {
                 return Err(What::Unknown);
             }
-            if !scan.skip() {
+            if !scan.skip(batch.strict) {
                 return Err(What::Syntax);
             }
         } else {
@@ -741,7 +741,7 @@ fn meta(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
                         record.c = (found >> 32) as u32;
                         record.d = (found & 0xffff_ffff) as u32;
                     }
-                } else if !scan.skip() {
+                } else if !scan.skip(batch.strict) {
                     return Err(What::Syntax);
                 }
                 if scan.mark(b',') {
@@ -752,7 +752,7 @@ fn meta(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
                 }
                 return Err(What::Syntax);
             }
-        } else if !scan.skip() {
+        } else if !scan.skip(batch.strict) {
             return Err(What::Syntax);
         }
         if scan.mark(b',') {

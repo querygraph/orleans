@@ -103,12 +103,20 @@ pub(crate) fn first_line_is_3_2(bytes: &[u8]) -> bool {
     if end == bytes.len() {
         return false;
     }
-    let mut batch = Batch::new();
-    if !decode(&bytes[..end + 1], &mut batch) || batch.records.len() != 1 || batch.records[0].tag != Tag::Meta {
-        return false;
+    // What a line may pass over differs by the format, and it is only known after. A line that
+    // names a format by either way of reading is one of that format, and refused if it has to be.
+    for strict in [true, false] {
+        let mut batch = Batch::new();
+        batch.strict = strict;
+        if decode(&bytes[..end + 1], &mut batch) {
+            if batch.records.len() != 1 || batch.records[0].tag != Tag::Meta {
+                return false;
+            }
+            let record = batch.records[0];
+            return starts(&batch.text[record.a as usize..(record.a + record.b) as usize], FORMAT_3_2);
+        }
     }
-    let record = batch.records[0];
-    starts(&batch.text[record.a as usize..(record.a + record.b) as usize], FORMAT_3_2)
+    false
 }
 
 fn stored<T>(result: Result<T, Fault>) -> Result<T, What> {
@@ -272,7 +280,9 @@ pub(crate) fn resolve_one(record: &Record, batch: &Batch, store: &mut Store, inf
                 return Err(What::Syntax);
             }
             let format = &text[record.a as usize..(record.a + record.b) as usize];
-            if !starts(format, FORMAT_3_1) && !starts(format, FORMAT_3_2) {
+            let is_3_2 = starts(format, FORMAT_3_2);
+            // The lines were decoded by the rules of the format that was seen here before.
+            if !is_3_2 && !starts(format, FORMAT_3_1) || info.target == 0 && is_3_2 != info.lean_4_38 {
                 return Err(What::Version);
             }
             info.format.extend_from_slice(format);
