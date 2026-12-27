@@ -19,7 +19,7 @@
 //! `Store::name_order` gives. It may never be by ids.
 
 use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
-use orleans_term::{LevelNode, Store};
+use orleans_term::Store;
 use std::mem;
 
 /// Why a question about levels got no answer. A caller declines the file.
@@ -45,11 +45,23 @@ const LIMIT: usize = 0xffff_ffff;
 /// As many steps as it takes.
 const ANY: u64 = 0xffff_ffff_ffff_ffff;
 
+/// The two predicates about zero depend on content only. Keep them beside
+/// has_param. A parameter may be zero or positive, so both flags can be false.
+#[derive(Clone, Copy, Drop)]
+struct Content {
+    kind: u32,
+    a: u32,
+    b: u32,
+    has_param: bool,
+    zero: bool,
+    positive: bool,
+}
+
 /// One node for each content of a level.
 #[derive(Drop)]
 pub struct Classes {
     /// `nodes[0]` is zero. A node's operands are before it.
-    nodes: Vec<LevelNode>,
+    nodes: Vec<Content>,
     /// Open addressing over ids plus one, 0 for an empty slot. Its length is a power of two and at
     /// most half of it is in use.
     table: Vec<u32>,
@@ -78,7 +90,7 @@ impl Classes {
     /// pass takes them.
     pub fn new(store: &Store) -> Result<Classes, Stop> {
         let mut nodes = Vec::new();
-        nodes.push(LevelNode { kind: ZERO, a: 0, b: 0, has_param: false });
+        nodes.push(Content { kind: ZERO, a: 0, b: 0, has_param: false, zero: true, positive: false });
         let mut norm = Vec::new();
         norm.push(0);
         let mut levels = Classes {
@@ -202,7 +214,19 @@ impl Classes {
             return Err(Stop::TooMany);
         }
         let id = self.nodes.len() as u32;
-        self.nodes.push(LevelNode { kind, a, b, has_param });
+        // The operands of max and imax have already been interned. The left
+        // operand of imax has no bearing on either of the two questions.
+        let (zero, positive) = if kind == MAX {
+            let left = self.nodes[a as usize];
+            let right = self.nodes[b as usize];
+            (left.zero && right.zero, left.positive || right.positive)
+        } else if kind == IMAX {
+            let right = self.nodes[b as usize];
+            (right.zero, right.positive)
+        } else {
+            (false, kind == SUCC)
+        };
+        self.nodes.push(Content { kind, a, b, has_param, zero, positive });
         self.norm.push(0);
         self.table[slot] = id + 1;
         if !self.grown {
@@ -296,26 +320,14 @@ impl Classes {
         self.max_core(l1, l2)
     }
 
-    /// `is_not_zero`: surely above zero, whatever its parameters are.
-    fn is_not_zero(&self, level: u32, depth: u32) -> Result<bool, Stop> {
-        if depth > DEPTH {
-            return Err(Stop::TooDeep);
-        }
-        let node = self.nodes[level as usize];
-        if node.kind == SUCC {
-            Ok(true)
-        } else if node.kind == MAX {
-            Ok(self.is_not_zero(node.a, depth + 1)? || self.is_not_zero(node.b, depth + 1)?)
-        } else if node.kind == IMAX {
-            self.is_not_zero(node.b, depth + 1)
-        } else {
-            Ok(false)
-        }
+    /// Surely above zero, whatever the parameters stand for.
+    fn is_not_zero(&self, level: u32) -> bool {
+        self.nodes[level as usize].positive
     }
 
     /// `mk_imax`.
     pub fn imax(&mut self, l1: u32, l2: u32) -> Result<u32, Stop> {
-        if self.is_not_zero(l2, 0)? {
+        if self.is_not_zero(l2) {
             self.max(l1, l2)
         } else if l2 == 0 {
             Ok(l2)
@@ -1150,7 +1162,7 @@ impl Levels {
     pub fn imax(&mut self, store: &Store, l1: u32, l2: u32) -> Result<u32, Stop> {
         let c1 = self.class(l1);
         let c2 = self.class(l2);
-        if self.classes.is_not_zero(c2, 0)? {
+        if self.classes.is_not_zero(c2) {
             self.max(store, l1, l2)
         } else if c2 == 0 {
             Ok(l2)
@@ -1248,61 +1260,86 @@ impl Levels {
 
     /// `is_not_zero`.
     pub fn is_not_zero(&self, level: u32) -> Result<bool, Stop> {
-        self.classes.is_not_zero(self.class(level), 0)
+        Ok(self.classes.is_not_zero(self.class(level)))
     }
 
     pub fn is_zero(&self, level: u32) -> bool {
         self.class(level) == 0
     }
 
-    /// A level as text, for finding a fault.
+    /// A level as text for a trace. Count printed nodes, since even a small
+    /// level can be a graph whose expansion as text would never fit.
     pub fn show(&self, store: &Store, level: u32) -> String {
+        let mut left = 128;
+        self.show_some(store, level, &mut left)
+    }
+
+    fn show_some(&self, store: &Store, level: u32, left: &mut u32) -> String {
+        if *left == 0 {
+            return String::from("...");
+        }
+        *left -= 1;
         let node = self.look(store, level);
         if node.kind == ZERO {
             String::from("0")
-        } else if node.kind == SUCC {
-            format!("{}+1", self.show(store, node.a))
         } else if node.kind == PARAM {
             format!("u{}", node.a)
-        } else if node.kind == MAX {
-            format!("max({}, {})", self.show(store, node.a), self.show(store, node.b))
         } else {
-            format!("imax({}, {})", self.show(store, node.a), self.show(store, node.b))
-        }
-    }
-
-    /// `normalizes_to_zero`.
-    pub fn normalizes_to_zero(&self, store: &Store, level: u32) -> bool {
-        let node = self.look(store, level);
-        if node.kind == ZERO {
-            true
-        } else if node.kind == MAX {
-            self.normalizes_to_zero(store, node.a) && self.normalizes_to_zero(store, node.b)
-        } else if node.kind == IMAX {
-            self.normalizes_to_zero(store, node.b)
-        } else {
-            false
-        }
-    }
-
-    /// `get_undef_param`: whether the level has a parameter that isn't one of `params`.
-    pub fn has_undef_param(&self, store: &Store, level: u32, params: &[u32]) -> bool {
-        let node = self.look(store, level);
-        if !self.classes.has_param(node.class) {
-            false
-        } else if node.kind == PARAM {
-            let mut k = 0;
-            while k < params.len() {
-                if params[k] == node.a {
-                    return false;
-                }
-                k += 1;
+            let a = self.show_some(store, node.a, left);
+            if node.kind == SUCC {
+                return format!("{}+1", a);
             }
-            true
-        } else if node.kind == SUCC {
-            self.has_undef_param(store, node.a, params)
-        } else {
-            self.has_undef_param(store, node.a, params) || self.has_undef_param(store, node.b, params)
+            let b = self.show_some(store, node.b, left);
+            if node.kind == MAX { format!("max({}, {})", a, b) } else { format!("imax({}, {})", a, b) }
+        }
+    }
+
+    /// `normalizes_to_zero`, including an unsimplified imax whose right side is zero.
+    pub fn normalizes_to_zero(&self, _store: &Store, level: u32) -> bool {
+        self.classes.nodes[self.class(level) as usize].zero
+    }
+
+    /// `get_undef_param` follows both sides of imax, even when it erases one.
+    /// Most levels are tiny. After 16 steps, mark classes so a shared operand
+    /// is expanded only once more. Every operand precedes its parent.
+    pub fn has_undef_param(&self, _store: &Store, level: u32, params: &[u32]) -> bool {
+        let root = self.class(level);
+        let nodes = &self.classes.nodes;
+        let mut id = root;
+        let mut pending = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut free = 16;
+        loop {
+            if free != 0 {
+                free -= 1;
+            } else {
+                if seen.len() == 0 {
+                    seen = Vec::zeroed((root as usize >> 6) + 1);
+                }
+                let page = id as usize >> 6;
+                let bit = 1u64 << (id & 63);
+                if seen[page] & bit != 0 {
+                    let Some(next) = pending.pop() else { return false };
+                    id = next;
+                    continue;
+                }
+                seen[page] |= bit;
+            }
+            let node = nodes[id as usize];
+            if node.has_param {
+                if node.kind != PARAM {
+                    if node.kind != SUCC && nodes[node.b as usize].has_param {
+                        pending.push(node.b);
+                    }
+                    id = node.a;
+                    continue;
+                }
+                if !params.contains(&node.a) {
+                    return true;
+                }
+            }
+            let Some(next) = pending.pop() else { return false };
+            id = next;
         }
     }
 
@@ -1369,6 +1406,128 @@ mod tests {
         let Ok(b) = store.name_text(0, b"b") else { panic!() };
         let Ok(a) = store.name_text(0, b"a") else { panic!() };
         (store, a, b)
+    }
+
+    // Numerical value with both parameters set to x, and a bit for every
+    // parameter in the original syntax, even if imax discards it.
+    fn at(store: &Store, id: u32, a: u32, x: u32) -> (u32, u32) {
+        let node = store.levels[id as usize];
+        if node.kind == ZERO {
+            return (0, 0);
+        }
+        if node.kind == PARAM {
+            return (x, if node.a == a { 1 } else { 2 });
+        }
+        let (u, left) = at(store, node.a, a, x);
+        if node.kind == SUCC {
+            return (u + 1, left);
+        }
+        let (v, right) = at(store, node.b, a, x);
+        let value = if node.kind == IMAX && v == 0 { 0 } else if u >= v { u } else { v };
+        (value, left | right)
+    }
+
+    #[test]
+    fn zero_and_parameters_agree_with_the_syntax() {
+        let (mut store, a, b) = two_names();
+        let Ok(_) = store.level_param(a) else { panic!() };
+        let Ok(_) = store.level_param(b) else { panic!() };
+        // All expressions of height at most two over zero, a and b.
+        let mut height = 0;
+        while height < 2 {
+            let n = store.levels.len() as u32;
+            let mut i = 0;
+            while i < n {
+                let Ok(_) = store.level_succ(i) else { panic!() };
+                let mut j = 0;
+                while j < n {
+                    let Ok(_) = store.level_max(false, i, j) else { panic!() };
+                    let Ok(_) = store.level_max(true, i, j) else { panic!() };
+                    j += 1;
+                }
+                i += 1;
+            }
+            height += 1;
+        }
+        let Ok(levels) = Levels::new(&store) else { panic!() };
+        let mut i = 0;
+        while i < store.levels.len() as u32 {
+            // Positivity is monotone and depends only on which inputs are positive.
+            let (minimum, used) = at(&store, i, a, 0);
+            let (positive, _) = at(&store, i, a, 1);
+            assert!(levels.is_not_zero(i) == Ok(minimum != 0));
+            assert!(levels.normalizes_to_zero(&store, i) == (positive == 0));
+            assert!(levels.has_undef_param(&store, i, &[]) == (used != 0));
+            assert!(levels.has_undef_param(&store, i, &[a]) == (used & 2 != 0));
+            assert!(levels.has_undef_param(&store, i, &[b]) == (used & 1 != 0));
+            assert!(!levels.has_undef_param(&store, i, &[a, b]));
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn zero_and_positive_are_different_questions() {
+        let (mut store, a, b) = two_names();
+        let Ok(u) = store.level_param(a) else { panic!() };
+        let Ok(v) = store.level_param(b) else { panic!() };
+        let Ok(one) = store.level_succ(0) else { panic!() };
+        let Ok(erased) = store.level_max(true, u, 0) else { panic!() };
+        let Ok(both) = store.level_max(false, erased, v) else { panic!() };
+        let Ok(unknown) = store.level_max(true, one, v) else { panic!() };
+        let Ok(pos) = store.level_max(false, one, v) else { panic!() };
+        let Ok(always) = store.level_max(true, u, pos) else { panic!() };
+        let Ok(mut levels) = Levels::new(&store) else { panic!() };
+        // An unreduced imax u 0 still mentions u and isn't the object zero.
+        assert!(!levels.is_zero(erased) && levels.normalizes_to_zero(&store, erased));
+        assert!(levels.has_undef_param(&store, erased, &[]) && !levels.has_undef_param(&store, erased, &[a]));
+        assert!(levels.has_undef_param(&store, both, &[b]) && levels.has_undef_param(&store, both, &[a]));
+        assert!(!levels.has_undef_param(&store, both, &[b, a]));
+        assert!(!levels.normalizes_to_zero(&store, unknown) && levels.is_not_zero(unknown) == Ok(false));
+        assert!(levels.is_not_zero(always) == Ok(true) && levels.is_not_zero(pos) == Ok(true));
+        let Ok(made) = levels.max(&store, u, erased) else { panic!() };
+        assert!(!levels.normalizes_to_zero(&store, made) && levels.is_not_zero(made) == Ok(false));
+        levels.reset();
+        let Ok(again) = levels.succ(erased) else { panic!() };
+        assert!(levels.is_not_zero(again) == Ok(true) && !levels.normalizes_to_zero(&store, again));
+    }
+
+    #[test]
+    fn the_shape_of_a_level_takes_one_pass() {
+        let (mut store, a, _) = two_names();
+        let Ok(u) = store.level_param(a) else { panic!() };
+        let mut level = u;
+        let mut k = 0;
+        while k < 8192 {
+            let Ok(next) = store.level_max(false, level, 0) else { panic!() };
+            level = next;
+            k += 1;
+        }
+        let Ok(levels) = Levels::new(&store) else { panic!() };
+        assert!(levels.is_not_zero(level) == Ok(false));
+        assert!(!levels.normalizes_to_zero(&store, level));
+        assert!(!levels.has_undef_param(&store, level, &[a]));
+        assert!(levels.has_undef_param(&store, level, &[]));
+    }
+
+    #[test]
+    fn a_shared_universe_is_checked_as_a_graph() {
+        let (mut store, a, _) = two_names();
+        let Ok(u) = store.level_param(a) else { panic!() };
+        let Ok(first) = store.level_max(true, u, 0) else { panic!() };
+        let mut x = first;
+        let mut y = 0;
+        let mut k = 0;
+        while k < 128 {
+            let Ok(next) = store.level_max(false, x, y) else { panic!() };
+            y = x;
+            x = next;
+            k += 1;
+        }
+        let Ok(levels) = Levels::new(&store) else { panic!() };
+        assert!(levels.normalizes_to_zero(&store, x) && levels.is_not_zero(x) == Ok(false));
+        assert!(!levels.has_undef_param(&store, x, &[a]));
+        assert!(levels.has_undef_param(&store, x, &[]));
+        assert!(levels.show(&store, x).len() < 4096);
     }
 
     #[test]

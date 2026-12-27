@@ -1424,6 +1424,30 @@ the whole file and keep their types and normal forms with them, 10.7 GB. It take
 EPYC 9R14, half an instruction a cycle. So its way saves instructions and not time, as every larger table
 did here.
 
+**Shared universe levels, 2026-12-27.** A chain of 8,192 maxima used to
+exhaust a depth allowance just asking whether the level was positive.
+A graph of 128 shared levels can expand to a tree too large to traverse.
+Two bits of each class now answer whether a level always represents zero
+or is always positive. Both may be false. Checking for an unbound parameter
+still visits both operands of an `imax`, even when the second is zero.
+It walks the graph with a stack and starts marking classes after 16 steps.
+The trace prints at most 128 nodes. Instantiation and normalization keep
+their own depth limits.
+
+The old code failed the long chain test. The new code passed it, the shared
+graph, and a direct comparison with the syntax on 1,200 level records. All
+62 unit tests passed. With the profile of `6957560`, the binary
+`fe7800155d57` agreed with both Leans on the 114 cases and with Lean on
+15 nested inductive cases in 120 runs. On the Arena's 505 cases there were
+the four known declines and no wrong answers. Mathlib 4.37 passed under
+the 20 GB guard with 16 workers (75.14 s, 12,854,012 KiB peak).
+
+On the 820,355 declarations of `mathlib` in the bench container, eight
+workers and six interleaved runs per build, the minimum and median were
+7.87 and 8.23 s for `6957560`, 7.94 and 8.28 s here. Peak memory was
+4.65 GiB for both. I see no speed gain on this file. The change addresses
+the cost of a repeated question on a shared level.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is
