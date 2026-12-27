@@ -14,8 +14,9 @@ Rattle.
 
 - A rat workspace: `term/` (`orleans_term`, the frozen store), `nat/` (`orleans_nat`, big
   numbers; proved: keep `rat prove -p orleans_nat` passing), `export/`
-  (`orleans_export`, the lean4export reader) and `cli/` (`orleans`, the
-  program). The kernel will be `kernel/`.
+  (`orleans_export`, the lean4export reader; `usual.rt` for the lines that nearly all of a file
+  is, `copies.rt` for first copies), `kernel/` (`orleans_kernel`: K0 in `check.rt`, K2 in `k2.rt`
+  and `heap.rt`, the plan in `replay.rt`) and `cli/` (`orleans`, the program).
 - References, all under `~/src/lean`: `slean` (upstream `vjeux/slean`, its
   kernel in `engines/slean-kernel`), `slean-arena` (the same repository's branch
   `wip/lean-4.38.0-rc2`, which is what the Arena runs: another kernel, by evaluation), `gruszka` (`jasisz/gruszka`), `lean4`
@@ -83,6 +84,17 @@ Run it on `/work/exports/Mathlib.ndjson` (16 threads, about two minutes, 12 GB) 
 tests: on 2026-12-26 a wrong `casesOn` step passed every test and rejected Mathlib. Run it as
 `/work/bin/guarded.sh 20 /work/bin/orleans check …`: a rule tried the same day took Mathlib to 59 GB
 and the VM killed it.
+
+## Before trusting a check
+
+- See it fail once: give it a file or a build that is wrong. `echo "$(basename $f) exit $?"`
+  prints the exit code of `basename`; take `c=$?` first.
+- Read the whole output, not its end.
+- `tools/cases.sh check` has the 114 cases with both Leans' verdicts;
+  `tools/mutate-kernel.py` breaks a record of a file, `tools/mutate-order.py` moves declarations
+  and makes them circular. Both ask Lean about what Orleans accepts.
+- K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the
+  keys that 3.2 adds. To have both kernels on one, write it as 3.2 first.
 
 ## Measuring
 

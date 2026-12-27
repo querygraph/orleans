@@ -15,7 +15,8 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
 ## How it works
 
 - The export is read by several threads into one flat store of terms, which is
-  then frozen and read by every worker without locks.
+  then frozen and read by every worker without locks. Terms that differ only in which
+  loose variables they read share one representative, under which K2 keeps their values.
 - There are two kernels. For a file of Lean 4.38 each definition and theorem goes to
   **K2** first (`kernel/src/k2.rt`), which works on values: every term is evaluated to
   a node that is stored once, and a thread keeps its values from one declaration to
@@ -24,7 +25,10 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
   (`src/kernel` of Lean 4), function by function, working by substitution on terms.
   `PORTS.md` says which file each module follows. K0 starts each declaration from an
   empty state, checks inductive types and axioms, and is alone in rejecting. Of
-  Mathlib's 812,805 definitions and theorems it is left with about 700.
+  Mathlib's 812,805 definitions and theorems it is left with about 900.
+- Lean refuses some numerals only because they are too large for it. Orleans's limit isn't
+  exactly Lean's, so it accepts a few true equations between very large numbers that Lean
+  refuses.
 - `ORLEANS_K0=1` leaves everything to K0, as for files of Lean 4.37.
 - Declarations are checked in parallel. The number of threads can change which of the two
   kernels accepts a declaration.

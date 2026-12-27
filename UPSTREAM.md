@@ -90,3 +90,19 @@ What worked without help: products of two 32-bit values in 64 bits, `x >> 32` an
 bounds, `x % d < d`, and every goal of eighteen functions once each loop had its invariant.
 The default tactic proved the whole package in 8 s.
 
+## Rattle: vector and bit instructions that nothing reaches (2026-12-26)
+
+The compiler's own representation has these, and no intrinsic, library function or optimizer rule
+leads to them:
+
+- `BitExtract` and `BitDeposit`, for which selection has `PEXT` and `PDEP`. Orleans packs the
+  variables of a term by a table of 64 KB in place of one `PEXT`.
+- `pmaddubsw` and `pmaddwd`. They come only from some loops that are vectorized. Each step from
+  digits to a number is one instruction with them and two without.
+- `vpcompressd` and `crc32` don't exist in it at all. lojok gathers the values that a term reads
+  with the first and hashes with the second.
+
+An `asm fn` could stand in for each, but it is never inlined, so the call costs more than it saves.
+
+Seen in the same work: 64-bit constants are loaded again with `movabs` at each use inside a loop,
+although registers are free; `blsr` isn't used for `x & (x - 1)`.

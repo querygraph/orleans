@@ -12,6 +12,8 @@ Orleans differs on purpose, the difference is in the last column.
 | `export/src/scan.rt` | `engines/slean-olean/src/ndjson/json.rs`, `fast.rs` | Susz (`susz pack`, a separate crate) | slean 9e2e6eb1e955 | Reads in place and never leaves a line; no general JSON value |
 | `export/src/record.rt` | `engines/slean-olean/src/ndjson/parse.rs` | Susz | slean 9e2e6eb1e955 | Decoding touches no store, so batches decode on any thread |
 | `export/src/read.rt` | `engines/slean-olean/src/ndjson/read.rs`, `ports/slean-leanexport/src/parse.rs` | Susz | slean 9e2e6eb1e955 | Resolves in file order on one thread (slean places terms from its parsers); declines ids that are not places (slean maps them on a slow path); a repeated name is declined |
+| `export/src/usual.rt`, `ahead.rt` | | | | The usual lines to the byte, and whole chunks on all threads. Anything unexpected starts `read.rt` again, which alone refuses a file |
+| `export/src/copies.rt` | | | | First copies of terms. The idea is from lojok's shapes and Diesis, read about and not copied |
 | `term/src/*.rt` | `engines/slean-term/src/{node,store,decl,ids}.rs` | `src/` term tables, `docs/architecture.md` | slean 9e2e6eb1e955, gruszka 8600997709f9 | Five words a term as in LeanOx's `Store` (slean has 16 bytes and cold fields beside); small `Nat` literals inline; no hash index |
 | `kernel/src/check.rt` (K0) | `engines/slean-kernel/src/tc.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | Lean v4.37.0 and v4.38.0-rc2 `src/kernel/type_checker.cpp` | Follows Lean's file function by function, substitution and all; the numeral size policy is `nat_bytes` and `check_nat_size` |
 | `kernel/src/inductive.rt` | `engines/slean-kernel/src/inductive*.rs` | `src/kernel/` | Lean `src/kernel/inductive.cpp`, `quot.cpp` | The quotient's comparison with the kernel's four is here for both Leans |
@@ -39,7 +41,8 @@ LeanOx's evaluator (`~/src/leanox/FASTER.md`); its checks will follow Lean's
 file line by line either. What each idea is from: checking values and not terms, and a function
 down the type it has to have, AITP; whether something can be a proof read off its head's declared
 type, lojok, slean and AITP; two functions compared down their binders in two frames, slean; a
-session of 2^16 values kept across declarations, LeanOx and slean's 4.38 branch; declarations in
-the file's order and in runs, slean and AITP. Its rules are those of Lean 4.38's
+session of 2^17 values kept across declarations, LeanOx and slean's 4.38 branch; declarations in
+the file's order and in runs, slean and AITP; evaluations kept under a term's first copy, lojok
+and Diesis. Its rules are those of Lean 4.38's
 `type_checker.cpp` and `inductive.h`, or it gives up.
 

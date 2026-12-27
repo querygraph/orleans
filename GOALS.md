@@ -1272,11 +1272,73 @@ on 505 Arena tests. Init, Std, Lean 4.38, Mathlib and Reachability were
 accepted. These changes are separate from the submission and from the
 experimental evaluator.
 
+**What the Arena measured, published 2026-12-26.** `9c418c8` (version
+2026-12-26.3): `mathlib` in 10.71 s where the entry before took 60.7 s, 66.2 s
+of processor time, 568.5 G instructions (5,470 G before), 4.0 GB. By time that
+is second of 30. The ranking goes by wrong verdicts and then by instructions on
+`mathlib`, not by time, and there it is 16th of 35. 500 of 502 tests as
+expected, 2 declined, none wrong. slean: 10.80 s and 325.8 G; AITP 8.50 s and
+237.6 G; BLean 11.06 s and 467.8 G; LeanOx 21.63 s and 1,050.7 G.
+
+**First copies, 2026-12-26.** All of `mathlib` on 8 threads takes 272.4 G
+instructions by our counter, which reads 1.04 times the Arena's; `9c418c8`
+takes 589.8 G. In the order of what they saved:
+
+- *A term's first copy.* `Node.copy` names one representative of all terms that
+  are one term once each loose variable is known by its place among those the
+  term reads. The reader finds it on all threads (`export/src/copies.rt`), and
+  K2 keeps an evaluation under the first copy and the values of what it reads,
+  not under the term and its frame.
+- *The file's order.* If every constant of a file is there before it is used,
+  only what Lean 4.38 replays first is walked in Lean's order, the rest in the
+  file's. If anything isn't accepted, the whole plan in Lean's order runs and
+  decides.
+- *The usual lines* (`export/src/usual.rt`): applications, functions and
+  function types as lean4export writes them, eight bytes at a time.
+- *K2 evaluates in fewer steps*, no longer asks how many parents a term has,
+  and holds 2^17 values a session, not 2^18.
+
+Its time isn't settled: every measurement of this build had other work beside
+it on the VM. The build before it took 16.6 s twice where `9c418c8` took 22.9 s
+and 22.2 s.
+
+*Two faults found on the way.* The first short plan, `751c0d9`, let a theorem
+be its own proof: with the file's order for a declaration's place, a constant
+counted as there when its own value was checked. It was on the branch
+`first-copies` for some hours, never on `main` and never in the Arena; `1f755d0`
+closes it. And a definition in terms of itself through another ran for ever,
+in the submitted build too, without a verdict; `24403ce` ends that in a
+rejection. `tests/review2` has both, and what makes a session go wrong: 15 new
+cases, 114 in all.
+
+*Checked on this build*: `rat test` 22 passed; the 505 tests with none wrong and
+the 4 declines that are known; the 114 cases as both Leans; 710 crafted files,
+none wrong; both kernels on every declaration of `init`, Lean 4.38 and
+`mathlib`, 1,037,438 accepted by K2 and none of them refused by K0; the reader
+on 75,183 damaged files, and in chunks of three sizes against the serial one;
+the first copies of eight large files against a slow way of finding them; 44
+thousand broken copies of small files, and 1.2 thousand with their declarations
+moved or made circular, where Lean 4.38 refuses nothing that Orleans takes;
+Mathlib by Lean 4.37's rules.
+On 11 of the broken copies Orleans ran past 40 s. Lean runs past a minute on 10
+of them. The other, from `good_m41_trap_s1r`, it refuses at once for a constant
+that isn't there, where K0 goes on without an end: open, and as old as K0.
+Not run: K2 on the large files of format 3.1 (`cedar`, `con-leche`,
+`reachability`, `navier-stokes-euler`). The entry checks those with K0 alone.
+
+*A check has to be seen to fail.* Two of these said nothing the first time.
+`echo "$(basename $f) exit $?"` prints the exit code of `basename`, so a file
+that proves itself would have shown the same 0 as one that is refused. And both
+kernels on the four files of format 3.1 ended at once in "declined" or
+"refused by the reader", under a heading that read like a result.
+
 ### Next
 
-1. **K2's steps**: first copies of functions as their names, by a table of shapes
-   (lojok had 16% and 7% fewer steps, Diesis 7.5% and 5%); arguments that decide
-   for inductive heads and huge pages, which Rattle's library can't ask for.
+1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our
+   counter is AITP's place. 42 G are the reader's, 12 G K0's on inductive types,
+   the rest K2's. Next: two numbers of a line read in one vector, a smaller table
+   of copies, evaluation with fewer reads; then arguments that decide for
+   inductive heads.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the

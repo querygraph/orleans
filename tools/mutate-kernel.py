@@ -11,6 +11,7 @@ so does a tenth of those that a kernel rejects. Printed, and kept in /tmp/mut, i
   LEAN-REJECTS   that Orleans accepts and Lean doesn't
   LEAN-ACCEPTS   that Orleans rejects and Lean doesn't (a changed `Nat.add` and the like is meant to be)
   CRASH          on which Orleans ends in any way but its own three exit codes
+  TIME           on which Orleans takes more than thirty seconds; ask Lean how long it needs
 
 and at the end how many there were of each kind; `refused` never got to a kernel. Runs in the bench
 container, a minute for about five thousand files on eight threads. One seed gives the same files.
@@ -110,8 +111,9 @@ def one(job):
             if p.returncode != code: kind = "LEAN-REJECTS" if code == 0 else "LEAN-ACCEPTS"; note = said + " <- " + m[1][:160] + " || " + lean
             else: kind += "+lean"
         if code not in (0, 1, 2): note = said + " <- " + m[1][:200]
-    except subprocess.TimeoutExpired:
-        kind = "time"; note = ""
+    except subprocess.TimeoutExpired as e:
+        # A run of Orleans without an end may be a fault, a long one of Lean's isn't.
+        kind, note = ("TIME", "Orleans ran out of time") if e.cmd[0] == BIN else ("lean-time", "")
     if note:
         os.makedirs("/tmp/mut", exist_ok=True); shutil.move(f, "/tmp/mut/%s-%d.ndjson" % (kind, seed))
     else: os.unlink(f)
