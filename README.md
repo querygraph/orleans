@@ -25,7 +25,7 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
   (`src/kernel` of Lean 4), function by function, working by substitution on terms.
   `PORTS.md` says which file each module follows. K0 starts each declaration from an
   empty state, checks inductive types and axioms, and is alone in rejecting. Of
-  Mathlib's 812,805 definitions and theorems it is left with about 900.
+  Mathlib's 812,805 definitions and theorems it is left with about 550.
 - Lean refuses some numerals only because they are too large for it. Orleans's limit isn't
   exactly Lean's, so it accepts a few true equations between very large numbers that Lean
   refuses.
@@ -34,6 +34,8 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
   what K0 doesn't.
 - Declarations are checked in parallel. The number of threads can change which of the two
   kernels accepts a declaration.
+- If a large file isn't in memory yet, a thread that waits for the next part gives K2 what is there
+  already. `ORLEANS_EARLY=0` turns that off.
 - Recursors must be those that Lean generates.
 - With `--lean=format`, the declarations that the kernel computes with natively
   (`Nat.add`, `String` and the like) must be those of Lean's own library, by a

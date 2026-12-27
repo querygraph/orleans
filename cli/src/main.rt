@@ -43,6 +43,9 @@ fn text(bytes: &[u8]) -> &str {
     }
 }
 
+/// `check` writes a line to stderr that says how long its parts took, for a file of so many bytes or more.
+const TOLD: u64 = 1 << 28;
+
 #[unconfined]
 /// A name as Lean writes it, for a message.
 fn name_of(store: &Store, id: u32) -> String {
@@ -359,7 +362,21 @@ fn main() {
                 early: &early,
                 tell: slow || kernels == Kernels::Both,
             };
+            let read = start.elapsed().as_millis() as u64;
             let answer = replay(&mut store, &run, threads);
+            if info.bytes >= TOLD {
+                // The Arena publishes this line, which is how we learn what its machine does.
+                eprintln!(
+                    "orleans: {} MB, {} threads: read in {} ms (a look at the disk {} us, the last chunk after {} ms, {} declarations accepted meanwhile), checked at {} ms",
+                    info.bytes / 1000000,
+                    threads,
+                    read,
+                    info.probe_nanos / 1000,
+                    info.fetch_nanos / 1000000,
+                    early.len(),
+                    start.elapsed().as_millis() as u64
+                );
+            }
             if let Ok(answer) = answer {
                 if answer.disputed != 0 {
                     println!("the kernels differ: K2 accepted {} declarations that K0 doesn't", answer.disputed);

@@ -63,21 +63,101 @@ fn verdicts_are_leans() {
     }
 }
 
-/// The same if K2 begins while the file is read, by small pieces, and is offered all of it.
+/// How many declarations K2 accepts while the text is read as a file, in chunks of so many bytes, and the
+/// verdict on it. K2 is offered every declaration.
+#[unconfined]
+fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> (usize, Option<bool>) {
+    assert!(fs::write(path, text.as_bytes()).is_ok());
+    let early = Early::new(When::ToTheEnd, NAT_MAX_SIZE, false);
+    let Ok((mut store, info)) = read_file_by(path, threads, 0, chunk, &early) else { panic!("the reader refuses it") };
+    assert!(info.lean_4_38);
+    let early = early.accepted();
+    let answer = verdict_of(&mut store, Kernels::K2First, threads, &early);
+    (early.len(), answer)
+}
+
+/// The same if K2 begins while the file is read, by small pieces.
 #[test]
 fn an_early_start_changes_no_verdict() {
-    let path = "orleans-early.ndjson";
     let mut accepted = 0;
     for (name, text) in CASES {
-        assert!(fs::write(path, text.as_bytes()).is_ok());
-        for bytes in [300, 4000] {
-            let early = Early::new(When::ToTheEnd, NAT_MAX_SIZE, false);
-            let Ok((mut store, info)) = read_file_by(path, 2, 0, bytes, &early) else { panic!("the reader refuses it") };
-            assert!(info.lean_4_38);
-            let early = early.accepted();
-            accepted += early.len();
-            assert!(verdict_of(&mut store, Kernels::K2First, 2, &early) == Some(name.starts_with("good_")), "{}, chunks of {}", name, bytes);
+        for chunk in [300, 4000] {
+            let (early, answer) = verdict_after_early("orleans-early.ndjson", text, chunk, 2);
+            accepted += early;
+            assert!(answer == Some(name.starts_with("good_")), "{}, chunks of {}", name, chunk);
         }
     }
     assert!(accepted > 4, "{} accepted", accepted);
+}
+
+/// `count` definitions `d k : A := d (k - 1)`, the first of them `a`, and with each a theorem `t k : P (d k)` that a
+/// theorem before it proves. Only the theorem `wrong` says `P b` instead, and nothing after it needs it.
+fn a_chain(count: usize, wrong: usize) -> String {
+    let mut text = String::new();
+    text.push_str(
+        r#"{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"f0762daa887268d43a6198ba4c4eed7f8e3ad59b","version":"4.38.0-rc2"}}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"in":1,"str":{"pre":0,"str":"A"}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":1}}
+{"const":{"name":1,"us":[]},"ie":2}
+{"in":2,"str":{"pre":0,"str":"b"}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":2}}
+{"const":{"name":2,"us":[]},"ie":3}
+{"in":3,"str":{"pre":0,"str":"P"}}
+{"forallE":{"binderInfo":"default","body":0,"name":3,"type":2},"ie":4}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":4}}
+{"const":{"name":3,"us":[]},"ie":5}
+{"app":{"arg":3,"fn":5},"ie":6}
+{"in":4,"str":{"pre":0,"str":"a"}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":2}}
+{"const":{"name":4,"us":[]},"ie":7}
+{"app":{"arg":7,"fn":5},"ie":8}
+{"in":5,"str":{"pre":0,"str":"p"}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":8}}
+{"const":{"name":5,"us":[]},"ie":9}
+"#,
+    );
+    // The terms of the last definition and of the last theorem that says so of it.
+    let mut d = 7;
+    let mut t = 9;
+    for k in 0..count {
+        let (name, term) = (6 + 2 * k, 10 + 3 * k);
+        text.push_str(&format!("{{\"in\":{},\"str\":{{\"pre\":0,\"str\":\"d{}\"}}}}\n", name, k));
+        text.push_str(&format!(
+            "{{\"def\":{{\"all\":[{}],\"hints\":{{\"regular\":{}}},\"levelParams\":[],\"name\":{},\"safety\":\"safe\",\"type\":2,\"value\":{}}}}}\n",
+            name, k + 1, name, d
+        ));
+        text.push_str(&format!("{{\"const\":{{\"name\":{},\"us\":[]}},\"ie\":{}}}\n", name, term));
+        text.push_str(&format!("{{\"app\":{{\"arg\":{},\"fn\":5}},\"ie\":{}}}\n", term, term + 1));
+        text.push_str(&format!("{{\"in\":{},\"str\":{{\"pre\":0,\"str\":\"t{}\"}}}}\n", name + 1, k));
+        let says = if k == wrong { 6 } else { term + 1 };
+        text.push_str(&format!(
+            "{{\"thm\":{{\"all\":[{}],\"levelParams\":[],\"name\":{},\"type\":{},\"value\":{}}}}}\n",
+            name + 1, name + 1, says, t
+        ));
+        text.push_str(&format!("{{\"const\":{{\"name\":{},\"us\":[]}},\"ie\":{}}}\n", name + 1, term + 2));
+        d = term;
+        if k != wrong {
+            t = term + 2;
+        }
+    }
+    text
+}
+
+/// In a longer file K2 has nearly all of it before the last line is read, and one wrong theorem is still seen.
+#[test]
+fn an_early_start_sees_the_one_wrong_theorem() {
+    const COUNT: usize = 1000;
+    for wrong in [COUNT, 0, 1, COUNT / 2, COUNT - 1] {
+        let text = a_chain(COUNT, wrong);
+        for (chunk, threads) in [(2000, 1), (2000, 4), (40_000, 3)] {
+            let (early, answer) = verdict_after_early("orleans-chain.ndjson", &text, chunk, threads);
+            assert!(answer == Some(wrong == COUNT), "{} wrong, chunks of {}, {} threads", wrong, chunk, threads);
+            let right = 2 * COUNT - (wrong != COUNT) as usize;
+            assert!(early + 1 >= right && early <= right, "{} of {} accepted early", early, right);
+        }
+        assert!(verdict(&text, Kernels::K0, 2) == Some(wrong == COUNT), "K0, {} wrong", wrong);
+    }
 }

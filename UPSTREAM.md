@@ -162,3 +162,9 @@ SIGILL. Neither says which it was: exit code 133 is the stack, 132 the panic.
 - `Simd::from_array` of four words loaded from four places is no better than four plain loads.
 - An `asm fn` runs its reference body, not its machine code, in a build without proofs, so its speed
   can't be tried before it is proved.
+
+## Rattle: a file that comes from a disk (2026-12-27)
+
+Orleans reads a file of 6.7 GB that the Arena's machine doesn't have in memory yet. Three things would have helped, and the library has none of
+them: `posix_fadvise` or `readahead`, to ask for a part before it is needed (Orleans has threads that do nothing but read instead, `export/src/ahead.rt`);
+`O_DIRECT`, which `OpenOptions::custom_flags` refuses (`library/third_party/rust/std/src/fs/options.rt:139`); and a priority for a thread.

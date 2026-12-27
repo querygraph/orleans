@@ -37,6 +37,10 @@ pub struct Info {
     pub bytes: u64,
     pub decode_nanos: u64,
     pub resolve_nanos: u64,
+    /// How long the look took that says whether the file comes from a disk, and when its last chunk had
+    /// come if threads of their own have read it. 0 if there was no such thing.
+    pub probe_nanos: u64,
+    pub fetch_nanos: u64,
 }
 
 impl Info {
@@ -360,7 +364,7 @@ fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
 
 impl Reading {
     fn new(threads: usize, target: u32) -> Reading {
-        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0 };
+        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0 };
         let mut batches: Vec<Batch> = Vec::new();
         batches.push(Batch::new());
         while batches.len() < threads {

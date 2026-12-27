@@ -41,7 +41,7 @@ use orleans_term::{Beside, Deep, Growing, Pages, Sets, Sizes, Store, When};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ const PAGE: usize = 4096 / 24;
 const WAIT: Duration = Duration::from_micros(100);
 /// For each thread, how many others read the file from the disk, and how many chunks may have come
 /// that aren't decoded yet.
-const READS: usize = 2;
+const READS: usize = 1;
 const SLOTS: usize = 4;
 /// Pieces of the file that are read to see whether it is in memory, and the nanoseconds that they
 /// may take all together then: that is 2 GB a second.
@@ -716,6 +716,9 @@ struct Course<'a> {
     /// `asked` is the one that is read next.
     slots: Vec<Slot>,
     asked: AtomicUsize,
+    /// When all this began, and how many nanoseconds later the last chunk had come.
+    since: Instant,
+    fetched: AtomicU64,
     /// How many chunks the shelf has taken: the one with this number has its turn.
     taken: AtomicUsize,
     /// Of each chunk, whether every row of it is filled in.
@@ -868,6 +871,9 @@ impl Course<'_> {
                 slot.failed.store(true, Ordering::Relaxed);
             }
             slot.turn.fetch_add(1, Ordering::Release);
+            if at + 1 >= self.done.len() {
+                self.fetched.store(nanos(self.since), Ordering::Relaxed);
+            }
         }
     }
 
@@ -1000,19 +1006,19 @@ fn count(file: &File, size: u64) -> usize {
     }
 }
 
-/// Whether the system has to read the file from a disk, by how long it takes for some pieces of it.
+/// How long some pieces of the file take: more than `SOON` if the system has to get them from a disk.
 #[unconfined]
-fn is_far(file: &File, size: u64) -> bool {
+fn probe(file: &File, size: u64) -> u64 {
     let mut piece: Vec<u8> = Vec::zeroed(PROBE);
     let since = Instant::now();
     let mut k = 0;
     while k < PROBES {
         k += 1;
         if file.read_exact_at(&mut piece, size / (PROBES + 1) * k).is_err() {
-            return false;
+            return 0;
         }
     }
-    nanos(since) > SOON
+    nanos(since)
 }
 
 fn nanos(since: Instant) -> u64 {
@@ -1052,7 +1058,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let since = Instant::now();
     let mut shelf = Shelf {
         store,
-        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0 },
+        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0 },
         nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
@@ -1069,7 +1075,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         done.push(AtomicBool::new(false));
     }
     let when = beside.when(size, strict);
-    let aside = when != When::Never && (when != When::Waiting || is_far(file, size));
+    let probed = if when == When::Waiting { probe(file, size) } else { 0 };
+    let aside = when != When::Never && (when != When::Waiting || probed > SOON);
     let mut slots = Vec::new();
     while aside && slots.len() < SLOTS * threads {
         slots.push(Slot { turn: AtomicUsize::new(0), piece: Mutex::new(Piece::new()), failed: AtomicBool::new(false) });
@@ -1090,6 +1097,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         done,
         failed: AtomicBool::new(false),
         shelf: Mutex::new(shelf),
+        since,
+        fetched: AtomicU64::new(0),
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
@@ -1114,9 +1123,11 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
             handle.join();
         }
     });
-    let Course { shelf, failed, .. } = course;
+    let Course { shelf, failed, fetched, .. } = course;
     let Shelf { mut store, mut info, mut nodes, rows, names: _, ends: _ } = shelf.into_inner();
     info.decode_nanos = nanos(since);
+    info.probe_nanos = probed;
+    info.fetch_nanos = fetched.into_inner();
     if failed.load(Ordering::Relaxed) {
         return None;
     }

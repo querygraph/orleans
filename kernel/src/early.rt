@@ -1,9 +1,9 @@
 //! K2 at work while the file is still being read.
 //!
-//! If the system has to get the file from a disk, the threads that read it wait for that most of the
-//! time: 21 of 67 seconds on the Arena's machine for Mathlib. Whenever nothing has come that a thread
-//! could fill in, it gives K2 the definitions and theorems that are there with all that they are
-//! made of, in the file's order. The short plan (`replay::plan`) leaves out what K2 accepts so.
+//! If the system has to get the file from a disk, the threads that read it wait for that: a third of
+//! the time on the Arena's machine for Mathlib. Whenever nothing has come that a thread could fill
+//! in, it gives K2 the definitions and theorems that are there with all that they are made of, in
+//! the file's order. The short plan (`replay::plan`) leaves out what K2 accepts so.
 //!
 //! **Why that is right.** K2 accepts a declaration by itself and by those before it, and gives it up if
 //! it meets any other: whether more of the file is there makes no difference. The places that it goes
@@ -21,8 +21,8 @@ use std::mem;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// How many declarations a thread takes at a time.
-const RUN: usize = 512;
+/// How many declarations a thread takes at a time: about what K2 checks in a session.
+const RUN: usize = 2048;
 /// A smaller file is read before the threads have made K2's tables.
 const WORTH: u64 = 1 << 28;
 /// The steps for a declaration, and the most rows that it may have in the file. What takes longer is for the
@@ -194,8 +194,7 @@ impl Hand {
         if let Some(k2) = &mut self.k2 {
             return k2.extend(store, known).is_ok();
         }
-        let Ok(mut levels) = Levels::new(store) else { return false };
-        levels.complete = true;
+        let Ok(levels) = Levels::new(store) else { return false };
         let mut k2 = K2::new(store, levels, known);
         k2.nat_max = nat_max;
         k2.sound = true;

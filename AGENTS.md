@@ -110,6 +110,9 @@ and the VM killed it.
   a file from another Lean than the default's is declined in 5 ms, which says nothing.
 - `tools/lojok.sh check BINARY` runs lojok's 3,336 test files (odd JSON, numbers at Lean's limits, blocks without
   recursors) and asks Lean about each new difference; `tests/lojok/known.tsv` has the known ones.
+- What K2 accepts while the file is read (`kernel/src/early.rt`) concerns only large files that come from a disk. `tools/early-all.sh` runs
+  Orleans so on any file: give it as the binary to `tools/arena-expected.sh`, `tools/cases.sh`, `tools/lojok.sh` and the mutators.
+- A file in memory says nothing about the time in the Arena, where it comes from a disk (DESIGN.md 18).
 - Don't edit a shell script while it runs: bash reads on from where it was.
 - K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the
   keys that 3.2 adds. To have both kernels on one, write it as 3.2 first.
