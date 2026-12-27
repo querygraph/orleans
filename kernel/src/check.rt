@@ -368,22 +368,26 @@ fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &Ato
 /// literals and, if `parents`, which have more than one parent; and gives it one for its terms'
 /// hashes. K0 keeps what it finds of a term with one parent for no other; without the count,
 /// which is a walk through all of memory, it keeps everything.
-pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
+///
+/// `beside` is something else that is to be done with the store. If parents aren't counted, this
+/// thread does it while the others work.
+pub fn prepare<T, F: FnOnce(&Store) -> T>(store: &mut Store, threads: usize, parents: bool, beside: F) -> T {
     let n = store.nodes.len();
     store.hashes = Pages::zeros(n);
     let threads = if n / STEP + 1 < threads { n / STEP + 1 } else { threads };
     let next = AtomicUsize::new(0);
     if !parents && store.bigs_known {
         let (store, next): (&Store, &AtomicUsize) = (store, &next);
-        thread::scope(|scope| {
+        return thread::scope(|scope| {
             let mut k = 1;
             while k < threads {
                 scope.spawn(move || own_pages(store, &[], next));
                 k += 1;
             }
+            let out = beside(store);
             own_pages(store, &[], next);
+            out
         });
-        return;
     }
     let parents: Vec<Parents> = Vec::zeroed(n);
     let pages = Barrier::new(threads);
@@ -417,6 +421,7 @@ pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
     store.shared = parents;
     store.bigs = bigs;
     store.bigs_known = true;
+    beside(store)
 }
 
 /// A name as Lean writes it, for a message.
@@ -453,27 +458,12 @@ pub fn name_text(store: &Store, id: u32) -> String {
 
 /// The id of a name made of these strings, or `NONE` if the store has no such name.
 pub fn find_name(store: &Store, parts: &[&[u8]]) -> u32 {
-    let mut pre = 0u32;
-    let mut p = 0;
-    while p < parts.len() {
-        let mut found = NONE;
-        let mut k = 1;
-        while k < store.names.nodes.len() {
-            let node = store.names.nodes[k];
-            if node.pre == pre && !node.is_number() {
-                let (start, end) = node.text();
-                if store.text[start..end] == *parts[p] {
-                    found = k as u32;
-                    break;
-                }
-            }
-            k += 1;
-        }
-        if found == NONE {
+    let mut pre = 0;
+    for part in parts.iter() {
+        pre = store.names.find_text(&store.text, pre, part);
+        if pre == 0 {
             return NONE;
         }
-        pre = found;
-        p += 1;
     }
     pre
 }

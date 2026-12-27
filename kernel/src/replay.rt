@@ -16,8 +16,9 @@
 //! An inductive block that `inductive` can't check yet (a nested one) is taken as the file has
 //! it, and a file that has one among what is replayed is declined.
 
-use crate::check::{Checker, Env, Known, NEVER, known, name_text, prepare, reject};
+use crate::check::{Checker, Env, Known, NEVER, find_name, known, name_text, prepare, reject};
 use std::time::Instant;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use crate::level::Stop;
@@ -798,30 +799,10 @@ fn stored(store: &Store, d: usize, kind: DeclKind) -> bool {
     store.decls[d].kind == kind && store.decls[d].flags & UNSAFE == 0
 }
 
+/// The declaration of the name that is made of these strings, plus one, or 0.
 fn find_decl(store: &Store, parts: &[&[u8]]) -> u32 {
-    let mut pre = 0u32;
-    let mut p = 0;
-    while p < parts.len() {
-        let mut found = 0u32;
-        let mut k = 1;
-        while k < store.names.nodes.len() {
-            let node = store.names.nodes[k];
-            if node.pre == pre && !node.is_number() {
-                let (start, end) = node.text();
-                if store.text[start..end] == *parts[p] {
-                    found = k as u32;
-                    break;
-                }
-            }
-            k += 1;
-        }
-        if found == 0 {
-            return 0;
-        }
-        pre = found;
-        p += 1;
-    }
-    store.decl_of[pre as usize]
+    let name = find_name(store, parts);
+    if (name as usize) < store.decl_of.len() { store.decl_of[name as usize] } else { 0 }
 }
 
 /// The order of the replay: the first declaration of each record in it, and where each
@@ -829,11 +810,15 @@ fn find_decl(store: &Store, parts: &[&[u8]]) -> u32 {
 #[derive(Drop)]
 pub struct Plan {
     pub units: Vec<u32>,
-    /// The places in the order to check them: the `HEAVY` largest records first, the largest
-    /// first, so that the longest check starts at once; then the rest as the replay has them.
-    pub order: Vec<u32>,
-    /// How many of `order` are the heavy ones, taken one at a time.
-    pub heavy: usize,
+    /// The places of the `HEAVY` largest records, the largest first, so that the longest check
+    /// starts at once. They are taken one at a time.
+    pub heavy: Vec<u32>,
+    /// For each record of `units`, whether it is one of those.
+    is_heavy: Vec<u8>,
+    /// The places of the others in the order to check them, once `order_light` has made it: the
+    /// threads have begun with the heavy ones by then.
+    light: OnceLock<Vec<u32>>,
+    by_namespace: bool,
     pub env: Env,
     /// A constructor or a recursor that the replay postpones and that no block declares:
     /// `checkPostponedConstructors` or `checkPostponedRecursors` fails on it at the end.
@@ -855,6 +840,54 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The order of the records that aren't heavy: the replay's, or if `by_namespace` those of a
+    /// namespace one after another, so that K2 finds in one what it found in its neighbours.
+    /// Either is only a schedule: a record's place in the replay says what it may name.
+    fn order_light(&self, store: &Store) -> Vec<u32> {
+        let mut order: Vec<u32> = Vec::with_capacity(self.units.len() - self.heavy.len());
+        let mut k = 0;
+        while k < self.units.len() {
+            if self.is_heavy[k] == 0 {
+                order.push(k as u32);
+            }
+            k += 1;
+        }
+        if !self.by_namespace {
+            return order;
+        }
+        // The names in preorder. A name's prefix has a lower id. So the records at and below each
+        // name are counted from the last name to the first, and then each takes its part from the
+        // end of its prefix's, from the first to the last.
+        let names = store.names.nodes.len();
+        let name_of = |k: u32| store.decls[self.units[k as usize] as usize].name as usize;
+        let mut count: Vec<u32> = Vec::zeroed(names);
+        for &k in order.iter() {
+            count[name_of(k)] += 1;
+        }
+        let mut id = names;
+        while id > 1 {
+            id -= 1;
+            let size = count[id];
+            count[store.names.nodes[id].pre as usize] += size;
+        }
+        let mut end: Vec<u32> = Vec::zeroed(names);
+        end[0] = order.len() as u32;
+        id = 1;
+        while id < names {
+            let pre = store.names.nodes[id].pre as usize;
+            end[id] = end[pre];
+            end[pre] -= count[id];
+            id += 1;
+        }
+        let mut sorted: Vec<u32> = Vec::zeroed(order.len());
+        for &k in order.iter().rev() {
+            let name = name_of(k);
+            end[name] -= 1;
+            sorted[end[name] as usize] = k;
+        }
+        sorted
+    }
+
     /// Whether every constant that the declaration `d` names is before its place in the replay,
     /// or in no place, where K2 never has a value of it. Then whatever is reached from it
     /// through bodies and types is before it too, or a record before it fails; so K2 may keep
@@ -875,6 +908,74 @@ fn all_before(env: &Env, set: &[u32], place: usize) -> bool {
         }
     }
     true
+}
+
+
+/// What some declarations in a row say by themselves.
+#[derive(Drop)]
+struct Glance {
+    /// The declarations named `I.rec` for an inductive type `I`: its number plus one, and theirs.
+    recs: Vec<u32>,
+    /// Those named `I.rec_n`: the number of `I`, `n`, and theirs.
+    aux: Vec<u32>,
+    /// How many terms each has that none before it has.
+    own: Vec<u32>,
+}
+
+/// `todo` says which are replayed.
+fn glance(store: &Store, todo: &[u8], from: usize, to: usize) -> Glance {
+    let mut out = Glance { recs: Vec::new(), aux: Vec::new(), own: Vec::with_capacity(to - from) };
+    let mut low = low_of(store, from);
+    let mut d = from;
+    while d < to {
+        let end = past(store, d, low);
+        out.own.push((end - low) as u32);
+        low = end;
+        let node = store.names.nodes[store.decls[d].name as usize];
+        let owner = store.decl_of[node.pre as usize];
+        if todo[d] == 1 && !node.is_number() && owner != 0 && store.decls[(owner - 1) as usize].kind == DeclKind::Induct {
+            let (start, end) = node.text();
+            let text = &store.text[start..end];
+            if *text == *b"rec" {
+                out.recs.push(owner);
+                out.recs.push(d as u32);
+            } else if text.len() > 4 && text.len() < 14 && text[..4] == *b"rec_" && text[4] != b'0' {
+                let mut number = 0u32;
+                let mut k = 4;
+                while k < text.len() && text[k] >= b'0' && text[k] <= b'9' {
+                    number = number * 10 + (text[k] - b'0') as u32;
+                    k += 1;
+                }
+                if k == text.len() {
+                    out.aux.push(owner - 1);
+                    out.aux.push(number);
+                    out.aux.push(d as u32);
+                }
+            }
+        }
+        d += 1;
+    }
+    out
+}
+
+/// All declarations', in order.
+fn glances(store: &Store, todo: &[u8], threads: usize) -> Vec<Glance> {
+    let n = store.decls.len();
+    let share = if n / threads < 4096 { 4096 } else { n / threads + 1 };
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut from = 0;
+        while from < n {
+            let to = if n - from > share { from + share } else { n };
+            handles.push(scope.spawn(move || glance(store, todo, from, to)));
+            from = to;
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            all.push(handle.join());
+        }
+        all
+    })
 }
 
 /// `Lean.Kernel.Environment.replay`, without the kernel: which record is added when. Lean
@@ -957,32 +1058,16 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
     // Lean 4.38: the stored declarations named `I.rec` and `I.rec_n` for an inductive type `I`.
     let mut rec_of: Vec<u32> = Vec::new();
     let mut aux: Vec<u32> = Vec::new();
+    // How many terms each declaration has alone: where nobody counts terms, that is its weight.
+    let mut own: Vec<u32> = Vec::new();
     if v438 {
         rec_of.resize(n, 0);
-        d = 0;
-        while d < n {
-            let node = store.names.nodes[store.decls[d].name as usize];
-            let owner = store.decl_of[node.pre as usize];
-            if w.todo[d] == 1 && !node.is_number() && owner != 0 && store.decls[(owner - 1) as usize].kind == DeclKind::Induct {
-                let (start, end) = node.text();
-                let text = &store.text[start..end];
-                if text.len() == 3 && text[0] == b'r' && text[1] == b'e' && text[2] == b'c' {
-                    rec_of[(owner - 1) as usize] = d as u32 + 1;
-                } else if text.len() > 4 && text.len() < 14 && text[0] == b'r' && text[1] == b'e' && text[2] == b'c' && text[3] == b'_' && text[4] != b'0' {
-                    let mut number = 0u32;
-                    let mut k = 4;
-                    while k < text.len() && text[k] >= b'0' && text[k] <= b'9' {
-                        number = number * 10 + (text[k] - b'0') as u32;
-                        k += 1;
-                    }
-                    if k == text.len() {
-                        aux.push(owner - 1);
-                        aux.push(number);
-                        aux.push(d as u32);
-                    }
-                }
+        for part in glances(store, &w.todo, threads) {
+            for of in part.recs.chunks(2) {
+                rec_of[(of[0] - 1) as usize] = of[1] + 1;
             }
-            d += 1;
+            aux.extend_from_slice(&part.aux);
+            own.extend_from_slice(&part.own);
         }
     }
     // Only a rejection asks for it.
@@ -1230,15 +1315,6 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
     }
     if short {
         // Nobody counted terms: a record weighs what the file has for it alone.
-        let mut own: Vec<u32> = Vec::zeroed(n + 1);
-        let mut low = 0;
-        d = 0;
-        while d < n {
-            let to = past(store, d, low);
-            own[d] = (to - low) as u32;
-            low = to;
-            d += 1;
-        }
         let mut k = 0;
         while k < units.len() {
             let (from, to) = unit(store, units[k] as usize);
@@ -1280,67 +1356,26 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         starts[b] = before;
         before += buckets[b];
     }
-    let mut order: Vec<u32> = Vec::zeroed(heavy);
+    let mut first: Vec<u32> = Vec::zeroed(heavy);
+    let mut is_heavy: Vec<u8> = Vec::zeroed(units.len());
     k = 0;
     while k < units.len() {
         let b = bucket_of[k] as usize;
         if b >= cut {
-            order[starts[b] as usize] = k as u32;
+            first[starts[b] as usize] = k as u32;
             starts[b] += 1;
+            is_heavy[k] = 1;
         }
         k += 1;
     }
-    k = 0;
-    while k < units.len() {
-        if (bucket_of[k] as usize) < cut {
-            order.push(k as u32);
-        }
-        k += 1;
-    }
-    if by_namespace {
-        // Namespace preorder for scheduling only. Keep Lean's visibility
-        // positions and the heavy prefix unchanged. Prefix ids precede
-        // children. Count the jobs in each subtree, then reserve each
-        // child's contiguous interval from the end of its parent's.
-        let names = store.names.nodes.len();
-        let mut count: Vec<u32> = Vec::zeroed(names);
-        k = heavy;
-        while k < order.len() {
-            let name = store.decls[units[order[k] as usize] as usize].name;
-            count[name as usize] += 1;
-            k += 1;
-        }
-        k = names;
-        while k > 1 {
-            k -= 1;
-            let pre = store.names.nodes[k].pre as usize;
-            let size = count[k];
-            count[pre] += size;
-        }
-        let mut end: Vec<u32> = Vec::zeroed(names);
-        end[0] = order.len() as u32;
-        k = 1;
-        while k < names {
-            let pre = store.names.nodes[k].pre as usize;
-            end[k] = end[pre];
-            end[pre] -= count[k];
-            k += 1;
-        }
-        k = units.len();
-        while k > 0 {
-            k -= 1;
-            if (bucket_of[k] as usize) < cut {
-                let name = store.decls[units[k] as usize].name as usize;
-                end[name] -= 1;
-                order[end[name] as usize] = k as u32;
-            }
-        }
+    if slow {
+        eprintln!("phase:   ordered at {} ms", began.elapsed().as_millis() as u64);
     }
     let uses = match w.sets {
         Sets::All(uses) => Some(uses),
         _ => None,
     };
-    Some(Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses })
+    Some(Plan { units, heavy: first, is_heavy, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses })
 }
 
 /// What one thread found: the first record, by its place, that isn't accepted, and the first
@@ -1399,11 +1434,13 @@ const HEAVY: usize = 512;
 /// then either one before it has failed, and nobody asks, or it takes as long as it takes Lean.
 const PATIENCE: u64 = 1 << 18;
 
-/// The places that a pass over the plan checks: the first `heavy` one at a time.
+/// The places that a pass over the plan checks: `heavy` one at a time, and then runs of `light`,
+/// which may still be made. `total` is how many there are of both.
 #[derive(Clone, Copy, Drop)]
 struct Pass<'a> {
-    order: &'a [u32],
-    heavy: usize,
+    heavy: &'a [u32],
+    light: &'a OnceLock<Vec<u32>>,
+    total: usize,
     patience: u64,
 }
 
@@ -1429,7 +1466,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
         // What is checked once more is what K2 left to K0.
         checker.k1 = 0;
     }
-    let total = pass.order.len();
+    let (total, heavy) = (pass.total, pass.heavy.len());
     let most = if run.k2 { RUN } else { CHUNK };
     loop {
         // The heavy ones one at a time, and then runs that get shorter towards the end.
@@ -1437,7 +1474,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
         let mut to;
         loop {
             let mut take = 1;
-            if from >= pass.heavy && from < total {
+            if from >= heavy && from < total {
                 take = (total - from) / (4 * threads) + 1;
                 if take > most {
                     take = most;
@@ -1479,10 +1516,10 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
             }
             return found;
         }
-        let mut at = from;
-        while at < to {
-            let place = pass.order[at] as usize;
-            at += 1;
+        // They are all of one kind.
+        let places = if from < heavy { &pass.heavy[from..to] } else { &pass.light.wait()[from - heavy..to - heavy] };
+        for &place in places.iter() {
+            let place = place as usize;
             if plan.env.is_moot(place as u32) {
                 continue;
             }
@@ -1553,17 +1590,17 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
 pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
     let threads = if threads == 0 { 1 } else { threads };
     // Where K2 checks, K0 has little to do but the inductive types.
-    prepare(store, threads, !run.k2 || run.k1 == 2);
+    let short = prepare(store, threads, !run.k2 || run.k1 == 2, |store| {
+        if run.k2 { plan(store, threads, run.v438, true, true, run.slow) } else { None }
+    });
     let store: &Store = store;
-    if run.k2 {
-        if let Some(plan) = plan(store, threads, run.v438, true, true, run.slow) {
-            let answer = check_all(store, &plan, run, threads);
-            if let Ok((Outcome::Accepted, _)) = answer {
-                return answer;
-            }
-            if run.slow {
-                eprintln!("phase: not all pass in the file's order");
-            }
+    if let Some(plan) = short {
+        let answer = check_all(store, &plan, run, threads);
+        if let Ok((Outcome::Accepted, _)) = answer {
+            return answer;
+        }
+        if run.slow {
+            eprintln!("phase: not all pass in the file's order");
         }
     }
     match plan(store, threads, run.v438, run.k2, false, run.slow) {
@@ -1574,7 +1611,8 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, 
 }
 
 /// Checks the records of one pass on this many threads. Adds what each thread found to `all`, and
-/// returns the places that were left for later.
+/// returns the places that were left for later. If the order of the light ones isn't made yet, this
+/// thread makes it meanwhile.
 fn go_over(store: &Store, plan: &Plan, pass: Pass, run: &Run, threads: usize, all: &mut Vec<Found>) -> Vec<u32> {
     let next = AtomicUsize::new(0);
     let mut later: Vec<u32> = Vec::new();
@@ -1590,6 +1628,9 @@ fn go_over(store: &Store, plan: &Plan, pass: Pass, run: &Run, threads: usize, al
                 (found, left)
             }));
             k += 1;
+        }
+        if plan.light.get().is_none() {
+            let _ = plan.light.set(plan.order_light(store));
         }
         for handle in handles {
             let (found, left) = handle.join();
@@ -1615,14 +1656,15 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(O
     let mut all: Vec<Found> = Vec::new();
     // Mode 2 compares the kernels, and K0 has to have the time for it.
     let patience = if run.k1 == 2 { u64::MAX } else { PATIENCE };
-    let mut later = go_over(store, plan, Pass { order: &plan.order, heavy: plan.heavy, patience }, run, threads, &mut all);
+    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience };
+    let mut later = go_over(store, plan, pass, run, threads, &mut all);
     if later.len() > 0 {
         if run.slow {
             eprintln!("phase: {} records once more, in the replay's order", later.len());
         }
         later.sort_unstable();
-        let heavy = later.len();
-        go_over(store, plan, Pass { order: &later, heavy, patience: u64::MAX }, run, threads, &mut all);
+        let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX };
+        go_over(store, plan, pass, run, threads, &mut all);
     }
     let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
     let mut checked = 0;

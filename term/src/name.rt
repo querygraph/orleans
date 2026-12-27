@@ -2,6 +2,8 @@
 //!
 //! Id 0 is the anonymous name. A string component's bytes live in the store's text pool.
 
+use std::simd::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 /// One component on top of a prefix.
@@ -46,6 +48,11 @@ pub struct Names {
     /// since aren't in it: whoever interns one brings them in first.
     indexed: usize,
 }
+
+/// How many parts `Names::distinct` sorts names into: of a file with three million, one has some
+/// twenty thousand.
+const PARTS: usize = 1 << (32 - PART_SHIFT);
+const PART_SHIFT: u32 = 25;
 
 fn mix(hash: u64, word: u64) -> u64 {
     (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
@@ -159,58 +166,123 @@ impl Names {
         pool[from..to] == pool[other_from..other_to]
     }
 
-    /// `distinct` among the names whose hashes fall to one part of `parts`.
-    fn distinct_in(&self, pool: &[u8], part: u64, parts: u64) -> bool {
-        let mut count = 0;
-        let mut id = 1;
-        while id < self.hashes.len() {
-            if (self.hashes[id] as u64 * parts) >> 32 == part {
-                count += 1;
+    /// The first name that is `pre` extended by these bytes, or 0. Names that were `push`ed aren't in
+    /// the table, so this goes through the hashes of all.
+    pub fn find_text(&self, pool: &[u8], pre: u32, text: &[u8]) -> u32 {
+        let hash = hash_text(pre, text);
+        let mut id = self.next_of(hash, 1);
+        while id < self.nodes.len() {
+            let node = self.nodes[id];
+            if node.pre == pre && !node.is_number() {
+                let (from, to) = node.text();
+                if pool[from..to] == *text {
+                    return id as u32;
+                }
             }
-            id += 1;
+            id = self.next_of(hash, id + 1);
+        }
+        0
+    }
+
+    /// The first name from `from` on that has this hash, or how many names there are.
+    fn next_of(&self, hash: u32, from: usize) -> usize {
+        let wanted = Simd::<u32, 8>::splat(hash);
+        let mut at = from;
+        while at + 8 <= self.hashes.len() {
+            let same = Simd::<u32, 8>::from_slice(&self.hashes[at..at + 8]).simd_eq(wanted).to_bitmask();
+            if same != 0 {
+                return at + same.trailing_zeros() as usize;
+            }
+            at += 8;
+        }
+        while at < self.hashes.len() && self.hashes[at] != hash {
+            at += 1;
+        }
+        at
+    }
+
+    /// Some names in a row by the highest bits of their hashes: of each its hash, and below it its id.
+    fn parts_of(&self, from: usize, to: usize) -> Vec<Vec<u64>> {
+        let mut parts: Vec<Vec<u64>> = Vec::new();
+        while parts.len() < PARTS {
+            parts.push(Vec::with_capacity((to - from) / PARTS * 5 / 4 + 16));
+        }
+        for id in from..to {
+            let hash = self.hashes[id];
+            parts[(hash >> PART_SHIFT) as usize].push((hash as u64) << 32 | id as u64);
+        }
+        parts
+    }
+
+    /// Whether no two of the names in one part, which are in these lists, are the same. `table` is
+    /// the thread's own.
+    fn are_distinct(&self, pool: &[u8], lists: &[Vec<Vec<u64>>], part: usize, table: &mut Vec<u64>) -> bool {
+        let mut count = 0;
+        for list in lists.iter() {
+            count += list[part].len();
         }
         let mut size = 16;
         while size < 2 * count {
             size *= 2;
         }
-        let mut table: Vec<u32> = Vec::zeroed(size);
-        // A write to each page before the first read of it: a page that is read first is one of
-        // the system's zeros, which it takes back from every processor at the first write.
-        let mut k = 0;
-        while k < size {
-            table[k] = 0;
-            k += 1024;
-        }
+        table.clear();
+        table.resize(size, 0);
         let mask = size - 1;
-        id = 1;
-        while id < self.hashes.len() {
-            let hash = self.hashes[id];
-            if (hash as u64 * parts) >> 32 == part {
-                let mut slot = hash as usize & mask;
+        for list in lists.iter() {
+            for &name in list[part].iter() {
+                let mut slot = (name >> 32) as usize & mask;
+                // No name has the id 0, so 0 is a free place.
                 while table[slot] != 0 {
                     let other = table[slot];
-                    if self.hashes[other as usize] == hash && self.same(pool, other, id as u32) {
+                    if other >> 32 == name >> 32 && self.same(pool, (other & 0xffff_ffff) as u32, (name & 0xffff_ffff) as u32) {
                         return false;
                     }
                     slot = (slot + 1) & mask;
                 }
-                table[slot] = id as u32;
+                table[slot] = name;
             }
-            id += 1;
         }
         true
     }
 
-    /// Whether no name was added twice, on this many threads.
+    /// Whether no name was added twice, on this many threads. The names go to `PARTS` by their
+    /// hashes, and the table of one part is small enough for a processor's own cache.
     pub fn distinct(&self, pool: &[u8], threads: usize) -> bool {
+        let share = self.nodes.len() / threads.max(1) + 1;
+        let mut lists: Vec<Vec<Vec<u64>>> = Vec::new();
         thread::scope(|scope| {
             let mut handles = Vec::new();
-            let mut part = 1;
-            while part < threads as u64 {
-                handles.push(scope.spawn(move || self.distinct_in(pool, part, threads as u64)));
-                part += 1;
+            let mut from = 1;
+            while from < self.nodes.len() {
+                let to = self.nodes.len().min(from + share);
+                handles.push(scope.spawn(move || self.parts_of(from, to)));
+                from = to;
             }
-            let mut distinct = self.distinct_in(pool, 0, if threads == 0 { 1 } else { threads as u64 });
+            for handle in handles {
+                lists.push(handle.join());
+            }
+        });
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut table = Vec::new();
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= PARTS {
+                    return true;
+                }
+                if !self.are_distinct(pool, &lists, part, &mut table) {
+                    return false;
+                }
+            }
+        };
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut k = 1;
+            while k < threads {
+                handles.push(scope.spawn(&work));
+                k += 1;
+            }
+            let mut distinct = work();
             for handle in handles {
                 distinct &= handle.join();
             }
@@ -270,5 +342,75 @@ impl Names {
             }
             slot = (slot + 1) & mask;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Names, hash_number, hash_text};
+
+    #[test]
+    fn a_name_is_found_where_it_stands() {
+        // `x0`, `x1`, ... below the anonymous name, below the first of them and below a number,
+        // whose hashes are looked at eight at a time.
+        let mut names = Names::new();
+        let mut pool: Vec<u8> = Vec::new();
+        for k in 0..30u32 {
+            for pre in [0u32, 1, 4] {
+                if pre as usize >= names.len() {
+                    continue;
+                }
+                let start = pool.len() as u32;
+                pool.push(b'x');
+                pool.push(b'0' + k as u8);
+                names.push_text(pre, start, 2, hash_text(pre, &pool[start as usize..]));
+            }
+            names.push_number(0, k as u64, hash_number(0, k as u64));
+        }
+        let mut id = 1;
+        while id < names.len() {
+            let node = names.nodes[id];
+            if !node.is_number() {
+                let (from, to) = node.text();
+                let text = [pool[from], pool[from + 1]];
+                assert!(to == from + 2 && names.find_text(&pool, node.pre, &text) == id as u32);
+                assert!(names.find_text(&pool, node.pre, &text[..1]) == 0);
+                assert!(names.find_text(&pool, 100, &text) == 0);
+            }
+            id += 1;
+        }
+        // Of two that are the same, the first is found.
+        names.push_text(0, 0, 2, hash_text(0, b"x0"));
+        assert!(names.find_text(&pool, 0, b"x0") == 1);
+    }
+
+    #[test]
+    fn two_names_that_are_the_same_are_found_wherever_they_are() {
+        // Numbers below numbers: enough for each part and thread to have some.
+        let mut names = Names::new();
+        for k in 0..3000u32 {
+            let pre = k / 3;
+            names.push_number(pre, k as u64, hash_number(pre, k as u64));
+        }
+        for threads in [1usize, 2, 3, 8] {
+            assert!(names.distinct(&[], threads));
+        }
+        // Again one that is there, of all threads' parts, right behind it or far from it.
+        for k in [0u32, 1, 2, 749, 1500, 2998, 2999] {
+            let mut twice = Names::new();
+            for j in 0..3000u32 {
+                twice.push_number(j / 3, j as u64, hash_number(j / 3, j as u64));
+            }
+            twice.push_number(k / 3, k as u64, hash_number(k / 3, k as u64));
+            for threads in [1usize, 2, 3, 8] {
+                assert!(!twice.distinct(&[], threads));
+            }
+        }
+        // A string and a number are two names, and so are two strings with one hash.
+        let mut two = Names::new();
+        two.push_text(0, 0, 1, 7);
+        two.push_text(0, 1, 1, 7);
+        two.push_number(0, 5, 7);
+        assert!(two.distinct(b"ab", 2) && !two.distinct(b"aa", 2));
     }
 }

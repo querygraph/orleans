@@ -413,7 +413,11 @@ impl Prints {
 /// For each native name, in `native_names`' order: whether the file declares it, and its two
 /// fingerprints.
 pub fn prints(store: &Store) -> Vec<(bool, u64, u64)> {
-    let names = native_names(store);
+    prints_of(store, &native_names(store))
+}
+
+/// The same of the native names, which the caller has looked up.
+fn prints_of(store: &Store, names: &[u32]) -> Vec<(bool, u64, u64)> {
     let mut a = Prints::new(store, SEED_A);
     let mut b = Prints::new(store, SEED_B);
     let mut out: Vec<(bool, u64, u64)> = Vec::new();
@@ -433,7 +437,7 @@ pub fn prints(store: &Store) -> Vec<(bool, u64, u64)> {
 /// The first native name that the file declares otherwise than Lean's library does, or `NONE`.
 pub fn forged(store: &Store) -> u32 {
     let names = native_names(store);
-    let found = prints(store);
+    let found = prints_of(store, &names);
     let mut k = 0;
     while k < found.len() {
         let (declared, a, b) = found[k];
