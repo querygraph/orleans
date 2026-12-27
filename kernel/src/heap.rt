@@ -122,14 +122,13 @@ const LEVELS: usize = 1 << 16;
 /// How many steps the canonical form of a level may take.
 const CANONICAL: u64 = 10_000;
 
-/// The tables of what was evaluated take half a megabyte together. On Mathlib, with 8 threads on
-/// CPUs with a megabyte of their own, four times as much saves half a percent of the instructions
-/// and takes 4% longer.
+/// The tables of what was evaluated take a quarter of a megabyte together. On Mathlib, with 8 threads
+/// on CPUs with a megabyte of their own, larger ones save instructions and take longer.
 const CLOSED_BITS: u32 = 12;
 const HEAD_BITS: u32 = 12;
-const NEAR_BITS: u32 = 12;
-const SEEN_BITS: u32 = 11;
-const WIDE_BITS: u32 = 11;
+const NEAR_BITS: u32 = 11;
+const SEEN_BITS: u32 = 10;
+const WIDE_BITS: u32 = 10;
 const OPEN_BITS: u32 = 10;
 const LIST_BITS: u32 = 10;
 /// Frames are counted anew, with `opens` empty, once a thread has used this many: a declaration
@@ -154,7 +153,11 @@ const EIGHT: usize = 8;
 
 /// Set in the keys of what is evaluated as it stands, to be checked. Elsewhere a function that
 /// meets its arguments is applied.
-const AS_IS: u64 = 1 << 63;
+const AS_IS: u64 = 1 << 52;
+/// How many bits of a key count: a term, its levels above it, and `AS_IS`.
+const KEY_BITS: u32 = 53;
+/// More sets of levels than this don't fit into a key.
+const SUBS: usize = 1 << 20;
 
 /// A key that no term has.
 const NO_KEY: u64 = 0xffff_ffff_ffff_ffff;
@@ -212,12 +215,21 @@ pub struct Down {
     pub wanted: u32,
 }
 
-/// What a closed term evaluated to: `key` is the term and its levels.
+/// What a closed term evaluated to, or 0: the value, and above it what `placed` keeps of the key,
+/// which is the term and its levels.
 #[derive(Clone, Copy, Drop)]
-struct Closed {
-    key: u64,
-    v: u64,
+struct Closed(u64);
+
+impl Closed {
+    /// The value if this is the place of the key that so much was kept of, or 0.
+    #[inline(always)]
+    fn of(self, kept: u64) -> u32 {
+        let v = self.0 ^ kept;
+        if v <= ID as u64 { v as u32 } else { 0 }
+    }
 }
+
+const _: () = assert!(64 - KEY_BITS + CLOSED_BITS >= ID_BITS && 64 - KEY_BITS + HEAD_BITS >= ID_BITS);
 
 /// What an application evaluated to that reads variables among eight in a row: `key` is the term
 /// and its levels, and `read` the values of those variables.
@@ -383,12 +395,15 @@ fn wide_slot(k: u64, read: Twelve) -> usize {
     (all.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - WIDE_BITS)) as usize
 }
 
-/// A closed term's place in `closed`. The multiplier is a part of the instruction, and takes no
-/// register from the loop over an application's arguments.
+/// A key's place in a table of `1 << bits` closed terms, and what is kept of it there.
+///
+/// To multiply by an odd number is one to one among the numbers of `KEY_BITS` bits. So the product
+/// says which key it was, and its highest bits are the place: only the others have to be kept, and
+/// below them is room for a value.
 #[inline(always)]
-fn closed_slot(k: u64) -> usize {
-    let folded = ((k ^ (k >> 32)) & 0xffff_ffff) as u32;
-    (folded.wrapping_mul(0x9e37_79b1) >> (32 - CLOSED_BITS)) as usize
+fn placed(k: u64, bits: u32) -> (usize, u64) {
+    let product = k.wrapping_mul(0x9e37_79b9_7f4a_7c15) << (64 - KEY_BITS);
+    ((product >> (64 - bits)) as usize, product << bits)
 }
 
 /// `FIELD` or `MAKES` for the value of a definition, or 0.
@@ -476,8 +491,8 @@ impl Heap {
             scopes: Vec::new(),
             ctx: 0,
             frames: 0,
-            closed: Pages::filled(1 << CLOSED_BITS, Closed { key: NO_KEY, v: 0 }),
-            heads: Pages::filled(1 << HEAD_BITS, Closed { key: NO_KEY, v: 0 }),
+            closed: Pages::filled(1 << CLOSED_BITS, Closed(0)),
+            heads: Pages::filled(1 << HEAD_BITS, Closed(0)),
             near: Pages::filled(1 << NEAR_BITS, Near { read: Four::none(), key: NO_KEY, v: 0 }),
             seen: Pages::filled(1 << SEEN_BITS, Seen { read: Eight::none(), key: NO_KEY, v: 0 }),
             wide: Pages::filled(1 << WIDE_BITS, Wide { read: Twelve::none(), key: NO_KEY, v: 0 }),
@@ -552,12 +567,12 @@ impl Heap {
         }
         let mut k = 0;
         while k < self.closed.len() {
-            self.closed[k].key = NO_KEY;
+            self.closed[k] = Closed(0);
             k += 1;
         }
         k = 0;
         while k < self.heads.len() {
-            self.heads[k].key = NO_KEY;
+            self.heads[k] = Closed(0);
             k += 1;
         }
         k = 0;
@@ -1151,26 +1166,29 @@ impl Heap {
     }
 
     /// The parameters at `params` in the store's lists under the levels of `list`, as many.
-    fn sub_for(&mut self, s: &Store, params: u32, list: u32) -> u32 {
+    fn sub_for(&mut self, s: &Store, params: u32, list: u32) -> Result<u32, Stop> {
         if list == 0 {
-            return 0;
+            return Ok(0);
         }
         let k = key(params, list);
         if let Some(there) = self.sub_of.get(k) {
-            return there;
+            return Ok(there);
         }
         // Declarations with the same parameters have a list each: the first that is met stands
         // for all, so that what is evaluated for one is found for another.
         let first = self.first_params(s, params);
         if first != params {
-            let sub = self.sub_for(s, first, list);
+            let sub = self.sub_for(s, first, list)?;
             self.sub_of.put(k, sub);
-            return sub;
+            return Ok(sub);
+        }
+        if self.subs.len() == SUBS {
+            return Err(Stop::Later);
         }
         self.subs.push(Sub { params, list });
         let sub = (self.subs.len() - 1) as u32;
         self.sub_of.put(k, sub);
-        sub
+        Ok(sub)
     }
 
     /// The first list of parameters met with the names of the one at `params`.
@@ -1218,7 +1236,7 @@ impl Heap {
             k += 1;
         }
         let list = self.make_run(T_LIST, 0, n as u32, from, n, false);
-        Ok(self.sub_for(s, params, list))
+        self.sub_for(s, params, list)
     }
 
     // Constants.
@@ -1302,7 +1320,7 @@ impl Heap {
     /// The type, body or rule of a constant's declaration, a closed term of the store, at the
     /// constant's levels.
     pub fn eval_for(&mut self, s: &Store, env: &Env, constant: Value, term: u32) -> Result<u32, Stop> {
-        let sub = self.sub_for(s, s.decls[constant.a as usize].params, constant.b);
+        let sub = self.sub_for(s, s.decls[constant.a as usize].params, constant.b)?;
         self.eval_closed(s, env, term, sub, false)
     }
 
@@ -1866,39 +1884,35 @@ impl Heap {
         }
         // A closed term is the first copy of itself.
         let k = self.key_of(t.copy, head);
-        let slot = closed_slot(k);
+        let (slot, kept) = placed(k, CLOSED_BITS);
         // In bounds: the table has `1 << CLOSED_BITS` places.
-        let there = unsafe { &*self.closed.as_ptr().add(slot) };
-        if there.key == k {
-            return there.v as u32;
-        }
-        self.eval_new_closed(t, k, slot)
+        let v = unsafe { *self.closed.as_ptr().add(slot) }.of(kept);
+        if v != 0 { v } else { self.eval_new_closed(t, kept, slot) }
     }
 
     /// The value of a constant, which `head` says it is. As it stands or not is one for it.
     #[inline(always)]
     fn eval_head(&mut self, term: u32, t: &Node) -> u32 {
-        let k = term as u64 | self.held(t.head);
-        let slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HEAD_BITS)) as usize;
+        let (slot, kept) = placed(term as u64 | self.held(t.head), HEAD_BITS);
         // In bounds: the table has `1 << HEAD_BITS` places.
-        let there = unsafe { &*self.heads.as_ptr().add(slot) };
-        if there.key == k { there.v as u32 } else { self.eval_new_head(t, k, slot) }
+        let v = unsafe { *self.heads.as_ptr().add(slot) }.of(kept);
+        if v != 0 { v } else { self.eval_new_head(t, kept, slot) }
     }
 
     #[inline(never)]
-    fn eval_new_head(&mut self, t: &Node, k: u64, slot: usize) -> u32 {
+    fn eval_new_head(&mut self, t: &Node, kept: u64, slot: usize) -> u32 {
         let v = self.eval_other(t);
         if v != 0 {
-            self.heads[slot] = Closed { key: k, v: v as u64 };
+            self.heads[slot] = Closed(kept | v as u64);
         }
         v
     }
 
     #[inline(never)]
-    fn eval_new_closed(&mut self, t: &Node, k: u64, slot: usize) -> u32 {
+    fn eval_new_closed(&mut self, t: &Node, kept: u64, slot: usize) -> u32 {
         let v = if t.head & 15 == APP { self.eval_app(t) } else { self.eval_other(t) };
         if v != 0 {
-            self.closed[slot] = Closed { key: k, v: v as u64 };
+            self.closed[slot] = Closed(kept | v as u64);
         }
         v
     }
@@ -2445,5 +2459,37 @@ impl Heap {
         let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].b)?;
         self.close(frame);
         Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{placed, Closed, CLOSED_BITS, ID, KEY_BITS};
+    use std::{assert, panic};
+
+    #[test]
+    fn a_place_and_what_is_kept_there_say_which_key_it_is() {
+        // Each bit of a key alone, and every other one flipped.
+        let mut keys: Vec<u64> = Vec::new();
+        let mut bit = 0;
+        while bit < KEY_BITS {
+            keys.push(1 << bit);
+            keys.push((1 << KEY_BITS) - 1 - (1 << bit));
+            bit += 1;
+        }
+        keys.push(0);
+        keys.push((1 << KEY_BITS) - 1);
+        for &a in keys.iter() {
+            let (place, kept) = placed(a, CLOSED_BITS);
+            assert!(place < 1 << CLOSED_BITS && Closed(0).of(kept) == 0);
+            for v in [1, 2, ID - 1, ID] {
+                let there = Closed(kept | v as u64);
+                for &b in keys.iter() {
+                    let (other, of) = placed(b, CLOSED_BITS);
+                    assert!((place == other && kept == of) == (a == b), "{} and {}", a, b);
+                    assert!(there.of(of) == if kept == of { v } else { 0 }, "{} and {}", a, b);
+                }
+            }
+        }
     }
 }
