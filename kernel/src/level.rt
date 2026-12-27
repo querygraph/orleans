@@ -20,6 +20,7 @@
 
 use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
 use orleans_term::{LevelNode, Store};
+use std::mem;
 
 /// Why a question about levels got no answer. A caller declines the file.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -783,53 +784,37 @@ fn norm_add_var(store: &Store, norm: &mut Vec<Entry>, v: u32, k: u64, path: &[u3
     }
 }
 
-/// `Node.subsumeBy` on `n1`, by a node with `konst2` and the variables given.
-fn subsume_by(store: &Store, same: bool, n1: &mut Entry, konst2: u64, names2: &[u32], offs2: &[u64]) {
-    let mut most = 0u64;
-    let mut k = 0;
-    while k < offs2.len() {
-        if offs2[k] > most {
-            most = offs2[k];
-        }
-        k += 1;
-    }
-    let keep = n1.konst == 0 || (same || n1.konst > konst2) && (names2.len() == 0 || n1.konst > most + 1);
-    if !keep {
+/// `Node.subsumeBy` on `n1`, by a node of a shorter path or of another list, with `konst2` and the
+/// variables given.
+fn subsume_by(store: &Store, n1: &mut Entry, konst2: u64, names2: &[u32], offs2: &[u64]) {
+    if n1.konst != 0 && !(n1.konst > konst2 && (names2.len() == 0 || n1.konst > greatest(offs2) + 1)) {
         n1.konst = 0;
     }
-    if same || names2.len() == 0 {
+    if names2.len() == 0 {
         return;
     }
-    // `subsumeVars`.
-    let mut names: Vec<u32> = Vec::new();
-    let mut offs: Vec<u64> = Vec::new();
+    // `subsumeVars`: both are in order, and what stays moves up.
+    let mut kept = 0;
     let mut i = 0;
     let mut j = 0;
     while i < n1.names.len() {
-        if j == names2.len() {
-            names.push(n1.names[i]);
-            offs.push(n1.offs[i]);
-            i += 1;
+        let c = if j == names2.len() { -1 } else { name_cmp(store, n1.names[i], names2[j]) };
+        if c > 0 {
+            j += 1;
             continue;
         }
-        let c = name_cmp(store, n1.names[i], names2[j]);
-        if c < 0 {
-            names.push(n1.names[i]);
-            offs.push(n1.offs[i]);
-            i += 1;
-        } else if c == 0 {
-            if n1.offs[i] > offs2[j] {
-                names.push(n1.names[i]);
-                offs.push(n1.offs[i]);
-            }
-            i += 1;
-            j += 1;
-        } else {
+        if c < 0 || n1.offs[i] > offs2[j] {
+            n1.names[kept] = n1.names[i];
+            n1.offs[kept] = n1.offs[i];
+            kept += 1;
+        }
+        i += 1;
+        if c == 0 {
             j += 1;
         }
     }
-    n1.names = names;
-    n1.offs = offs;
+    n1.names.truncate(kept);
+    n1.offs.truncate(kept);
 }
 
 fn copy_entry(e: &Entry) -> Entry {
@@ -843,37 +828,63 @@ fn copy_entry(e: &Entry) -> Entry {
 }
 
 /// `NormLevel.subsumption`.
+///
+/// Lean folds over the entries as they were, and cuts each by the entries as they are. The two are
+/// one list from the entry at hand on, since a step changes no entry but its own.
 fn subsumption(store: &Store, norm: &mut Vec<Entry>) {
-    // The fold goes over the entries as they were; each is cut by the entries as they are.
-    let mut first: Vec<Entry> = Vec::new();
-    let mut k = 0;
-    while k < norm.len() {
-        first.push(copy_entry(&norm[k]));
-        k += 1;
+    if is_plain(norm) {
+        return;
     }
-    k = 0;
-    while k < first.len() {
-        let mut n = copy_entry(&first[k]);
+    let mut at = 0;
+    while at < norm.len() {
+        let mut n = mem::replace(&mut norm[at], Entry { path: Vec::new(), konst: 0, names: Vec::new(), offs: Vec::new() });
+        // By itself first: the order says nothing, because a step only takes away, and what it
+        // takes depends on the other entry and on what `n` was.
+        if n.konst != 0 && n.names.len() != 0 && n.konst <= greatest(&n.offs) + 1 {
+            n.konst = 0;
+        }
         let mut j = 0;
         while j < norm.len() {
-            if subset(store, &norm[j].path, &n.path) {
-                let same = norm[j].path.len() == n.path.len();
-                subsume_by(store, same, &mut n, norm[j].konst, &norm[j].names, &norm[j].offs);
+            // No two entries have one path.
+            if j != at && subset(store, &norm[j].path, &n.path) {
+                subsume_by(store, &mut n, norm[j].konst, &norm[j].names, &norm[j].offs);
             }
             j += 1;
         }
-        let (at, there) = place(store, norm, &n.path);
         if n.konst == 0 && n.names.len() == 0 {
-            if there {
-                norm.remove(at);
-            }
-        } else if there {
-            norm[at] = n;
+            norm.remove(at);
         } else {
-            insert_entry(norm, at, n);
+            norm[at] = n;
+            at += 1;
+        }
+    }
+}
+
+/// Whether the entries are those of a level without `imax`: a constant under no path, and under
+/// that of one variable the variable alone. None of them cuts another.
+fn is_plain(norm: &Vec<Entry>) -> bool {
+    let mut k = 0;
+    while k < norm.len() {
+        let e = &norm[k];
+        let plain = if e.path.len() == 0 { e.konst != 0 && e.names.len() == 0 } else { e.path.len() == 1 && e.konst == 0 && e.names.len() == 1 && e.names[0] == e.path[0] };
+        if !plain {
+            return false;
         }
         k += 1;
     }
+    true
+}
+
+fn greatest(offs: &[u64]) -> u64 {
+    let mut most = 0;
+    let mut k = 0;
+    while k < offs.len() {
+        if offs[k] > most {
+            most = offs[k];
+        }
+        k += 1;
+    }
+    most
 }
 
 fn norm_eq(a: &Vec<Entry>, b: &Vec<Entry>) -> bool {
@@ -899,7 +910,7 @@ fn norm_le(store: &Store, l1: &Vec<Entry>, l2: &Vec<Entry>) -> bool {
         let mut j = 0;
         while j < l2.len() && !done {
             if subset(store, &l2[j].path, &n.path) {
-                subsume_by(store, false, &mut n, l2[j].konst, &l2[j].names, &l2[j].offs);
+                subsume_by(store, &mut n, l2[j].konst, &l2[j].names, &l2[j].offs);
                 done = n.konst == 0 && n.names.len() == 0;
             }
             j += 1;
@@ -1333,7 +1344,7 @@ impl Levels {
 
 #[cfg(test)]
 mod tests {
-    use super::{Classes, Levels};
+    use super::{Classes, Entry, Levels, copy_entry, insert_entry, name_cmp, norm_eq, place, subset, subsumption};
     use orleans_term::Store;
 
     /// A store with the names `b` and `a`, added in that order, so ids and names disagree.
@@ -1450,5 +1461,141 @@ mod tests {
         let before = store.levels.len();
         levels.reset();
         assert!(levels.len() == before);
+    }
+
+    /// `NormLevel.subsumption` as Lean writes it, copies and all.
+    fn subsumption_by_the_book(store: &Store, norm: &mut Vec<Entry>) {
+        // The fold goes over the entries as they were; each is cut by the entries as they are.
+        let mut first: Vec<Entry> = Vec::new();
+        let mut k = 0;
+        while k < norm.len() {
+            first.push(copy_entry(&norm[k]));
+            k += 1;
+        }
+        k = 0;
+        while k < first.len() {
+            let mut n = copy_entry(&first[k]);
+            let mut j = 0;
+            while j < norm.len() {
+                if subset(store, &norm[j].path, &n.path) {
+                    let same = norm[j].path.len() == n.path.len();
+                    subsume_by_the_book(store, same, &mut n, norm[j].konst, &norm[j].names, &norm[j].offs);
+                }
+                j += 1;
+            }
+            let (at, there) = place(store, norm, &n.path);
+            if n.konst == 0 && n.names.len() == 0 {
+                if there {
+                    norm.remove(at);
+                }
+            } else if there {
+                norm[at] = n;
+            } else {
+                insert_entry(norm, at, n);
+            }
+            k += 1;
+        }
+    }
+
+
+    fn subsume_by_the_book(store: &Store, same: bool, n1: &mut Entry, konst2: u64, names2: &[u32], offs2: &[u64]) {
+        let mut most = 0u64;
+        let mut k = 0;
+        while k < offs2.len() {
+            if offs2[k] > most {
+                most = offs2[k];
+            }
+            k += 1;
+        }
+        let keep = n1.konst == 0 || (same || n1.konst > konst2) && (names2.len() == 0 || n1.konst > most + 1);
+        if !keep {
+            n1.konst = 0;
+        }
+        if same || names2.len() == 0 {
+            return;
+        }
+        // `subsumeVars`.
+        let mut names: Vec<u32> = Vec::new();
+        let mut offs: Vec<u64> = Vec::new();
+        let mut i = 0;
+        let mut j = 0;
+        while i < n1.names.len() {
+            if j == names2.len() {
+                names.push(n1.names[i]);
+                offs.push(n1.offs[i]);
+                i += 1;
+                continue;
+            }
+            let c = name_cmp(store, n1.names[i], names2[j]);
+            if c < 0 {
+                names.push(n1.names[i]);
+                offs.push(n1.offs[i]);
+                i += 1;
+            } else if c == 0 {
+                if n1.offs[i] > offs2[j] {
+                    names.push(n1.names[i]);
+                    offs.push(n1.offs[i]);
+                }
+                i += 1;
+                j += 1;
+            } else {
+                j += 1;
+            }
+        }
+        n1.names = names;
+        n1.offs = offs;
+    }
+
+    /// Levels of every shape over three parameters, by a generator that always starts alike.
+    #[test]
+    fn cuts_entries_as_lean_does() {
+        let mut store = Store::new();
+        let Ok(w) = store.name_text(0, b"w") else { panic!() };
+        let Ok(u) = store.name_text(0, b"u") else { panic!() };
+        let Ok(v) = store.name_text(0, b"v") else { panic!() };
+        let Ok(mut levels) = Classes::new(&store) else { panic!() };
+        let mut all: Vec<u32> = vec![0];
+        for name in [u, v, w] {
+            let Ok(p) = levels.param(name) else { panic!() };
+            all.push(p);
+        }
+        let mut seed = 20261226u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut cut = 0;
+        for _ in 0..3000 {
+            let kind = below(5);
+            let a = all[below(all.len())];
+            let b = all[below(all.len())];
+            let made = if kind == 0 { levels.succ(a) } else if kind < 3 { levels.max_core(a, b) } else { levels.imax_core(a, b) };
+            let Ok(level) = made else { panic!() };
+            if all.len() < 60 {
+                all.push(level);
+            } else {
+                let at = 4 + below(56);
+                all[at] = level;
+            }
+            let mut norm: Vec<Entry> = Vec::new();
+            let mut work = 3000;
+            if levels.canon_at(&store, level, &[], 0, &mut norm, 0, &mut work).is_err() {
+                continue;
+            }
+            let mut other: Vec<Entry> = Vec::new();
+            let mut k = 0;
+            while k < norm.len() {
+                other.push(copy_entry(&norm[k]));
+                k += 1;
+            }
+            let before = norm.len();
+            subsumption(&store, &mut norm);
+            subsumption_by_the_book(&store, &mut other);
+            assert!(norm_eq(&norm, &other));
+            if norm.len() < before {
+                cut += 1;
+            }
+        }
+        assert!(cut > 100);
     }
 }
