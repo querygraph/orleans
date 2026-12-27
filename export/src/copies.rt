@@ -25,6 +25,10 @@ const VARIABLES: u32 = 17;
 const ID: u64 = (1 << 28) - 1;
 /// After so many places the term is a copy of none.
 const TRIES: usize = 24;
+/// So many of them are near the newest part's.
+const NEAR: usize = 4;
+/// Where the copy of a part is in a place's words.
+const PART: u32 = 36;
 
 const APP: u64 = 0;
 const LAM: u64 = 1;
@@ -40,8 +44,8 @@ const ABOVE: u64 = Kind::Lam as u64 - LAM;
 #[derive(Clone, Copy, Drop)]
 pub struct Copies {
     at: *mut u64,
-    /// What shifts a hash down to twice its place, and a bit.
-    shift: u32,
+    /// The bits of twice a place.
+    places: usize,
     /// Whether there is a table. No term is a copy without.
     on: bool,
     /// For each pair of variable masks, its contribution to both fields of the key.
@@ -92,7 +96,7 @@ impl Table {
     }
 
     pub fn copies(&mut self) -> Copies {
-        Copies { at: self.words.as_mut_ptr(), shift: 63 - self.bits, on: self.words.len() != 0, packed: self.packed.as_ptr() }
+        Copies { at: self.words.as_mut_ptr(), places: (2 << self.bits) - 2, on: self.words.len() != 0, packed: self.packed.as_ptr() }
     }
 }
 
@@ -104,7 +108,7 @@ impl Copies {
             return;
         }
         const PAGE: usize = 512;
-        let pages = 2 * ((1 << (63 - self.shift)) + TRIES) / PAGE;
+        let pages = (self.places + 2 + 2 * TRIES) / PAGE;
         let mut page = pages * part / parts;
         let end = pages * (part + 1) / parts;
         while page < end {
@@ -194,12 +198,18 @@ impl Copies {
     /// isn't 0, and there is a table.
     #[inline(always)]
     fn find(&self, id: u32, first: u64, second: u64) -> u32 {
-        // The copy of the first part goes where masks have few bits, and next to that of the second.
-        let h = (first.rotate_left(36) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        // The highest bits are a place. The allocation has TRIES additional
-        // two-word places, so even the final advance fits. Only atomic
-        // accesses are allowed until the last join.
-        let mut slot = unsafe { self.at.add((h >> self.shift) as usize & !1) };
+        // A file has a term soon after the newest of its parts, and in a row terms whose newest
+        // parts are in a row. So the term is looked for first near where that part's id says,
+        // in one of four places that no other part near it has, and the threads go through the
+        // table as they go through the file. A part that is a variable is none: its copy is all
+        // ones, and one more is 0.
+        let one = first.wrapping_add(1 << PART);
+        let other = second.wrapping_add(1 << PART);
+        let newest = if one < other { other } else { one };
+        let near = ((newest >> (PART - 3)) ^ ((one ^ other) >> (PART - 1) & 6)) as usize;
+        // The allocation has TRIES additional two-word places, so even the final advance fits.
+        // Only atomic accesses are allowed until the last join.
+        let mut slot = unsafe { self.at.add(near & self.places) };
         let mut tries = TRIES;
         loop {
             let place = unsafe { &*(slot as *const AtomicU64) };
@@ -222,7 +232,9 @@ impl Copies {
             }
             slot = unsafe { slot.add(2) };
             tries -= 1;
-            if tries == 0 {
+            if tries == TRIES - NEAR {
+                slot = unsafe { self.at.add(anywhere(first, second) & self.places) };
+            } else if tries == 0 {
                 return id;
             }
         }
@@ -234,6 +246,15 @@ impl Copies {
     fn pair(&self, x: u32, y: u32) -> u64 {
         unsafe { *self.packed.add((x as usize) << 8 | y as usize) as u64 }
     }
+}
+
+/// Where to look for a term that has no place near its newest part: anywhere in the table.
+#[cold]
+#[inline(never)]
+fn anywhere(first: u64, second: u64) -> usize {
+    // The copy of the first part goes where masks have few bits, and next to that of the second.
+    let h = (first.rotate_left(PART) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h >> 32) as usize
 }
 
 /// The second word of a place that another thread has just taken. The probe supplied both
