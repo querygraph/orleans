@@ -116,6 +116,10 @@ pub struct K2 {
     /// The place of the last of the constants that K2 brings in by itself, for a literal's type
     /// or a number's constructor.
     base: u32,
+    /// The place after the last of those that the data of a byte array's literal is made of, and
+    /// whether the session has made any.
+    data_base: u32,
+    has_data: bool,
 }
 
 fn key(a: u32, b: u32) -> u64 {
@@ -165,6 +169,20 @@ fn head_of(s: &Store, term: u32) -> (u32, u32) {
 /// How many arguments may be evaluated for so many steps.
 fn evals(steps: u64) -> i64 {
     if steps >> 56 == 0 { (steps * EVALS) as i64 } else { i64::MAX }
+}
+
+/// The first place, `least` or a later one, that is after all of these names' declarations.
+fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
+    let mut base = least;
+    for &name in names {
+        if (name as usize) < s.decl_of.len() && s.decl_of[name as usize] != 0 {
+            let pos = env.pos[s.decl_of[name as usize] as usize - 1];
+            if pos != NEVER && pos >= base {
+                base = pos + 1;
+            }
+        }
+    }
+    base
 }
 
 /// `check::Checker::compare_hints` on declarations of the store.
@@ -217,6 +235,8 @@ impl K2 {
             counts: Vec::zeroed(16),
             sound: false,
             base: 0,
+            data_base: 0,
+            has_data: false,
         }
     }
 
@@ -231,15 +251,10 @@ impl K2 {
     pub fn decl(&mut self, s: &Store, env: &Env, d: usize, place: u32, budget: u64) -> bool {
         self.reason = 0;
         if self.base == 0 {
-            self.base = if env.quot != NEVER { env.quot + 1 } else { 1 };
-            for name in [self.known.nat, self.known.nat_zero, self.known.nat_succ, self.known.string, self.known.byte_array, self.known.bool_true, self.known.bool_false] {
-                if (name as usize) < s.decl_of.len() && s.decl_of[name as usize] != 0 {
-                    let pos = env.pos[s.decl_of[name as usize] as usize - 1];
-                    if pos != NEVER && pos >= self.base {
-                        self.base = pos + 1;
-                    }
-                }
-            }
+            let known = [self.known.nat, self.known.nat_zero, self.known.nat_succ, self.known.string, self.known.byte_array, self.known.bool_true, self.known.bool_false];
+            self.base = after_all(s, env, &known, if env.quot != NEVER { env.quot + 1 } else { 1 });
+            let known = [self.known.uint8, self.known.uint8_of_nat, self.known.list_nil, self.known.list_cons, self.known.array_mk];
+            self.data_base = after_all(s, env, &known, 0);
         }
         // Not for K2: a declaration that names what isn't before it, and those among which the
         // constants stand that K2 brings in by itself.
@@ -247,7 +262,10 @@ impl K2 {
             self.reason = 9;
             return false;
         }
-        if self.heap.vals.len() > SESSION {
+        // Where one of the constants of a literal's data isn't declared yet, Lean doesn't see
+        // through it, and a session that has made such data knows more.
+        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base {
+            self.has_data = false;
             self.heap.reset();
             self.pairs.clear();
             self.fields.clear();
@@ -1152,6 +1170,9 @@ impl K2 {
             // `String` has eta, so a literal has its first projection.
             return Ok(self.heap.make(T_BYTES, mv.a, mv.b, 0, 0));
         }
+        if mv.tag() == T_BYTES && name == self.known.byte_array && i == 0 {
+            return self.data_of(s, env, mv, depth);
+        }
         if mv.tag() != T_APP {
             return Ok(0);
         }
@@ -1165,6 +1186,29 @@ impl K2 {
             return Ok(0);
         }
         Ok(self.heap.args[(mv.b + at) as usize])
+    }
+
+    /// `byte_array_lit_data`: the one field of a byte array's literal, `Array.mk` of the list of
+    /// its bytes, each as `UInt8.ofNat` of a number.
+    fn data_of(&mut self, s: &Store, env: &Env, literal: Value, depth: u32) -> Result<u32, Stop> {
+        let of_nat = self.heap.named(s, env, self.known.uint8_of_nat)?;
+        let uint8 = self.heap.named(s, env, self.known.uint8)?;
+        let cons = self.heap.named_at_zero(s, env, self.known.list_cons)?;
+        let nil = self.heap.named_at_zero(s, env, self.known.list_nil)?;
+        let mk = self.heap.named_at_zero(s, env, self.known.array_mk)?;
+        self.has_data = true;
+        let mut list = self.heap.apply_one(nil, uint8)?;
+        let mut k = literal.b;
+        while k > 0 {
+            k -= 1;
+            self.step(depth)?;
+            let byte = self.heap.small(s.text[(literal.a + k) as usize] as u64);
+            let byte = self.heap.apply_one(of_nat, byte)?;
+            let run = self.heap.run_of(&[uint8, byte, list]);
+            list = self.heap.apply(cons, run)?;
+        }
+        let run = self.heap.run_of(&[uint8, list]);
+        self.heap.apply(mk, run)
     }
 
     /// `field` of a definition's application whose body, below a binder for each argument, is

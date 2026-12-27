@@ -1251,6 +1251,22 @@ impl Heap {
         Ok(self.constant(s, d, 0))
     }
 
+    /// The constant of this name with one level, at 0, if it is visible.
+    pub fn named_at_zero(&mut self, s: &Store, env: &Env, name: u32) -> Result<u32, Stop> {
+        let d = self.visible(s, env, name)?;
+        if s.lists[s.decls[d as usize].params as usize] != 1 {
+            return Err(Stop::Later);
+        }
+        let zero = self.first_level(s, 0)?;
+        let from = self.sp;
+        if from >= STACK {
+            return Err(Stop::Later);
+        }
+        self.args[from] = zero;
+        let list = self.make_run(T_LIST, 0, 1, from, 1, false);
+        Ok(self.constant(s, d, list))
+    }
+
     pub fn visible(&self, s: &Store, env: &Env, name: u32) -> Result<u32, Stop> {
         if name as usize >= s.decl_of.len() || s.decl_of[name as usize] == 0 {
             return Err(Stop::Later);
