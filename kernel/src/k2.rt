@@ -1120,7 +1120,8 @@ impl K2 {
         if !self.same(s, env, found, ty, depth + 1)? {
             return Err(self.fail(8));
         }
-        if val.tag() == T_LAM {
+        if val.tag() == T_LAM && self.heap.look(ty).top() == 0 {
+            // As in `check_down`.
             self.heap.vals[v as usize].ty = ty;
         }
         Ok(())
@@ -1131,6 +1132,9 @@ impl K2 {
     ///
     /// A domain that is the wanted one as it stands is a type, since the wanted one is. Any
     /// other is checked to be a type before it is compared, as Lean does with each.
+    ///
+    /// The function keeps the wanted type only if that has no variables: another could name one that the function
+    /// doesn't have, and whose scope ends before the function is met again.
     fn check_down(&mut self, s: &Store, env: &Env, v: u32, ty: u32, depth: u32) -> Result<bool, Stop> {
         let w = self.pi_of(s, env, ty, depth)?;
         let mut wv = self.heap.look(w);
@@ -1190,9 +1194,12 @@ impl K2 {
             break;
         }
         self.heap.leave(mark);
+        let closed = self.heap.look(w).top() == 0;
         let there = &mut self.heap.vals[v as usize];
         there.bits |= OK;
-        there.ty = w;
+        if closed {
+            there.ty = w;
+        }
         Ok(true)
     }
 
@@ -2524,6 +2531,36 @@ mod tests {
         assert!(s.plain(DeclKind::Def, 0, 1, wrong, &[], prop, value, &[wrong], 2).is_ok());
         s.freeze();
         s
+    }
+
+    /// `axiom A : Prop`, and `def keep : A → A := fun y => let g : (x : A) → (let _ : A := y; A) := fun x => x; y`.
+    fn keep() -> Store {
+        let mut s = Store::new();
+        let (Ok(x), Ok(a), Ok(keep)) = (s.name_text(0, b"x"), s.name_text(0, b"A"), s.name_text(0, b"keep")) else { panic!() };
+        let (Ok(prop), Ok(first), Ok(second), Ok(of)) = (s.sort(0), s.bvar(0), s.bvar(1), s.constant(a, &[])) else { panic!() };
+        let Ok(same) = s.binder(true, 0, x, of, first) else { panic!() };
+        let Ok(result) = s.let_in(false, x, of, second, of) else { panic!() };
+        let Ok(wanted) = s.binder(false, 0, x, of, result) else { panic!() };
+        let Ok(body) = s.let_in(false, x, wanted, same, second) else { panic!() };
+        let (Ok(value), Ok(ty)) = (s.binder(true, 0, x, of, body), s.binder(false, 0, x, of, of)) else { panic!() };
+        assert!(s.plain(DeclKind::Axiom, 0, 0, a, &[], prop, 0, &[], 0).is_ok());
+        assert!(s.plain(DeclKind::Def, 0, 1, keep, &[], ty, value, &[keep], 1).is_ok());
+        s.freeze();
+        s
+    }
+
+    /// `fun x => x` is wanted to have a type that names `y`. It keeps its value when `y` is gone, but not that type.
+    #[test]
+    fn a_type_that_is_kept_names_no_variable_that_is_gone() {
+        let s = keep();
+        let env = Env { pos: Vec::from([0, 1]), quot: NEVER, rec_of: Vec::new(), aux: Vec::new(), failed: AtomicUsize::new(usize::MAX) };
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut k2 = K2::new(&s, levels, known(&s));
+        k2.sound = true;
+        assert!(k2.decl(&s, &env, 1, 1, 0), "given up for reason {}", k2.reason);
+        for value in k2.heap.vals.iter() {
+            assert!(value.ty == 0 || k2.heap.look(value.ty).top() <= value.top(), "a value of the kind {} keeps such a type", value.tag());
+        }
     }
 
     /// While others still read a file, a function may be the copy of a later term that isn't there yet.

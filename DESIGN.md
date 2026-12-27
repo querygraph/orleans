@@ -778,8 +778,10 @@ its one-step unfolding (`unfold`), and bits: checked (`OK`), known to be a proof
 1. **Variables.** A variable is its type `T` and the lesser of two numbers: one more than any variable's in
    the values that its binder is opened in, and how many scopes of the type `T` are open (`Heap::fresh`).
    Both are above the number of every variable of that type in those values, so the new one is none of them,
-   and two binders opened at different places often share a variable, and with it all that is known of the body. *Claim:* no fact kept about a value mentions a variable of a scope that is closed, other than
-   as a part of that value.
+   and two binders opened at different places often share a variable, and with it all that is known of the body. *Claim:* nothing kept with a value (its type, its reducts, its bits) mentions a variable that
+   isn't part of the value. So a function keeps the type that it was wanted to have only if that has no variables. Up to `9c51276` it always did, and Astra's review
+   showed a function without variables whose type named one of a closed scope. No wrong acceptance came of it. An equality is kept with two values, and may join one without variables
+   to one that has a variable of a closed scope: what is found through it rests on claim 5.
 2. **Levels.** Each universe has one number, by its canonical form (`Levels::canonical`), and the
    parameters of the declaration at hand are the session's own, by their place. *Claim:* by 4.38's rules
    two levels are equal just if their canonical forms are; where the form costs too much a level stands for itself,
@@ -825,7 +827,7 @@ What K2 does by this claim, and what it would have to give up without it:
 | classes of values found equal (`Equals`) | plain pairs |
 | the arguments of two applications of an abbreviation are compared before it is unfolded, if either has variables | only for a definition of a regular height, as Lean does |
 | two functions of one term are equal if what they hold is | down the binders |
-| a function is checked against the wanted type, and keeps that as its type | the function's own type is made and compared |
+| a function is checked against the wanted type, and keeps that as its type if it has no variables | the function's own type is made and compared |
 | a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
 
 All 18 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
@@ -894,10 +896,12 @@ lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and 
 has (`6957560`) accepts all ten. Known to be left, all of them true equations that Lean refuses for a number's size:
 
 - two abbreviations with a variable in them, of which Lean unfolds both before it looks at their arguments, and then has a power without variables; K2 compares the arguments;
+- an abbreviation that unfolds to a function or a function type with the power inside it, as `g n := fun _ => 2 ^ n`: K2 compares what the two functions hold, two equal
+  numbers, and never makes the power (found in Astra's review);
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
 - `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps.
 
-For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. K0 alone refuses the first two.
+For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. K0 alone refuses the first three.
 
 ### 17.9 Sessions and the order of work
 
@@ -912,6 +916,8 @@ which alone gives a rejection, and its place.
 - 51,958 broken copies of the Arena's tests, and 1,927 with their declarations in another order, Lean asked about whatever Orleans accepts:
   what differs is 29 files that redefine Lean's own constants, which Lean takes as they are, and one equation as in 17.8.
 - 451 files written against single rules (`tests/oracle/proofs.py`, `deep.py`, `numbers.py`), and `chains.py`.
+- Astra's review of 17 and 18 at `9c51276`, with 41 files of its own, each asked of Lean 4.38.0-rc2: claim 1 failed for the type that a function keeps, which is mended and has a
+  test (`a_type_that_is_kept_names_no_variable_that_is_gone`), and one form more for the list in 17.8. No false statement was accepted.
 - Not done: nothing of K2 is proved. Claims 1 and 5 are the ones to prove first.
 
 ## 18. Checking while the file is read (2026-12-27), for review
