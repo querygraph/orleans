@@ -446,38 +446,81 @@ unsafe fn numbers(high: Number, low: Number) -> u64 {
     both(high.end, high.count, low.end, low.count)
 }
 
-/// What `{"binderInfo":"WORD","body":N,"name":N,"type":N` says.
+/// The text of a function's or a function type's line before the number of its body, but for the
+/// id that a function's starts with.
 #[derive(Clone, Copy, Drop)]
-struct Binder {
+struct Front {
+    text: [u8; 64],
+    /// How many bytes count: 38 at least.
+    len: usize,
     info: u32,
+}
+
+/// Where the word for the binder's kind is in it.
+const LAM_WORD: usize = 22;
+const PI_WORD: usize = 26;
+
+/// By the low four bits of the word's second letter.
+static LAM: [Front; 16] = fronts(b",\"lam\":{\"binderInfo\":\"");
+static PI: [Front; 16] = fronts(b"{\"forallE\":{\"binderInfo\":\"");
+
+const fn fronts(before: &[u8]) -> [Front; 16] {
+    // No line has 64 zeros.
+    let mut all = [Front { text: [0; 64], len: 64, info: 0 }; 16];
+    all[b'e' as usize & 15] = front(before, b"default", 0);
+    all[b'm' as usize & 15] = front(before, b"implicit", 1);
+    all[b't' as usize & 15] = front(before, b"strictImplicit", 2);
+    all[b'n' as usize & 15] = front(before, b"instImplicit", 3);
+    all
+}
+
+const fn front(before: &[u8], word: &[u8], info: u32) -> Front {
+    let after = b"\",\"body\":";
+    let mut text = [0; 64];
+    let mut len = 0;
+    while len < before.len() {
+        text[len] = before[len];
+        len += 1;
+    }
+    let mut k = 0;
+    while k < word.len() {
+        text[len] = word[k];
+        len += 1;
+        k += 1;
+    }
+    k = 0;
+    while k < after.len() {
+        text[len] = after[k];
+        len += 1;
+        k += 1;
+    }
+    Front { text, len, info }
+}
+
+impl Front {
+    /// Whether the text at `p` is this.
+    #[inline(always)]
+    unsafe fn is_at(&self, p: *const u8) -> bool {
+        // Its first 32 bytes and its last 32 are all of them.
+        let text = self.text.as_ptr();
+        let rest = self.len - 32;
+        let first = thirty_two(p).simd_eq(thirty_two(text));
+        let last = thirty_two(p.add(rest)).simd_eq(thirty_two(text.add(rest)));
+        (first & last).to_bitmask() == 0xffff_ffff
+    }
+}
+
+/// `N,"name":N,"type":N`: what a binder is made of.
+#[derive(Clone, Copy, Drop)]
+struct Parts {
     body: Number,
     name: Number,
     ty: Number,
 }
 
 #[inline(always)]
-unsafe fn binder(p: *const u8) -> Option<Binder> {
-    if word(p) != eight(b"{\"binder") || word(p.add(7)) != eight(b"rInfo\":\"") {
-        return None;
-    }
-    let p = p.add(15);
-    let first = word(p);
-    let (info, p) = if first == eight(b"default\"") {
-        (0, p.add(8))
-    } else if first == eight(b"implicit") && word(p.add(1)) == eight(b"mplicit\"") {
-        (1, p.add(9))
-    } else if first == eight(b"instImpl") && word(p.add(5)) == eight(b"mplicit\"") {
-        (3, p.add(13))
-    } else if first == eight(b"strictIm") && word(p.add(7)) == eight(b"mplicit\"") {
-        (2, p.add(15))
-    } else {
-        return None;
-    };
-    if word(p) != eight(b",\"body\":") {
-        return None;
-    }
+unsafe fn parts(p: *const u8) -> Option<Parts> {
     // Three numbers of nine digits and the sixteen bytes between them are in these 64.
-    let p = p.add(8);
     let others = others_among(p) | others_among(p.add(32)) << 32;
     let k = others.trailing_zeros();
     let others = others.wrapping_shr(k + 8);
@@ -493,7 +536,7 @@ unsafe fn binder(p: *const u8) -> Option<Binder> {
     if word(body.end) != eight(b",\"name\":") || word(name.end) != eight(b",\"type\":") {
         return None;
     }
-    Some(Binder { info, body, name, ty })
+    Some(Parts { body, name, ty })
 }
 
 /// The number at `p`, if it has nine digits at most.
@@ -506,11 +549,11 @@ unsafe fn number(p: *const u8) -> Option<Number> {
     Some(Number { end: p.add(count), count })
 }
 
-/// Pushes the record of a function or a function type and leaves the scanner at the newline.
+/// Pushes the record of a function or a function type.
 #[inline(always)]
-unsafe fn push_binder(scan: &mut Scan, batch: &mut Batch, tag: Tag, id: Number, b: Binder, newline: *const u8) {
-    let first = numbers(id, b.name);
-    let second = numbers(b.body, b.ty);
+unsafe fn push_binder(batch: &mut Batch, tag: Tag, id: Number, of: Parts, info: u32) {
+    let first = numbers(id, of.name);
+    let second = numbers(of.body, of.ty);
     batch.row = first >> 32;
     batch.records.push(Record {
         tag,
@@ -518,64 +561,96 @@ unsafe fn push_binder(scan: &mut Scan, batch: &mut Batch, tag: Tag, id: Number, 
         a: (first & 0xffff_ffff) as u32,
         b: (second & 0xffff_ffff) as u32,
         c: (second >> 32) as u32,
-        d: b.info,
+        d: info,
     });
-    scan.at = newline as usize - scan.bytes.as_ptr() as usize;
 }
 
-/// Reads `{"forallE":{..},"ie":N}`, or says that the line isn't one of these.
-#[inline(never)]
-pub fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
-    unsafe {
-        let p = scan.bytes.as_ptr().add(scan.at);
-        if word(p) != eight(b"{\"forall") || word(p.add(3)) != eight(b"orallE\":") {
-            return false;
-        }
-        let Some(b) = binder(p.add(11)) else { return false };
-        let p = b.ty.end;
-        if word(p) & SEVEN != ID {
-            return false;
-        }
-        // `both` reads sixteen bytes before the end of a number, which are the line's.
-        let Some(id) = number(p.add(7)) else { return false };
-        if two(id.end) != CLOSE {
-            return false;
-        }
-        push_binder(scan, batch, Tag::Pi, id, b, id.end.add(1));
-    }
-    true
-}
+/// How a line starts that may be a function's, and how a function type's does.
+pub const FUNCTION: u64 = eight(b"{\"ie\":\0\0");
+pub const FUNCTION_TYPE: u64 = eight(b"{\"forall");
 
-/// Reads `{"ie":N,"lam":{..}}`, or says that the line isn't one of these.
+/// Reads lines that are `{"ie":N,"lam":{..}}`, one after another, and says whether there is any.
+/// The scanner is at one that starts as `FUNCTION`, with `ROOM`. Leaves it at the last one's
+/// newline.
 #[inline(never)]
-pub fn function(scan: &mut Scan, batch: &mut Batch) -> bool {
+pub fn functions(scan: &mut Scan, batch: &mut Batch) -> bool {
     // `both` reads up to nine bytes before the line.
     if scan.at < 16 {
         return false;
     }
     unsafe {
-        let p = scan.bytes.as_ptr().add(scan.at);
-        if word(p) & SIX != eight(b"{\"ie\":\0\0") {
-            return false;
+        let start = scan.bytes.as_ptr();
+        let last = start.add(scan.bytes.len() - ROOM);
+        let from = batch.records.len();
+        let mut line = start.add(scan.at);
+        loop {
+            let Some(id) = number(line.add(6)) else { break };
+            let front = LAM.get_unchecked((*id.end.add(LAM_WORD + 1) & 15) as usize);
+            if !front.is_at(id.end) {
+                break;
+            }
+            let Some(of) = parts(id.end.add(front.len)) else { break };
+            if four(of.ty.end) & 0xff_ffff != u32::from_le_bytes(*b"}}\n\0") {
+                break;
+            }
+            push_binder(batch, Tag::Lam, id, of, front.info);
+            line = of.ty.end.add(3);
+            if line > last || word(line) & SIX != FUNCTION {
+                break;
+            }
         }
-        let Some(id) = number(p.add(6)) else { return false };
-        if word(id.end) != eight(b",\"lam\":{") {
-            return false;
-        }
-        let Some(b) = binder(id.end.add(7)) else { return false };
-        let p = b.ty.end;
-        if *p != b'}' || two(p.add(1)) != CLOSE {
-            return false;
-        }
-        push_binder(scan, batch, Tag::Lam, id, b, p.add(2));
+        read(scan, batch, from, line)
     }
+}
+
+/// The same of lines that are `{"forallE":{..},"ie":N}` and start as `FUNCTION_TYPE`.
+#[inline(never)]
+pub fn function_types(scan: &mut Scan, batch: &mut Batch) -> bool {
+    unsafe {
+        let start = scan.bytes.as_ptr();
+        let last = start.add(scan.bytes.len() - ROOM);
+        let from = batch.records.len();
+        let mut line = start.add(scan.at);
+        loop {
+            let front = PI.get_unchecked((*line.add(PI_WORD + 1) & 15) as usize);
+            if !front.is_at(line) {
+                break;
+            }
+            let Some(of) = parts(line.add(front.len)) else { break };
+            let p = of.ty.end;
+            if word(p) & SEVEN != ID {
+                break;
+            }
+            let Some(id) = number(p.add(7)) else { break };
+            if two(id.end) != CLOSE {
+                break;
+            }
+            push_binder(batch, Tag::Pi, id, of, front.info);
+            line = id.end.add(2);
+            if line > last || word(line) != FUNCTION_TYPE {
+                break;
+            }
+        }
+        read(scan, batch, from, line)
+    }
+}
+
+/// Says that the lines before `line` are read, whose records are those from `from` on.
+#[inline(always)]
+unsafe fn read(scan: &mut Scan, batch: &mut Batch, from: usize, line: *const u8) -> bool {
+    let count = batch.records.len() - from;
+    if count == 0 {
+        return false;
+    }
+    batch.further += count - 1;
+    scan.at = line as usize - 1 - scan.bytes.as_ptr() as usize;
     true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{digits, function, function_type, operands, rows, Between};
-    use crate::record::{Batch, Tag};
+    use super::{digits, function_types, functions, operands, rows, Between};
+    use crate::record::{Batch, Record, Tag};
     use crate::scan::Scan;
 
     /// Whether this is what a file has after the row `id`'s last number.
@@ -729,11 +804,84 @@ mod tests {
                     let mut scan = Scan::new(text.as_bytes(), 0);
                     scan.at = before.len();
                     let mut batch = Batch::new();
-                    let taken = if lam { function(&mut scan, &mut batch) } else { function_type(&mut scan, &mut batch) };
+                    let taken = if lam { functions(&mut scan, &mut batch) } else { function_types(&mut scan, &mut batch) };
                     assert!(taken && scan.at == before.len() + line.len() - 1, "{}", line);
                     let r = batch.records[0];
                     assert!(r.tag == if lam { Tag::Lam } else { Tag::Pi }, "{}", line);
                     assert!(r.id as u64 == id && r.a as u64 == name && r.b as u64 == ty && r.c as u64 == body && r.d as usize == info, "{}", line);
+                }
+            }
+        }
+    }
+
+    /// What is read of these lines, each of which starts as it should, after a first one.
+    fn binders(lam: bool, lines: &[String]) -> (Vec<Record>, usize, usize) {
+        let mut text = String::from("{\"bvar\":0,\"ie\":0}\n");
+        let start = text.len();
+        for line in lines {
+            text = format!("{}{}\n", text, line);
+        }
+        let text = format!("{}{:300}", text, "");
+        let mut scan = Scan::new(text.as_bytes(), 0);
+        scan.at = start;
+        let mut batch = Batch::new();
+        let taken = if lam { functions(&mut scan, &mut batch) } else { function_types(&mut scan, &mut batch) };
+        assert!(taken == (batch.records.len() > 0));
+        assert!(!taken || batch.further + 1 == batch.records.len());
+        (batch.records, start, scan.at)
+    }
+
+    fn line(lam: bool, id: usize, info: &str) -> String {
+        let inner = format!("{{\"binderInfo\":\"{}\",\"body\":{},\"name\":{},\"type\":{}}}", info, id + 1, 7 * id, id * id);
+        if lam { format!("{{\"ie\":{},\"lam\":{}}}", id, inner) } else { format!("{{\"forallE\":{},\"ie\":{}}}", inner, id) }
+    }
+
+    #[test]
+    fn binders_are_read_one_after_another() {
+        let infos = ["default", "implicit", "strictImplicit", "instImplicit"];
+        for lam in [false, true] {
+            let mut lines = Vec::new();
+            let mut id = 1;
+            while id < 200 {
+                lines.push(line(lam, id * 37, infos[(id * id / 3) % 4]));
+                id += 1;
+            }
+            let (records, start, at) = binders(lam, &lines);
+            assert!(records.len() == 199);
+            let mut length = 0;
+            id = 0;
+            for r in &records {
+                id += 37;
+                length += lines[id / 37 - 1].len() + 1;
+                assert!(r.id as usize == id && r.a as usize == 7 * id && r.b as usize == id * id && r.c as usize == id + 1 && r.d as usize == (id / 37 * (id / 37) / 3) % 4);
+            }
+            assert!(at + 1 == start + length);
+        }
+    }
+
+    #[test]
+    fn no_other_byte_is_a_binders() {
+        for lam in [false, true] {
+            for info in ["default", "implicit", "strictImplicit", "instImplicit"] {
+                let whole = line(lam, 1234, info);
+                let (records, _, _) = binders(lam, &[line(lam, 5, info), whole.clone(), line(lam, 7, info)]);
+                assert!(records.len() == 3);
+                // The start is looked at before.
+                let mut k = if lam { 6 } else { 8 };
+                while k < whole.len() {
+                    let was = whole.as_bytes()[k];
+                    for byte in [b' ', b'x', b'"', b'}', b'1' + (was & 7)] {
+                        if byte == was || was >= b'0' && was <= b'9' && byte >= b'0' && byte <= b'9' {
+                            continue;
+                        }
+                        let mut bytes = whole.as_bytes().to_vec();
+                        bytes[k] = byte;
+                        let other = String::from_utf8_lossy(&bytes).to_string();
+                        let (records, _, at) = binders(lam, &[line(lam, 5, info), other.clone(), line(lam, 7, info)]);
+                        assert!(records.len() == 1, "{} at {}", other, k);
+                        assert!(at == 18 + line(lam, 5, info).len(), "{}", other);
+                    }
+                    k += 1;
                 }
             }
         }

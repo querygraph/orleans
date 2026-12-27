@@ -6,7 +6,7 @@
 //! something by it; only the first line's and a metadata's own may be passed over.
 
 use crate::scan::Scan;
-use crate::usual::{Between, ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function, function_type};
+use crate::usual::{Between, FUNCTION, FUNCTION_TYPE, ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function_types, functions};
 use orleans_term::Fault;
 
 /// Why a file was refused.
@@ -99,6 +99,8 @@ pub struct Batch {
     pub pairs: Vec<[u32; 2]>,
     /// How many runs these are.
     pub runs: usize,
+    /// How many lines more were read at once than at one a time, but for these runs.
+    pub further: usize,
     /// For the usual lines: the id of the last row, if it was one of them, and how an application
     /// ends that comes next.
     pub row: u64,
@@ -122,7 +124,7 @@ pub struct Batch {
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), pairs: Vec::new(), runs: 0, row: 0, coming: Between::NONE, words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
+        Batch { records: Vec::new(), pairs: Vec::new(), runs: 0, further: 0, row: 0, coming: Between::NONE, words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
     }
 
     /// Makes a run of the last record if it is an application that `general` read.
@@ -145,6 +147,7 @@ impl Batch {
         self.records.clear();
         self.pairs.clear();
         self.runs = 0;
+        self.further = 0;
         self.words.clear();
         self.text.clear();
         self.lists.clear();
@@ -1258,11 +1261,11 @@ fn usual(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
     if first == eight(b"{\"app\":{") {
         return applications(scan, batch, runs);
     }
-    if first == eight(b"{\"forall") {
-        return function_type(scan, batch);
+    if first == FUNCTION_TYPE {
+        return function_types(scan, batch);
     }
-    if first & SIX == eight(b"{\"ie\":\0\0") {
-        return function(scan, batch) || let_or_projection(scan, batch);
+    if first & SIX == FUNCTION {
+        return functions(scan, batch) || let_or_projection(scan, batch);
     }
     if first & SIX == eight(b"{\"in\":\0\0") {
         return name(scan, batch);
@@ -1306,11 +1309,12 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
             scan.at = start;
             scan.fault = false;
             if let Err(what) = general(&mut scan, batch) {
-                batch.line = line + batch.more();
+                line += batch.more() + batch.further;
+                batch.line = line;
                 batch.refused = Some(what);
                 batch.fault = scan.fault;
                 if scan.dirty && batch.dirty == 0 {
-                    batch.dirty = line + batch.more() + 1;
+                    batch.dirty = line + 1;
                 }
                 return false;
             }
@@ -1319,7 +1323,7 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
             }
         }
         if scan.dirty && batch.dirty == 0 {
-            batch.dirty = line + batch.more() + 1;
+            batch.dirty = line + batch.more() + batch.further + 1;
         }
         if !scan.next_line() {
             return true;
