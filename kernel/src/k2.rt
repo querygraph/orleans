@@ -40,9 +40,10 @@ const EVALS: u64 = 8;
 const PROBE: u64 = 256;
 /// How deep K2's functions call themselves.
 const DEPTH: u32 = 20_000;
-/// How many values a session may hold when a declaration starts. On Mathlib, with 16 threads,
-/// four times as many save 6% of the steps and take 5% longer: they are more than a CPU's cache.
-const SESSION: usize = 1 << 18;
+/// How many values a session may hold when a declaration starts. On Mathlib, with 8 threads, twice
+/// as many save half a percent of the instructions and take 2% longer, being more than a CPU's
+/// cache, and half as many need 3% more of them.
+const SESSION: usize = 1 << 17;
 
 /// The operations on literals: one more than their place among `Heap`'s names. The first
 /// fourteen are `check::NAT_OPS`.
