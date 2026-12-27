@@ -858,8 +858,9 @@ impl Checker {
         let mut args: Vec<u32> = Vec::new();
         let f = self.args_of(s, e, &mut args);
         let head = self.look(s, f);
-        let r = if head.kind == CONST && b.virt_type.len() > 0 && head.a >= b.virt_base {
-            let v = (head.a - b.virt_base) as usize;
+        // A name made after the auxiliary types' is that of a recursor which the file lacks.
+        let v = if head.kind == CONST && head.a >= b.virt_base { (head.a - b.virt_base) as usize } else { b.virt_type.len() };
+        let r = if v < b.virt_type.len() {
             let k = b.virt_type[v] as usize;
             if args.len() < b.nparams {
                 return Err(Stop::Reject(reject::NESTED_ILL));
