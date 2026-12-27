@@ -64,10 +64,11 @@ const WAIT: Duration = Duration::from_micros(100);
 const READS: usize = 1;
 const SLOTS: usize = 4;
 /// Pieces of the file that are read to see whether it is in memory, and the nanoseconds that they
-/// may take all together then: that is 2 GB a second.
+/// may take all together then: that is 3.5 GB a second. If the answer is wrong, a file in memory is
+/// read hardly slower, but one on a disk is waited for.
 const PROBES: u64 = 4;
 const PROBE: usize = 1 << 18;
-const SOON: u64 = 500_000;
+const SOON: u64 = 300_000;
 
 /// A row that waits for one below it. Its own words are in the store, and its head is still 0.
 #[derive(Clone, Copy, Drop)]
@@ -1009,7 +1010,9 @@ fn count(file: &File, size: u64) -> usize {
 /// How long some pieces of the file take: more than `SOON` if the system has to get them from a disk.
 #[unconfined]
 fn probe(file: &File, size: u64) -> u64 {
-    let mut piece: Vec<u8> = Vec::zeroed(PROBE);
+    // Written once before, for the system makes the piece's own pages at the first write.
+    let mut piece: Vec<u8> = Vec::new();
+    piece.resize(PROBE, 1);
     let since = Instant::now();
     let mut k = 0;
     while k < PROBES {
