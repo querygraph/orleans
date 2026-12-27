@@ -22,7 +22,7 @@
 //! large elimination.
 
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
-use crate::heap::{larger, Down, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
+use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{Fields, Pairs};
 use crate::level::{Levels, Stop};
@@ -1013,7 +1013,7 @@ impl K2 {
             let t = s.nodes[term as usize];
             let p = s.nodes[want as usize];
             let dom = self.heap.eval_as_is(s, env, &frame, t.a)?;
-            if !self.heap.is_in(s, env, &other, p.a, dom)? {
+            if !self.heap.are_one(t.a, &frame, p.a, &other) && !self.heap.is_in(s, env, &other, p.a, dom)? {
                 let wanted = self.heap.eval_in(s, env, &other, p.a)?;
                 self.check_type(s, env, dom, depth)?;
                 if !self.same(s, env, dom, wanted, depth + 1)? {
@@ -1800,13 +1800,13 @@ impl K2 {
                 }
             }
         }
-        let mut dx = self.heap.domain(s, env, x)?;
-        let dy = self.heap.domain(s, env, y)?;
-        if !self.same(s, env, dx, dy, depth + 1)? {
-            return Ok(false);
-        }
         let mut top = larger(vx.top(), vy.top());
         if vx.tag() == T_TLAM || vy.tag() == T_TLAM {
+            let dx = self.heap.domain(s, env, x)?;
+            let dy = self.heap.domain(s, env, y)?;
+            if !self.same(s, env, dx, dy, depth + 1)? {
+                return Ok(false);
+            }
             let v = self.heap.fresh(top, dx)?;
             let bx = self.result(s, env, x, v, depth)?;
             let by = self.result(s, env, y, v, depth)?;
@@ -1817,29 +1817,38 @@ impl K2 {
         let mut ty = vy.a;
         let mut fx = self.heap.open(s, vx, binders(s, tx, kind))?;
         let mut fy = self.heap.open(s, vy, binders(s, ty, kind))?;
+        let mut first = true;
         loop {
-            tx = s.nodes[tx as usize].b;
-            ty = s.nodes[ty as usize].b;
-            let v = if reads(s, tx) || reads(s, ty) {
-                let v = self.heap.fresh(top, dx)?;
+            let (nx, ny) = (s.nodes[tx as usize], s.nodes[ty as usize]);
+            tx = nx.b;
+            ty = ny.b;
+            let mut v = 0;
+            if reads(s, tx) || reads(s, ty) {
+                // The variable needs its type.
+                let dx = if first { self.heap.domain(s, env, x)? } else { self.heap.eval_in(s, env, &fx, nx.a)? };
+                if !self.heap.are_one(nx.a, &fx, ny.a, &fy) && !self.heap.is_in(s, env, &fy, ny.a, dx)? {
+                    let dy = if first { self.heap.domain(s, env, y)? } else { self.heap.eval_in(s, env, &fy, ny.a)? };
+                    if !self.same(s, env, dx, dy, depth + 1)? {
+                        self.heap.close(fx);
+                        return Ok(false);
+                    }
+                }
+                v = self.heap.fresh(top, dx)?;
                 top = larger(top, self.heap.look(v).top());
-                v
-            } else {
-                0
-            };
+            } else if !self.same_in(s, env, nx.a, &fx, ny.a, &fy, depth)? {
+                self.heap.close(fx);
+                return Ok(false);
+            }
             self.heap.bind(&mut fx, v);
             self.heap.bind(&mut fy, v);
             if kind_of(s, tx) != kind || kind_of(s, ty) != kind {
                 break;
             }
-            dx = self.heap.eval_in(s, env, &fx, s.nodes[tx as usize].a)?;
-            if !self.heap.is_in(s, env, &fy, s.nodes[ty as usize].a, dx)? {
-                let dy = self.heap.eval_in(s, env, &fy, s.nodes[ty as usize].a)?;
-                if !self.same(s, env, dx, dy, depth + 1)? {
-                    self.heap.close(fx);
-                    return Ok(false);
-                }
-            }
+            first = false;
+        }
+        if self.heap.are_one(tx, &fx, ty, &fy) {
+            self.heap.close(fx);
+            return Ok(true);
         }
         let bx = self.heap.eval_in(s, env, &fx, tx)?;
         if self.heap.is_in(s, env, &fy, ty, bx)? {
@@ -1849,6 +1858,20 @@ impl K2 {
         let by = self.heap.eval_in(s, env, &fy, ty)?;
         self.heap.close(fx);
         self.same(s, env, bx, by, depth + 1)
+    }
+
+    /// `same` of what two terms are in two frames. Most parts of two terms that are compared are
+    /// copies of one term over the same values, and those aren't evaluated for it.
+    fn same_in(&mut self, s: &Store, env: &Env, tx: u32, fx: &Frame, ty: u32, fy: &Frame, depth: u32) -> Result<bool, Stop> {
+        if self.heap.are_one(tx, fx, ty, fy) {
+            return Ok(true);
+        }
+        let x = self.heap.eval_in(s, env, fx, tx)?;
+        if self.heap.is_in(s, env, fy, ty, x)? {
+            return Ok(true);
+        }
+        let y = self.heap.eval_in(s, env, fy, ty)?;
+        self.same(s, env, x, y, depth + 1)
     }
 
     /// Two runs of arguments of one length, the last first, but for those that `proofs_of` the

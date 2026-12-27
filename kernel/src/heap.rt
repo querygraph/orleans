@@ -1647,6 +1647,40 @@ impl Heap {
         Run { at: closure.b, n: if t.mask_is_exact() { t.mask.count_ones() } else { t.loose() } }
     }
 
+    /// Whether two terms, each in a frame of its own, have one value for being copies of one term
+    /// that read the same values there. `false` says nothing.
+    #[inline(always)]
+    pub fn are_one(&self, tx: u32, fx: &Frame, ty: u32, fy: &Frame) -> bool {
+        let x = self.node(tx);
+        let y = self.node(ty);
+        if x.copy != y.copy || (x.head | y.head) & expr::INEXACT != 0 || x.has_param() && fx.sub != fy.sub {
+            return false;
+        }
+        // Two copies read as many variables.
+        let (mut mx, mut my) = (x.mask, y.mask);
+        if mx == 0 {
+            return true;
+        }
+        let words = self.args.as_ptr();
+        let (kx, ky) = (mx.trailing_zeros(), my.trailing_zeros());
+        if (mx >> kx) | (my >> ky) < 16 {
+            // In bounds as in `row`.
+            let a = unsafe { Four::among(words.add(fx.top - kx as usize), (mx >> kx) as usize) };
+            let b = unsafe { Four::among(words.add(fy.top - ky as usize), (my >> ky) as usize) };
+            return a.is(&b);
+        }
+        while mx != 0 {
+            let (i, j) = (mx.trailing_zeros() as usize, my.trailing_zeros() as usize);
+            // In bounds: a frame has every variable that its term reads.
+            if unsafe { *words.add(fx.top - 1 - i) != *words.add(fy.top - 1 - j) } {
+                return false;
+            }
+            mx &= mx - 1;
+            my &= my - 1;
+        }
+        true
+    }
+
     /// Whether two closures of different terms are one function: the same levels and the same
     /// captured values, and terms that differ only in where the variables they read are bound.
     pub fn are_copies(&mut self, s: &Store, x: Value, y: Value) -> bool {
