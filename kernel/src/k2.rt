@@ -232,7 +232,7 @@ impl K2 {
         }
         // Not for K2: a declaration that names what isn't before it, and those among which the
         // constants stand that K2 brings in by itself.
-        if s.shared.len() == 0 || s.decls[d].params as usize >= s.lists.len() || !self.sound || place < self.base {
+        if s.decls[d].params as usize >= s.lists.len() || !self.sound || place < self.base {
             self.reason = 9;
             return false;
         }
@@ -246,7 +246,7 @@ impl K2 {
         }
         self.fuel = if budget != 0 { budget } else { FUEL };
         self.eager = false;
-        self.heap.next_declaration(place, self.fuel * EVALS);
+        self.heap.next_declaration(s, env, place, self.fuel * EVALS);
         match self.decl_core(s, env, d) {
             Ok(()) => true,
             Err(_) => {
@@ -926,8 +926,9 @@ impl K2 {
 
     /// `whnf_core` on a value: functions at arguments, `let`s, projections of constructors and
     /// recursors on constructors at the head, as far as they go.
+    #[inline(always)]
     fn core(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
-        let val = self.heap.look(v);
+        let val = &self.heap.vals[v as usize];
         let tag = val.tag();
         if tag != T_APP && tag != T_PROJ && tag != T_LET {
             return Ok(v);
@@ -935,6 +936,12 @@ impl K2 {
         if val.core != 0 {
             return Ok(val.core);
         }
+        self.new_core(s, env, v, depth)
+    }
+
+    /// The same of an application, a projection or a `let` whose form nobody asked for yet.
+    #[inline(never)]
+    fn new_core(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
         let mut w = v;
         loop {
             let next = self.core_step(s, env, w, depth)?;

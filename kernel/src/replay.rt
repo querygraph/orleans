@@ -1550,7 +1550,8 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
 /// those alone.
 pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
     let threads = if threads == 0 { 1 } else { threads };
-    prepare(store, threads);
+    // Where K2 checks, K0 has little to do but the inductive types.
+    prepare(store, threads, !run.k2 || run.k1 == 2);
     let store: &Store = store;
     if run.k2 {
         if let Some(plan) = plan(store, threads, run.v438, true, true, run.slow) {

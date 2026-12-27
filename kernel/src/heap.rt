@@ -37,6 +37,7 @@ use crate::term::{own_u32, Memo, APP, BIGNAT, BVAR, BYTES, CONST, LAM, LET, MDAT
 use orleans_nat as nat;
 use orleans_term::expr::{self, Node};
 use orleans_term::{DeclKind, Store};
+use std::ptr;
 
 /// `a` the head, `b` where its `c` arguments start in `args`.
 pub const T_APP: u32 = 1;
@@ -110,6 +111,8 @@ const COPIED: u32 = 3;
 /// The index of a session that grew it past this is given back.
 const INDEX_KEPT: usize = 1 << 19;
 
+/// How many levels are kept from one session to the next, beside the store's.
+const LEVELS: usize = 1 << 16;
 /// How many steps the canonical form of a level may take.
 const CANONICAL: u64 = 10_000;
 
@@ -213,6 +216,11 @@ struct Sub {
 
 #[derive(Drop)]
 pub struct Heap {
+    /// The store, its terms and the environment that the declaration at hand is checked in: all
+    /// of them outlive the checking. The evaluator calls itself with a term and nothing else.
+    store: *const Store,
+    nodes: *const Node,
+    env: *const Env,
     pub vals: Vec<Value>,
     pub args: Vec<u32>,
     index: Vec<u32>,
@@ -221,11 +229,12 @@ pub struct Heap {
     scopes: Vec<u32>,
     /// The first free place of the stack.
     sp: usize,
-    /// Of the frame in force the top, the levels with `AS_IS`, and the number.
+    /// Of the frame in force the top, the levels with `AS_IS`, and the number, or 0 until
+    /// somebody needs it.
     top: usize,
     sub: u32,
     ctx: u32,
-    /// How many frames there were.
+    /// How many frames were given a number.
     frames: u32,
     closed: Vec<Closed>,
     seen: Vec<Seen>,
@@ -237,6 +246,8 @@ pub struct Heap {
     /// How many terms `is` and `is_copy` may still look at.
     room: u32,
     pub levels: Levels,
+    /// How many levels the store has.
+    stored_levels: usize,
     subs: Vec<Sub>,
     sub_of: Memo,
     /// The first list of parameters of each hash; the store's, so it is never forgotten.
@@ -271,6 +282,25 @@ fn mix(h: u64, x: u64) -> u64 {
 /// The best mixed 24 bits.
 fn top24(h: u64) -> u32 {
     (h >> 40) as u32
+}
+
+/// The place in `seen` of an application by its key and the values it reads.
+#[inline(always)]
+fn seen_slot(k: u64, x: u64, y: u64, z: u32) -> usize {
+    (mix(mix(k.wrapping_mul(0x9e37_79b9_7f4a_7c15), x), y ^ ((z as u64) << 20)) >> (64 - SEEN_BITS)) as usize
+}
+
+/// The same in `wide`.
+#[inline(always)]
+fn wide_slot(k: u64, w: &[u64; 7]) -> usize {
+    let mut h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = mix(h, w[0]);
+    h = mix(h, w[1]);
+    h = mix(h, w[2]);
+    h = mix(h, w[3]);
+    h = mix(h, w[4]);
+    h = mix(h, w[5] ^ (w[6] << 20));
+    (h >> (64 - WIDE_BITS)) as usize
 }
 
 /// Two words at `at`, which are inside what it points into.
@@ -337,6 +367,9 @@ const NOTHING: Value = Value { kind: 0, a: 0, b: 0, c: 0, ty: 0, core: 0, unfold
 impl Heap {
     pub fn new(levels: Levels, op_names: Vec<u32>) -> Heap {
         let mut heap = Heap {
+            store: ptr::null(),
+            nodes: ptr::null(),
+            env: ptr::null(),
             vals: Vec::new(),
             args: Vec::zeroed(STACK),
             index: Vec::zeroed(INDEX),
@@ -353,6 +386,7 @@ impl Heap {
             lists: cells(LIST_BITS),
             opens: cells(OPEN_BITS),
             room: 0,
+            stored_levels: levels.len(),
             levels,
             subs: Vec::new(),
             sub_of: Memo::new(),
@@ -399,13 +433,17 @@ impl Heap {
         self.bigs.truncate(0);
         self.subs.truncate(1);
         self.sub_of.clear();
-        self.own.truncate(0);
         self.level_of.clear();
-        self.level_first.clear();
-        self.form_of.clear();
-        self.forms.truncate(0);
-        self.form_first.truncate(0);
-        self.levels.reset();
+        // Levels name no value, and a file has few that differ: they stay, and what was found of
+        // them, until they are many.
+        if self.levels.len() > self.stored_levels + LEVELS {
+            self.own.truncate(0);
+            self.level_first.clear();
+            self.form_of.clear();
+            self.forms.truncate(0);
+            self.form_first.truncate(0);
+            self.levels.reset();
+        }
         let mut k = 0;
         while k < self.closed.len() {
             self.closed[k].key = NO_KEY;
@@ -430,7 +468,11 @@ impl Heap {
     }
 
     /// Before a declaration: what the last one left on the stacks goes, and it gets its limits.
-    pub fn next_declaration(&mut self, place: u32, limit: u64) {
+    /// Nothing is evaluated before the first.
+    pub fn next_declaration(&mut self, s: &Store, env: &Env, place: u32, limit: u64) {
+        self.store = s;
+        self.nodes = s.nodes.as_ptr();
+        self.env = env;
         self.sp = 0;
         self.steps = 0;
         self.limit = limit;
@@ -539,10 +581,17 @@ impl Heap {
 
     /// The value of the tag, two words and the `n` words of `args` from `from` on. `values` says
     /// that those are values.
+    fn make_run(&mut self, tag: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
+        let (slot, kind, there) = self.find_run(tag, a, c, from, n);
+        if there != 0 { there } else { self.add_run(slot, kind, a, c, from, n, values) }
+    }
+
+    /// The same if it is there, or 0; then where in the index it goes, and its `Value::kind`.
     ///
     /// The raw reads here and in `add_run` are of words of `args` below its length, which whoever
     /// calls answers for, and of values that the index has.
-    fn make_run(&mut self, tag: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
+    #[inline(always)]
+    fn find_run(&self, tag: u32, a: u32, c: u32, from: usize, n: usize) -> (usize, u32, u32) {
         let words = self.args.as_ptr();
         let run = unsafe { words.add(from) };
         let mut h = mix(tag as u64, key(a, c));
@@ -563,7 +612,7 @@ impl Heap {
         loop {
             let there = unsafe { *index.add(slot) };
             if there == 0 {
-                break;
+                return (slot, kind, 0);
             }
             // The nine bits of the hash above the number are the same.
             if (there >> ID_BITS) == h >> 15 {
@@ -576,16 +625,15 @@ impl Heap {
                         k += 2;
                     }
                     if k == n || k + 1 == n && unsafe { *other.add(k) == *run.add(k) } {
-                        return there & ID;
+                        return (slot, kind, there & ID);
                     }
                 }
             }
             slot = (slot + 1) & mask;
         }
-        self.add_run(slot, kind, a, c, from, n, values)
     }
 
-    /// The value that `make_run` didn't find, at the free place `slot` of the index.
+    /// The value that `find_run` didn't find, at the free place `slot` of the index.
     #[inline(never)]
     fn add_run(&mut self, slot: usize, kind: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
         self.args.reserve(n);
@@ -615,7 +663,8 @@ impl Heap {
     /// `f` at the arguments in `args` from `from` up to `to`, one at least; `f` is no application.
     #[inline(always)]
     fn make_app(&mut self, f: u32, from: usize, to: usize) -> u32 {
-        self.make_run(T_APP, f, (to - from) as u32, from, to - from, true)
+        let (slot, kind, there) = self.find_run(T_APP, f, (to - from) as u32, from, to - from);
+        if there != 0 { there } else { self.add_run(slot, kind, f, (to - from) as u32, from, to - from, true) }
     }
 
     /// `f` at a run of arguments, with nothing reduced.
@@ -1039,22 +1088,21 @@ impl Heap {
     fn enter(&mut self, top: usize, sub: u32) {
         self.top = top;
         self.sub = sub;
-        self.frames += 1;
-        self.ctx = self.frames;
+        self.ctx = 0;
     }
 
     /// A term's value in a frame, with functions applied where they meet their arguments: for a
     /// term that was checked, or is a part of one.
     pub fn eval_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
         self.enter(f.top, f.sub);
-        let v = self.eval(s, env, term);
+        let v = self.eval(term);
         if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
     /// A term's value in a frame, as it stands: for a term to be checked.
     pub fn eval_as_is(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
         self.enter(f.top, f.sub | AS_IS);
-        let v = self.eval(s, env, term);
+        let v = self.eval(term);
         if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
@@ -1064,7 +1112,7 @@ impl Heap {
             return Err(Stop::Later);
         }
         self.enter(0, if as_is { sub | AS_IS } else { sub });
-        let v = self.eval(s, env, term);
+        let v = self.eval(term);
         if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
@@ -1073,8 +1121,44 @@ impl Heap {
     /// `false` says only that somebody has to evaluate it.
     pub fn is_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32, v: u32) -> Result<bool, Stop> {
         self.enter(f.top, f.sub);
+        // The two are mostly copies of one term over the same values, and `v` was just found.
+        if self.known(s, term, self.sub) == v || self.known(s, term, self.sub | AS_IS) == v {
+            return Ok(true);
+        }
         self.room = ROOM;
         self.is(s, env, term, v)
+    }
+
+    /// What an application that reads variables evaluated to under the levels `sub`, if a table
+    /// has it, or 0.
+    fn known(&self, s: &Store, term: u32, sub: u32) -> u32 {
+        let t = &s.nodes[term as usize];
+        let head = t.head;
+        if head & 15 != APP || head >> expr::LOOSE_SHIFT == 0 || head & expr::INEXACT != 0 {
+            return 0;
+        }
+        let mut mask = t.mask;
+        let count = mask.count_ones();
+        if count > 13 {
+            return 0;
+        }
+        let k = key(t.copy, if head & expr::HAS_PARAM != 0 { sub } else { sub & AS_IS });
+        let last = self.top - 1;
+        let mut w: [u64; 7] = [0; 7];
+        let mut n = 0;
+        while mask != 0 {
+            let v = self.args[last - mask.trailing_zeros() as usize] as u64;
+            w[n >> 1] |= v << ((n as u32 & 1) << 5);
+            mask &= mask - 1;
+            n += 1;
+        }
+        if count <= 5 {
+            let there = &self.seen[seen_slot(k, w[0], w[1], w[2] as u32)];
+            return if there.key == k && there.x == w[0] && there.y == w[1] && there.z == w[2] as u32 { there.v } else { 0 };
+        }
+        let there = &self.wide[wide_slot(k, &w)];
+        let same = there.key == k && there.x[0] == w[0] && there.x[1] == w[1] && there.x[2] == w[2] && there.x[3] == w[3] && there.x[4] == w[4] && there.x[5] == w[5] && there.z == w[6] as u32;
+        if same { there.v } else { 0 }
     }
 
     fn is(&mut self, s: &Store, env: &Env, term: u32, v: u32) -> Result<bool, Stop> {
@@ -1084,7 +1168,7 @@ impl Heap {
             return Ok(self.args[self.top - 1 - t.a as usize] == v);
         }
         if t.head >> expr::LOOSE_SHIFT == 0 {
-            let there = self.eval(s, env, term);
+            let there = self.eval(term);
             return if there != 0 { Ok(there == v) } else { Err(Stop::Later) };
         }
         if self.room == 0 {
@@ -1120,7 +1204,7 @@ impl Heap {
                 return self.is(s, env, rest, val.a);
             }
             // The head's value is an application itself, of the first `k`.
-            let h = self.eval(s, env, rest);
+            let h = self.eval(rest);
             if h == 0 {
                 return Err(Stop::Later);
             }
@@ -1220,31 +1304,51 @@ impl Heap {
         kind == MDATA && self.is_copy(s, ta.a, tb.a, k, ma, mb)
     }
 
+    /// The store and the environment of the declaration at hand.
+    #[inline(always)]
+    fn world<'a>(&self) -> (&'a Store, &'a Env) {
+        // Whoever calls the evaluator was given both by `next_declaration`'s caller.
+        unsafe { (&*self.store, &*self.env) }
+    }
+
+    /// A term of the store.
+    #[inline(always)]
+    fn node<'a>(&self, term: u32) -> &'a Node {
+        unsafe { &*self.nodes.add(term as usize) }
+    }
+
     /// A term's value in the frame in force, or 0 if the declaration has to be given up.
     ///
     /// Every variable that the term reads has a value there: a declaration's terms are closed
     /// (`eval_closed`), and who goes under a binder binds its variable.
     #[inline(always)]
-    fn eval(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
-        let head = s.nodes[term as usize].head;
-        if head & 15 == BVAR {
-            return self.args[self.top - 1 - s.nodes[term as usize].a as usize];
+    fn eval(&mut self, term: u32) -> u32 {
+        let t = self.node(term);
+        if t.head & 15 == BVAR {
+            return unsafe { *self.args.as_ptr().add(self.top - 1 - t.a as usize) };
         }
+        self.eval_more(term, t.head)
+    }
+
+    /// The same of a term that is no variable, and has this head.
+    #[inline(always)]
+    fn eval_more(&mut self, term: u32, head: u32) -> u32 {
         if head >> expr::LOOSE_SHIFT != 0 {
-            return self.eval_open(s, env, term);
+            return self.eval_open(term);
         }
         let k = key(term, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
         let slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - CLOSED_BITS)) as usize;
-        if self.closed[slot].key == k {
-            return self.closed[slot].v as u32;
+        // In bounds: the table has `1 << CLOSED_BITS` places.
+        let there = unsafe { &*self.closed.as_ptr().add(slot) };
+        if there.key == k {
+            return there.v as u32;
         }
-        self.eval_new_closed(s, env, term, k, slot)
+        self.eval_new_closed(term, k, slot)
     }
 
     #[inline(never)]
-    fn eval_new_closed(&mut self, s: &Store, env: &Env, term: u32, k: u64, slot: usize) -> u32 {
-        let kind = s.nodes[term as usize].head & 15;
-        let v = if kind == APP { self.eval_app(s, env, term) } else { self.eval_other(s, env, term) };
+    fn eval_new_closed(&mut self, term: u32, k: u64, slot: usize) -> u32 {
+        let v = if self.node(term).head & 15 == APP { self.eval_app(term) } else { self.eval_other(term) };
         if v != 0 {
             self.closed[slot] = Closed { key: k, v: v as u64 };
         }
@@ -1254,99 +1358,93 @@ impl Heap {
     /// The value of a term that reads variables and isn't one. An application is what the
     /// variables that it reads make of it, so it is looked up by their values.
     #[inline(never)]
-    fn eval_open(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
-        let t = &s.nodes[term as usize];
+    fn eval_open(&mut self, term: u32) -> u32 {
+        let t = self.node(term);
         let head = t.head;
-        if head & 15 != APP {
-            return self.eval_other(s, env, term);
+        if head & (15 | expr::INEXACT) != APP {
+            return if head & 15 == APP { self.eval_far(term) } else { self.eval_other(term) };
         }
         let mut mask = t.mask;
-        if head & expr::INEXACT != 0 {
-            return self.eval_far(s, env, term);
-        }
-        let last = unsafe { self.args.as_ptr().add(self.top - 1) };
+        // Past the frame's last word: the variable `i` is at `!i` from here.
+        let end = unsafe { self.args.as_ptr().add(self.top) };
+        let first = |mask: u32| unsafe { *end.offset(!(mask.trailing_zeros() as isize)) };
         let k = key(t.copy, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
-        let mut x = unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64;
+        let mut x = first(mask) as u64;
         let mut y = 0;
         let mut z = 0;
         mask &= mask - 1;
         if mask != 0 {
-            x |= (unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64) << 32;
+            x |= (first(mask) as u64) << 32;
             mask &= mask - 1;
             if mask != 0 {
-                y = unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64;
+                y = first(mask) as u64;
                 mask &= mask - 1;
                 if mask != 0 {
-                    y |= (unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64) << 32;
+                    y |= (first(mask) as u64) << 32;
                     mask &= mask - 1;
                     if mask != 0 {
-                        z = unsafe { *last.sub(mask.trailing_zeros() as usize) };
+                        z = first(mask);
                         mask &= mask - 1;
                         if mask != 0 {
-                            return self.eval_far(s, env, term);
+                            return self.eval_far(term);
                         }
                     }
                 }
             }
         }
-        let h = mix(mix(k.wrapping_mul(0x9e37_79b9_7f4a_7c15), x), y ^ ((z as u64) << 20));
-        let slot = (h >> (64 - SEEN_BITS)) as usize;
-        let there = &self.seen[slot];
+        let slot = seen_slot(k, x, y, z);
+        // In bounds: the table has `1 << SEEN_BITS` places.
+        let there = unsafe { &*self.seen.as_ptr().add(slot) };
         if there.key == k && there.x == x && there.y == y && there.z == z {
             return there.v;
         }
-        let v = self.eval_app(s, env, term);
+        let v = self.eval_app(term);
         if v != 0 {
             self.seen[slot] = Seen { key: k, x, y, z, v };
         }
         v
     }
 
-    /// The value of an application that `seen` has no room for, kept for its frame if more than
-    /// one term has it.
+    /// The value of an application that `seen` has no room for. One that `wide` has none for
+    /// either is kept for its frame.
     #[inline(never)]
-    fn eval_far(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
-        let t = &s.nodes[term as usize];
+    fn eval_far(&mut self, term: u32) -> u32 {
+        let t = self.node(term);
         let head = t.head;
         let mut mask = t.mask;
         if head & expr::INEXACT == 0 && mask.count_ones() <= 13 {
-            let last = self.top - 1;
             let k = key(t.copy, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
-            let mut w: [u64; 7] = [0; 7];
+            let mut read: [u32; 14] = [0; 14];
+            let end = unsafe { self.args.as_ptr().add(self.top) };
             let mut n = 0;
             while mask != 0 {
-                let v = self.args[last - mask.trailing_zeros() as usize] as u64;
-                w[n >> 1] |= v << ((n as u32 & 1) << 5);
+                read[n] = unsafe { *end.offset(!(mask.trailing_zeros() as isize)) };
                 mask &= mask - 1;
                 n += 1;
             }
-            let mut h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            h = mix(h, w[0]);
-            h = mix(h, w[1]);
-            h = mix(h, w[2]);
-            h = mix(h, w[3]);
-            h = mix(h, w[4]);
-            h = mix(h, w[5] ^ (w[6] << 20));
-            let slot = (h >> (64 - WIDE_BITS)) as usize;
-            let there = &self.wide[slot];
+            let w = unsafe { &*(&raw const read as *const [u64; 7]) };
+            let slot = wide_slot(k, w);
+            // In bounds: the table has `1 << WIDE_BITS` places.
+            let there = unsafe { &*self.wide.as_ptr().add(slot) };
             if there.key == k && there.x[0] == w[0] && there.x[1] == w[1] && there.x[2] == w[2] && there.x[3] == w[3] && there.x[4] == w[4] && there.x[5] == w[5] && there.z == w[6] as u32 {
                 return there.v;
             }
-            let v = self.eval_app(s, env, term);
+            let v = self.eval_app(term);
             if v != 0 {
                 self.wide[slot] = Wide { key: k, x: [w[0], w[1], w[2], w[3], w[4], w[5]], z: w[6] as u32, v };
             }
             return v;
         }
-        if s.nodes[term as usize].head & expr::SHARED == 0 {
-            return self.eval_app(s, env, term);
+        if self.ctx == 0 {
+            self.frames += 1;
+            self.ctx = self.frames;
         }
         let slot = cell(term, 0, OPEN_BITS);
         let there = self.opens[slot];
         if there.a == term && there.b == self.ctx {
             return there.v;
         }
-        let v = self.eval_app(s, env, term);
+        let v = self.eval_app(term);
         if v != 0 {
             self.opens[slot] = Cell { a: term, b: self.ctx, v, age: 0 };
         }
@@ -1356,34 +1454,25 @@ impl Heap {
     /// An application: the values of its head and arguments put together, and a function that
     /// is met is applied.
     #[inline(never)]
-    fn eval_app(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
-        let t = &s.nodes[term as usize];
+    fn eval_app(&mut self, term: u32) -> u32 {
+        let t = self.node(term);
         let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
         let mut head = t.c & (expr::SPINE_LIMIT - 1);
         if n == 0 {
-            n = 1;
-            head = t.a;
-            loop {
-                let h = &s.nodes[head as usize];
-                if h.head & 15 != APP {
-                    break;
-                }
-                head = h.a;
-                n += 1;
-            }
+            (head, n) = self.spine(term);
         }
         self.steps += 1 + (n as u64 >> COPIED);
-        let mut f = self.eval(s, env, head);
+        let mut f = self.eval(head);
         if f == 0 || self.steps > self.limit {
             return 0;
         }
         let base = self.sp;
         let mut at = base;
-        let fv = self.vals[f as usize];
-        let tag = fv.kind & TAG;
-        let mut calls = false;
+        let tag = unsafe { (*self.vals.as_ptr().add(f as usize)).kind & TAG };
+        let mut calls = 0;
         if tag == T_APP {
             // Its own arguments come first.
+            let fv = self.vals[f as usize];
             let m = fv.c as usize;
             if base + m > STACK {
                 return 0;
@@ -1394,13 +1483,15 @@ impl Heap {
             f = fv.a;
         } else if tag == T_LAM && self.sub & AS_IS == 0 {
             // What it holds comes first, and the arguments after it are the rest of the frame.
-            if s.nodes[fv.a as usize].loose() != 0 {
+            let fv = self.vals[f as usize];
+            if self.node(fv.a).loose() != 0 {
+                let (s, _) = self.world();
                 at = self.spread(s, fv.a, fv.b as usize, base);
                 if at == 0 {
                     return 0;
                 }
             }
-            calls = true;
+            calls = f;
         }
         let end = at + n;
         if end > STACK {
@@ -1409,49 +1500,57 @@ impl Heap {
         self.sp = end;
         // From the last argument in, which is how the term is walked. Whatever is evaluated on the way
         // may move `args`, and leaves the frame in force.
-        let nodes = s.nodes.as_ptr();
-        let last = self.top.wrapping_sub(1);
-        let mut words = self.args.as_mut_ptr();
         let mut node = t;
         let mut k = end;
         loop {
             k -= 1;
-            let arg = unsafe { &*nodes.add(node.b as usize) };
+            let arg = self.node(node.b);
             let v = if arg.head & 15 == BVAR {
-                unsafe { *words.add(last.wrapping_sub(arg.a as usize)) }
+                unsafe { *self.args.as_ptr().add(self.top - 1 - arg.a as usize) }
             } else {
-                let v = self.eval(s, env, node.b);
+                let v = self.eval_more(node.b, arg.head);
                 if v == 0 {
                     return 0;
                 }
-                words = self.args.as_mut_ptr();
                 v
             };
-            unsafe { *words.add(k) = v };
+            unsafe { *self.args.as_mut_ptr().add(k) = v };
             if k == at {
                 break;
             }
-            node = unsafe { &*nodes.add(node.a as usize) };
+            node = self.node(node.a);
         }
-        let v = if calls { self.call(s, env, fv, at, end) } else { self.make_app(f, base, end) };
+        let v = if calls != 0 { self.call(self.vals[calls as usize], at, end) } else { self.make_app(f, base, end) };
         self.sp = base;
         v
     }
 
+    /// The head and the number of arguments of an application whose node doesn't say them.
+    #[inline(never)]
+    fn spine(&self, term: u32) -> (u32, usize) {
+        let mut head = term;
+        let mut n = 0;
+        while self.node(head).head & 15 == APP {
+            head = self.node(head).a;
+            n += 1;
+        }
+        (head, n)
+    }
+
     /// The function `f` at the arguments in `args` from `from` up to `to`, after which the stack
     /// ends or which are off it. What `f` holds is right before them. 0 if it is given up.
-    fn call(&mut self, s: &Store, env: &Env, f: Value, from: usize, to: usize) -> u32 {
+    fn call(&mut self, f: Value, from: usize, to: usize) -> u32 {
         let (top, sub, ctx) = (self.top, self.sub, self.ctx);
-        let mut term = s.nodes[f.a as usize].b;
+        let mut term = self.node(f.a).b;
         let mut k = from + 1;
-        while k < to && s.nodes[term as usize].head & 15 == LAM {
-            term = s.nodes[term as usize].b;
+        while k < to && self.node(term).head & 15 == LAM {
+            term = self.node(term).b;
             k += 1;
         }
         self.enter(k, f.c);
-        let mut v = self.eval(s, env, term);
+        let mut v = self.eval(term);
         if v != 0 && k < to {
-            v = self.call_more(s, env, v, k, to);
+            v = self.call_more(v, k, to);
         }
         self.top = top;
         self.sub = sub;
@@ -1461,13 +1560,14 @@ impl Heap {
 
     /// A value at the arguments in `args` from `from` up to `to`, applied if it is a function.
     #[inline(never)]
-    fn call_more(&mut self, s: &Store, env: &Env, f: u32, from: usize, to: usize) -> u32 {
+    fn call_more(&mut self, f: u32, from: usize, to: usize) -> u32 {
         let fv = self.vals[f as usize];
         if fv.kind & TAG != T_LAM {
             return self.more_args(f, from, to);
         }
         let base = self.sp;
-        let at = if s.nodes[fv.a as usize].loose() != 0 { self.spread(s, fv.a, fv.b as usize, base) } else { base };
+        let (s, _) = self.world();
+        let at = if self.node(fv.a).loose() != 0 { self.spread(s, fv.a, fv.b as usize, base) } else { base };
         let n = to - from;
         // One word at least, so that the stack's end is an end to calls in calls too.
         if at + n > STACK || at == 0 && base != 0 {
@@ -1476,45 +1576,46 @@ impl Heap {
         self.steps += 1;
         self.copy(from, at, n);
         self.sp = at + n;
-        let v = self.call(s, env, fv, at, at + n);
+        let v = self.call(fv, at, at + n);
         self.sp = base;
         v
     }
 
     /// The value of a term that is neither an application nor a variable.
     #[inline(never)]
-    fn eval_other(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+    fn eval_other(&mut self, term: u32) -> u32 {
         self.steps += 1;
         if self.steps > self.limit {
             return 0;
         }
-        let t = s.nodes[term as usize];
+        let t = self.node(term);
         let kind = t.head & 15;
         if kind == LAM {
-            return self.closure(s, T_LAM, t, term);
+            return self.closure(T_LAM, t);
         }
         if kind == PI {
-            return self.closure(s, T_PI, t, term);
+            return self.closure(T_PI, t);
         }
         if kind == LET {
-            return self.closure(s, T_LET, t, term);
+            return self.closure(T_LET, t);
         }
         if kind == PROJ || kind == MDATA {
             if self.sp >= STACK {
                 return 0;
             }
             self.sp += 1;
-            let of = self.eval(s, env, if kind == PROJ { t.c } else { t.a });
+            let of = self.eval(if kind == PROJ { t.c } else { t.a });
             self.sp -= 1;
             return if of == 0 || kind == MDATA { of } else { self.projection(t.a, t.b, of) };
         }
-        match self.eval_atom(s, env, t) {
+        match self.eval_atom(t) {
             Ok(v) => v,
             Err(_) => 0,
         }
     }
 
-    fn eval_atom(&mut self, s: &Store, env: &Env, t: Node) -> Result<u32, Stop> {
+    fn eval_atom(&mut self, t: &Node) -> Result<u32, Stop> {
+        let (s, env) = self.world();
         let kind = t.head & 15;
         if kind == CONST {
             let d = self.visible(s, env, t.a)?;
@@ -1575,7 +1676,7 @@ impl Heap {
 
     /// The values of the variables that a term reads, the outermost first, and the levels if it
     /// names a parameter.
-    fn closure(&mut self, s: &Store, tag: u32, t: Node, term: u32) -> u32 {
+    fn closure(&mut self, tag: u32, t: &Node) -> u32 {
         let sub = if t.has_param() { self.sub & !AS_IS } else { 0 };
         let loose = t.loose() as usize;
         let mut mask = t.mask;
@@ -1612,7 +1713,7 @@ impl Heap {
             if from == to {
                 f
             } else if is_function {
-                self.call(s, env, fv, from, to)
+                self.call(fv, from, to)
             } else {
                 self.more_args(f, from, to)
             }
@@ -1639,7 +1740,7 @@ impl Heap {
             let v = if n == 0 {
                 f
             } else if is_function {
-                self.call(s, env, fv, at, to)
+                self.call(fv, at, to)
             } else {
                 self.more_args(f, at, to)
             };

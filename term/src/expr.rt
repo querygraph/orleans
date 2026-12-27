@@ -43,9 +43,6 @@ pub const HAS_PARAM: u32 = 1 << 4;
 pub const BINDER_SHIFT: u32 = 5;
 /// Set on a `let` that Lean marked as not dependent.
 pub const NONDEP: u32 = 1 << 5;
-/// Set on an application that more than one term has as an operand, once the kernel has counted
-/// (`orleans_kernel::check::prepare`).
-pub const SHARED: u32 = 1 << 5;
 /// Set if `mask` doesn't say everything: the term, or a term inside it, has a loose variable of
 /// index 32 or more. Such a variable can come down into the mask's range under binders without
 /// its bit ever being set, so a mask with this flag is never used: ask by walking the term.

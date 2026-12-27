@@ -15,7 +15,6 @@ use orleans_nat as nat;
 use crate::value::Values;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
-use orleans_term::expr::SHARED;
 use orleans_term::store::Parents;
 use orleans_term::{Decl, DeclKind, Store};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -359,11 +358,16 @@ fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &Ato
     }
 }
 
-/// Fills the store's tables for the kernel, once, before any thread checks: which terms have
-/// more than one parent, and which are large literals; and gives it one for its terms' hashes.
-pub fn prepare(store: &mut Store, threads: usize) {
+/// Fills the store's tables for the kernel, once, before any thread checks: which terms are large
+/// literals and, if `parents`, which have more than one parent; and gives it one for its terms'
+/// hashes. K0 keeps what it finds of a term with one parent for no other; without the count,
+/// which is a walk through all of memory, it keeps everything.
+pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
     let n = store.nodes.len();
     store.hashes = Vec::zeroed(n);
+    if !parents && store.bigs_known {
+        return;
+    }
     let parents: Vec<Parents> = Vec::zeroed(n);
     let threads = if n / STEP + 1 < threads { n / STEP + 1 } else { threads };
     let next = AtomicUsize::new(0);
@@ -395,25 +399,6 @@ pub fn prepare(store: &mut Store, threads: usize) {
         parents[decl.value as usize].set_many();
         k += 1;
     }
-    // K2 asks this of each application it evaluates, so it is in the term itself too.
-    let part = n / threads + 1;
-    let parents_of: &[Parents] = &parents;
-    thread::scope(|scope| {
-        let mut at = 0;
-        for nodes in store.nodes.chunks_mut(part) {
-            let counts = &parents_of[at..at + nodes.len()];
-            at += nodes.len();
-            scope.spawn(move || {
-                let mut k = 0;
-                while k < nodes.len() {
-                    if nodes[k].head & 15 == APP && counts[k].many() {
-                        nodes[k].head |= SHARED;
-                    }
-                    k += 1;
-                }
-            });
-        }
-    });
     store.shared = parents;
     store.bigs = bigs;
     store.bigs_known = true;
