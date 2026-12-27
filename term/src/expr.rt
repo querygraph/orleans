@@ -14,6 +14,7 @@ pub enum Kind {
     Const,
     /// `a`: the function. `b`: the argument. If nonzero, `c` holds the
     /// number of arguments in its high five bits and the head id below.
+    /// So it does for a term made of no other: no arguments, and the term.
     App,
     /// `a`: the binder's type. `b`: the body. `c`: the binder's name.
     Lam,
@@ -143,8 +144,8 @@ fn larger(x: u32, y: u32) -> u32 {
     if x < y { y } else { x }
 }
 
-/// A term's node with `INEXACT` set if the term's own loose variables ask for it.
-#[inline(always)]
+/// A variable's node with `INEXACT` set if its index asks for it. A term made of others has a
+/// loose bound past the mask only if one of those has, and that one has `INEXACT`.
 pub fn sealed(node: Node) -> Node {
     let mut node = node;
     if node.head >= 33 << LOOSE_SHIFT {
@@ -159,22 +160,26 @@ pub fn sealed(node: Node) -> Node {
 pub const SPINE_SHIFT: u32 = 27;
 pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
 
+/// The bit of `Lam`, `Pi`, `Let` and `Proj`, whose third word is something else, and of `Bytes`.
+const OTHER: u32 = 4;
+
+/// `c` of a term made of no other: 0 if the id doesn't fit.
+#[inline(always)]
+pub fn alone(id: u32) -> u32 {
+    if id < SPINE_LIMIT { id } else { 0 }
+}
+
 /// `f` is the node of `function`, `x` that of `argument`.
 #[inline(always)]
 pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
     // The loose bound is a head's highest bits, so the larger head has the larger bound.
     let head = larger(f.head, x.head) & LOOSE | (f.head | x.head) & CARRIED | Kind::App as u32;
-    // Zero propagates if either field cannot fit. An application of
-    // another application inherits its head and adds exactly one argument.
-    let c = if f.head & 15 == Kind::App as u32 {
-        // 0, or 31 arguments: one comparison for both, as 0 less 1 is above them all.
-        if f.c.wrapping_sub(1) >= (31 << SPINE_SHIFT) - 1 { 0 } else { f.c + SPINE_LIMIT }
-    } else if function < SPINE_LIMIT {
-        function | SPINE_LIMIT
-    } else {
-        0
-    };
-    sealed(Node { head, a: function, b: argument, c, mask: f.mask | x.mask, copy: 0 })
+    // Zero propagates if either field cannot fit. An application inherits
+    // its function's head and adds exactly one argument.
+    let own = if f.head & OTHER != 0 { alone(function) } else { f.c };
+    // 0, or 31 arguments: one comparison for both, as 0 less 1 is above them all.
+    let c = if own.wrapping_sub(1) >= (31 << SPINE_SHIFT) - 1 { 0 } else { own + SPINE_LIMIT };
+    Node { head, a: function, b: argument, c, mask: f.mask | x.mask, copy: 0 }
 }
 
 /// A lambda or a function type, by `kind`. `info` is below 4.
@@ -182,47 +187,69 @@ pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
 pub fn binder(kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) -> Node {
     let bits = ((t.head | b.head) & CARRIED) | ((info & 3) << BINDER_SHIFT);
     let head = head(kind, bits, larger(t.loose(), lower(b.loose())));
-    sealed(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1), copy: 0 })
+    Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1), copy: 0 }
 }
 
 pub fn let_in(nondep: bool, ty: u32, value: u32, body: u32, t: Node, v: Node, b: Node) -> Node {
     let bits = ((t.head | v.head | b.head) & CARRIED) | if nondep { NONDEP } else { 0 };
     let head = head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
-    sealed(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1), copy: 0 })
+    Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1), copy: 0 }
 }
 
 pub fn proj(structure: u32, index: u32, of: u32, e: Node) -> Node {
     let head = head(Kind::Proj, e.head & CARRIED, e.loose());
-    sealed(Node { head, a: structure, b: index, c: of, mask: e.mask, copy: 0 })
+    Node { head, a: structure, b: index, c: of, mask: e.mask, copy: 0 }
 }
 
 pub fn mdata(of: u32, e: Node) -> Node {
     let head = head(Kind::MData, e.head & CARRIED, e.loose());
-    sealed(Node { head, a: of, b: 0, c: 0, mask: e.mask, copy: 0 })
+    Node { head, a: of, b: 0, c: 0, mask: e.mask, copy: 0 }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{app, head, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
+    use super::{alone, app, binder, head, let_in, mdata, proj, sealed, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
 
     #[test]
     fn spine_summary_never_truncates() {
-        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 7, mask: 0, copy: 0 };
         let mut f = x;
         let mut n = 1u32;
         while n <= 33 {
             f = app(n - 1, 0, f, x);
             if n <= 31 {
-                assert!(f.c == n << SPINE_SHIFT);
+                assert!(f.c == n << SPINE_SHIFT | 7);
             } else {
                 assert!(f.c == 0);
             }
             n += 1;
         }
-        let last = app(SPINE_LIMIT - 1, 0, x, x);
-        assert!(last.c == (SPINE_LIMIT | (SPINE_LIMIT - 1)));
-        let wide = app(SPINE_LIMIT, 0, x, x);
+        let last = Node { c: alone(SPINE_LIMIT - 1), ..x };
+        assert!(app(SPINE_LIMIT - 1, 0, last, x).c == (SPINE_LIMIT | (SPINE_LIMIT - 1)));
+        let wide = app(SPINE_LIMIT, 0, Node { c: alone(SPINE_LIMIT), ..x }, x);
         assert!(wide.c == 0);
         assert!(app(SPINE_LIMIT + 1, 0, wide, x).c == 0);
+    }
+
+    #[test]
+    fn a_term_that_keeps_something_else_there_is_its_own_head() {
+        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 7, mask: 0, copy: 0 };
+        for f in [binder(Kind::Lam, 0, 5, 1, 2, x, x), binder(Kind::Pi, 0, 5, 1, 2, x, x), let_in(false, 1, 2, 5, x, x, x), proj(1, 2, 5, x)] {
+            assert!(f.c == 5 && app(9, 0, f, x).c == SPINE_LIMIT | 9);
+            assert!(app(SPINE_LIMIT, 0, f, x).c == 0);
+        }
+        assert!(app(9, 0, mdata(5, x), x).c == 0);
+    }
+
+    #[test]
+    fn a_bound_past_the_mask_comes_with_its_mark() {
+        let x = sealed(Node { head: head(Kind::BVar, 0, 40), a: 39, b: 0, c: 7, mask: 0, copy: 0 });
+        let y = sealed(Node { head: head(Kind::BVar, 0, 32), a: 31, b: 0, c: 7, mask: 1 << 31, copy: 0 });
+        assert!(!x.mask_is_exact() && y.mask_is_exact());
+        assert!(!app(1, 2, x, y).mask_is_exact() && !app(1, 2, y, x).mask_is_exact() && app(1, 2, y, y).mask_is_exact());
+        let mut t = binder(Kind::Lam, 0, 5, 1, 2, y, x);
+        assert!(!t.mask_is_exact() && t.loose() == 39);
+        t = binder(Kind::Pi, 0, 5, 1, 2, y, t);
+        assert!(!t.mask_is_exact() && t.loose() == 38);
     }
 }

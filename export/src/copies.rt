@@ -10,6 +10,9 @@
 //! the table holds all that makes a term a copy: its kind, the copies that its parts are of, and
 //! which of its variables each part reads. So nothing rests on a hash, and one place, sixteen
 //! bytes, is all that is read. Which of a term's copies is the first is up to the threads.
+//!
+//! Terms that read variables are made of others here, so none of them is a file's first row,
+//! whose id is 0.
 
 use orleans_term::Pages;
 use orleans_term::expr::{ANY_VARIABLE, Node};
@@ -18,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A term with more variables is a copy of none.
 const VARIABLES: u32 = 17;
-/// The low bits of a place's first word: one more than the id of the term that took it.
+/// The low bits of a place's first word: the id of the term that took it.
 const ID: u64 = (1 << 28) - 1;
 /// After so many places the term is a copy of none.
 const TRIES: usize = 24;
@@ -35,8 +38,10 @@ const PROJ: u64 = 3;
 #[derive(Clone, Copy, Drop)]
 pub struct Copies {
     at: *mut u64,
-    /// How many places a hash can say, or 0 if the table has none: no term is a copy then.
-    places: u64,
+    /// What shifts a hash down to twice its place, and a bit.
+    shift: u32,
+    /// Whether there is a table. No term is a copy without.
+    on: bool,
     /// For each pair of variable masks, its contribution to both fields of the key.
     packed: *const u32,
 }
@@ -47,10 +52,12 @@ unsafe impl Send for Copies {}
 
 unsafe impl Sync for Copies {}
 
-/// The table's own memory. After the places that a hash can say there are `TRIES` more.
+/// The table's own memory. After the places that a hash can say, a power of two, there are
+/// `TRIES` more.
 #[derive(Drop)]
 pub struct Table {
     words: Pages<u64>,
+    bits: u32,
     packed: Vec<u32>,
 }
 
@@ -59,9 +66,12 @@ impl Table {
     /// first copies that read variables.
     pub fn new(terms: usize) -> Table {
         if terms >= ANY_VARIABLE as usize {
-            return Table { words: Pages::new(), packed: Vec::new() };
+            return Table { words: Pages::new(), bits: 0, packed: Vec::new() };
         }
-        let places = 1024 + terms / 8 * 7;
+        let mut bits = 10;
+        while (1 << bits) < terms / 4 * 3 {
+            bits += 1;
+        }
         // Low and high bytes are the two parts' variable masks. Drop a position
         // absent from both, or prepend its two bits to the smaller pair's answer.
         // Positions 1..17 are the second part's and 18..34 the first part's.
@@ -76,12 +86,11 @@ impl Table {
             };
             i += 1;
         }
-        Table { words: Pages::zeros(2 * (places + TRIES as usize)), packed }
+        Table { words: Pages::zeros(2 * ((1 << bits) + TRIES)), bits, packed }
     }
 
     pub fn copies(&mut self) -> Copies {
-        let places = if self.words.len() == 0 { 0 } else { (self.words.len() / 2 - TRIES as usize) as u64 };
-        Copies { at: self.words.as_mut_ptr(), places, packed: self.packed.as_ptr() }
+        Copies { at: self.words.as_mut_ptr(), shift: 63 - self.bits, on: self.words.len() != 0, packed: self.packed.as_ptr() }
     }
 }
 
@@ -89,17 +98,28 @@ impl Copies {
     /// Touches the pages of the `part`th of `parts` parts of the table, before any thread
     /// looks at it: a page that is read before it is written interrupts every thread.
     pub fn touch(&self, part: usize, parts: usize) {
-        if self.places == 0 {
+        if !self.on {
             return;
         }
         const PAGE: usize = 512;
-        let pages = 2 * (self.places as usize + TRIES as usize) / PAGE;
+        let pages = 2 * ((1 << (63 - self.shift)) + TRIES) / PAGE;
         let mut page = pages * part / parts;
         let end = pages * (part + 1) / parts;
         while page < end {
             self.word(page * PAGE).store(0, Ordering::Relaxed);
             page += 1;
         }
+    }
+
+    /// Whether there is a table.
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// The same table, for where the compiler should know that there is one.
+    #[inline(always)]
+    pub fn known_on(self) -> Copies {
+        Copies { on: true, ..self }
     }
 
     /// `k` is below the count of the table's words.
@@ -132,7 +152,7 @@ impl Copies {
     /// The same of a projection from `e`.
     #[inline(never)]
     pub fn of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
-        if !is_open(node) || node.a as u64 > ID || self.places == 0 {
+        if !is_open(node) || node.a as u64 > ID || !self.on {
             return id;
         }
         // It reads all variables that `e` does.
@@ -144,7 +164,7 @@ impl Copies {
     /// binder that it reads if `bound` is 1.
     #[inline(always)]
     fn look(&self, id: u32, mask: u32, kind: u64, first: u32, second: u32, x: u32, y: u32, bound: u64) -> u32 {
-        if self.places == 0 {
+        if !self.on {
             return id;
         }
         // Strip any gap below the first variable. Each successive group
@@ -169,31 +189,34 @@ impl Copies {
     }
 
     /// The term that has the place of these words, with the id in the first of them. `second`
-    /// isn't 0, and the table isn't empty.
+    /// isn't 0, and there is a table.
     #[inline(always)]
     fn find(&self, id: u32, first: u64, second: u64) -> u32 {
-        let h = (first.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let start = ((h >> 32) * self.places >> 32) as usize * 2;
-        // The high product selects a place strictly below `places`. The
-        // allocation has TRIES additional two-word places, so even the final
-        // advance fits. Only atomic accesses are allowed until the last join.
-        let mut slot = unsafe { self.at.add(start) };
+        // The copy of the first part goes where masks have few bits, and next to that of the second.
+        let h = (first.rotate_left(36) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // The highest bits are a place. The allocation has TRIES additional
+        // two-word places, so even the final advance fits. Only atomic
+        // accesses are allowed until the last join.
+        let mut slot = unsafe { self.at.add((h >> self.shift) as usize & !1) };
         let mut tries = TRIES;
         loop {
             let place = unsafe { &*(slot as *const AtomicU64) };
-            let mut there = place.load(Ordering::Acquire);
+            // The second word first: hardly ever is it the same without the first.
+            let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
             if there == 0 {
-                match place.compare_exchange(0, first | (id as u64 + 1), Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => {
-                        unsafe { &*(slot.add(1) as *const AtomicU64) }.store(second, Ordering::Release);
-                        return id;
-                    }
-                    Err(taken) => there = taken,
+                if let Ok(_) = place.compare_exchange(0, first | id as u64, Ordering::AcqRel, Ordering::Acquire) {
+                    unsafe { &*(slot.add(1) as *const AtomicU64) }.store(second, Ordering::Release);
+                    return id;
                 }
+                there = published(slot);
             }
-            // The same but for the id, which `first` has as 0.
-            if (there ^ first) >> 28 == 0 && self.second(slot) == second {
-                return ((there & ID) - 1) as u32;
+            if there == second {
+                // Whoever published the second word had written the first.
+                let taken = place.load(Ordering::Relaxed);
+                // The same but for the id, which `first` has as 0.
+                if (taken ^ first) >> 28 == 0 {
+                    return (taken & ID) as u32;
+                }
             }
             slot = unsafe { slot.add(2) };
             tries -= 1;
@@ -209,19 +232,20 @@ impl Copies {
     fn pair(&self, x: u32, y: u32) -> u64 {
         unsafe { *self.packed.add((x as usize) << 8 | y as usize) as u64 }
     }
+}
 
-    /// The second word of a place that is taken. The probe supplied both
-    /// words in bounds. Only the winner of the first word publishes this one.
-    #[inline(always)]
-    fn second(&self, slot: *mut u64) -> u64 {
-        let word = unsafe { &*(slot.add(1) as *const AtomicU64) };
-        loop {
-            let there = word.load(Ordering::Acquire);
-            if there != 0 {
-                return there;
-            }
-            hint::spin_loop();
+/// The second word of a place that another thread has just taken. The probe supplied both
+/// words in bounds. Only the winner of the first word publishes this one.
+#[cold]
+#[inline(never)]
+fn published(slot: *mut u64) -> u64 {
+    let word = unsafe { &*(slot.add(1) as *const AtomicU64) };
+    loop {
+        let there = word.load(Ordering::Acquire);
+        if there != 0 {
+            return there;
         }
+        hint::spin_loop();
     }
 }
 

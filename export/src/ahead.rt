@@ -209,7 +209,8 @@ impl Rows {
         let mut id = next;
         let mut run = run;
         loop {
-            let count = self.ready(id, run);
+            // Without a table all rows wait for the sweep.
+            let count = if self.copies.is_on() { self.ready(id, run) } else { 0 };
             if count == run.len() {
                 return true;
             }
@@ -225,16 +226,19 @@ impl Rows {
         }
     }
 
-    /// Fills in the rows of a run as long as both operands are there: how many it filled in.
+    /// Fills in the rows of a run as long as both operands are there: how many it filled in. The
+    /// table of copies is on.
     #[inline(never)]
     fn ready(self, next: usize, run: &[[u32; 2]]) -> usize {
         // These addresses stay in registers throughout the run: nothing is allocated here, and
         // the list of those that wait isn't needed.
-        let rows = Rows { at: self.at, copies: self.copies };
-        let mut k = 0;
-        while k < run.len() {
-            let id = next + k;
-            let [a, b] = run[k];
+        let rows = Rows { at: self.at, copies: self.copies.known_on() };
+        let mut pair = run.as_ptr();
+        let end = unsafe { pair.add(run.len()) };
+        let mut id = next;
+        while pair != end {
+            // Before the run's end.
+            let [a, b] = unsafe { *pair };
             if a as usize >= id || b as usize >= id {
                 break;
             }
@@ -247,9 +251,10 @@ impl Rows {
                 break;
             }
             rows.put_app(id, a, b, f, x);
-            k += 1;
+            id += 1;
+            pair = unsafe { pair.add(1) };
         }
-        k
+        id - next
     }
 
     fn put_binder(&self, id: usize, kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) {
@@ -491,7 +496,8 @@ impl Chunk {
                 }
                 // Made by `Shelf::take`, which looked at its id.
                 Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
-                    rows.put(next, self.made[made], if r.tag == Tag::BVar { expr::ANY_VARIABLE } else { r.id });
+                    let node = Node { c: expr::alone(r.id), ..self.made[made] };
+                    rows.put(next, node, if r.tag == Tag::BVar { expr::ANY_VARIABLE } else { r.id });
                     made += 1;
                     next += 1;
                 }
@@ -865,6 +871,7 @@ mod tests {
         rows.put(0, atom, 0);
         // Rows 2, 4 and 6 wait for 1 or its dependents. The others can proceed.
         assert!(rows.put_apps(2, &[[0, 1], [0, 0], [2, 0], [3, 3], [4, 1]], &mut left));
+        assert!(rows.copies.is_on());
         assert!(left.len() == 3 && left[0].id == 2 && left[1].id == 4 && left[2].id == 6);
         assert!(rows.see(2).is_none() && !rows.see(3).is_none());
         assert!(rows.see(4).is_none() && !rows.see(5).is_none());

@@ -435,6 +435,9 @@ impl Store {
         let id = self.nodes.len() as u32;
         let mut node = expr::sealed(node);
         node.copy = id;
+        if let Kind::BVar | Kind::Sort | Kind::Const | Kind::Nat | Kind::BigNat | Kind::Str | Kind::Bytes = node.kind() {
+            node.c = expr::alone(id);
+        }
         self.nodes.push(node);
         Ok(id)
     }
