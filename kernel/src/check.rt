@@ -536,6 +536,28 @@ pub struct Extra {
     pub of: Memo,
 }
 
+/// A telescope that is being opened. Lean puts a free variable into all that is left of the
+/// telescope as soon as it is made, and so writes the rest again for every binder. Here the
+/// rest stays as it was written, and its loose variables stand for `with`, the innermost last.
+/// They are put into a domain when it is asked for, and into the rest where its binders end.
+#[derive(Drop)]
+pub struct Open {
+    pub rest: u32,
+    pub with: Vec<u32>,
+}
+
+impl Open {
+    pub fn of(e: u32) -> Open {
+        Open { rest: e, with: Vec::new() }
+    }
+
+    /// Past the binder `n`, the next one, whose variable stands for `x`.
+    pub fn past(&mut self, n: Tm, x: u32) {
+        self.with.push(x);
+        self.rest = n.b;
+    }
+}
+
 #[derive(Drop)]
 pub struct Checker {
     pub levels: Levels,
@@ -1083,25 +1105,93 @@ impl Checker {
 
     /// `local_ctx::mk_binding`: `kind` is `PI` or `LAM`.
     pub fn mk_binding(&mut self, s: &Store, kind: u32, fvars: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
-        let mut r = self.terms.abstract_fvars(s, &mut self.levels, b, fvars)?;
+        self.bind(s, kind, fvars, &[], b, dead)
+    }
+
+    /// `mk_binding`, where `types` are what `binder_types` gives for the first of `fvars`.
+    pub fn bind(&mut self, s: &Store, kind: u32, fvars: &[u32], types: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
+        self.terms.mark(s, fvars);
+        let r = self.bind_marked(s, kind, fvars, types, b, dead);
+        self.terms.unmark(s, fvars);
+        r
+    }
+
+    fn bind_marked(&mut self, s: &Store, kind: u32, fvars: &[u32], types: &[u32], b: u32, dead: bool) -> Result<u32, Stop> {
+        let mut r = self.terms.abstract_marked(s, &mut self.levels, b, fvars)?;
         let mut i = fvars.len();
         while i > 0 {
             i -= 1;
             let Some(decl) = self.local_of(s, fvars[i]) else { return Err(Stop::Reject(reject::UNKNOWN_FVAR)) };
             if decl.value != NONE {
                 if !dead || self.terms.has_loose_bvar(s, r, 0)? {
-                    let ty = self.terms.abstract_fvars(s, &mut self.levels, decl.ty, &fvars[..i])?;
-                    let value = self.terms.abstract_fvars(s, &mut self.levels, decl.value, &fvars[..i])?;
+                    let ty = self.terms.abstract_marked(s, &mut self.levels, decl.ty, &fvars[..i])?;
+                    let value = self.terms.abstract_marked(s, &mut self.levels, decl.value, &fvars[..i])?;
                     r = self.terms.let_in(s, &self.levels, false, ty, value, r)?;
                 } else {
                     r = self.terms.lower(s, &mut self.levels, r)?;
                 }
             } else {
-                let ty = self.terms.abstract_fvars(s, &mut self.levels, decl.ty, &fvars[..i])?;
+                let ty = if i < types.len() {
+                    types[i]
+                } else {
+                    self.terms.abstract_marked(s, &mut self.levels, decl.ty, &fvars[..i])?
+                };
                 r = self.terms.binder(s, &self.levels, kind, decl.info, decl.name, ty, r)?;
             }
         }
         Ok(r)
+    }
+
+    /// The type of each of `fvars`, none of which has a value, over those before it.
+    pub fn binder_types(&mut self, s: &Store, fvars: &[u32]) -> Result<Vec<u32>, Stop> {
+        let mut types: Vec<u32> = Vec::new();
+        self.terms.mark(s, fvars);
+        let mut r = Ok(());
+        let mut i = 0;
+        while i < fvars.len() && r.is_ok() {
+            r = match self.local_of(s, fvars[i]) {
+                Some(decl) => match self.terms.abstract_marked(s, &mut self.levels, decl.ty, &fvars[..i]) {
+                    Ok(ty) => {
+                        types.push(ty);
+                        Ok(())
+                    }
+                    Err(stop) => Err(stop),
+                },
+                None => Err(Stop::Reject(reject::UNKNOWN_FVAR)),
+            };
+            i += 1;
+        }
+        self.terms.unmark(s, fvars);
+        r?;
+        Ok(types)
+    }
+
+    /// The next binder of a telescope as it was written, or `None` if what comes next is none:
+    /// then the rest has its variables in it.
+    pub fn written_pi(&mut self, s: &Store, o: &mut Open) -> Result<Option<Tm>, Stop> {
+        let n = self.look(s, o.rest);
+        if n.kind == PI {
+            return Ok(Some(n));
+        }
+        if o.with.len() > 0 {
+            o.rest = self.terms.instantiate_rev(s, &mut self.levels, o.rest, &o.with)?;
+            o.with.truncate(0);
+        }
+        Ok(None)
+    }
+
+    /// The domain of the binder `n`, the next one of `o`.
+    pub fn domain(&mut self, s: &Store, o: &Open, n: Tm) -> Result<u32, Stop> {
+        self.terms.instantiate_rev(s, &mut self.levels, n.a, &o.with)
+    }
+
+    /// `ensure_pi` for what is left of a telescope: its next binder.
+    fn ensure_binder(&mut self, s: &Store, env: &Env, o: &mut Open) -> Result<Tm, Stop> {
+        if let Some(n) = self.written_pi(s, o)? {
+            return Ok(n);
+        }
+        o.rest = self.ensure_pi(s, env, o.rest)?;
+        Ok(self.look(s, o.rest))
     }
 
     pub fn ensure_sort(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
@@ -1136,6 +1226,15 @@ impl Checker {
         }
         let at = self.decl(s, d).params as usize;
         let n = self.word(s, at) as usize;
+        // At the declaration's own parameters nothing changes: the constants of a block in each
+        // other's types, and the recursors made here.
+        let mut k = 0;
+        while k < n && k < values.len() && self.levels.is_param(s, values[k], self.word(s, at + 1 + k)) {
+            k += 1;
+        }
+        if k == n {
+            return Ok(body);
+        }
         if at < s.lists.len() {
             self.terms.instantiate_lparams(s, &mut self.levels, body, &s.lists[at + 1..at + 1 + n], &values)
         } else {
@@ -1247,29 +1346,50 @@ impl Checker {
     }
 
     fn infer_app(&mut self, s: &Store, env: &Env, e: u32, infer_only: bool) -> Result<u32, Stop> {
-        let t = self.look(s, e);
         if !infer_only {
-            let f = self.infer_type_core(s, env, t.a, infer_only)?;
-            let f_type = self.ensure_pi(s, env, f)?;
-            let a_type = self.infer_type_core(s, env, t.b, infer_only)?;
-            let pi = self.look(s, f_type);
-            let same = if self.is_eager_reduce(s, t.b) {
-                let before = self.eager;
-                self.eager = true;
-                let r = self.is_def_eq(s, env, a_type, pi.a);
-                self.eager = before;
-                r?
-            } else {
-                self.is_def_eq(s, env, a_type, pi.a)?
-            };
-            if !same {
-                if self.trace {
-                    eprintln!("application type mismatch\n  function: {}\n  argument: {}\n  expects:  {}\n  has:      {}",
-                        self.show(s, t.a, 6), self.show(s, t.b, 6), self.show(s, pi.a, 12), self.show(s, a_type, 12));
+            // Lean infers the function, and then the function's function, and puts one argument at a
+            // time into what is left of the type. The checks here are the same, in the same
+            // order. A function that other terms have too is inferred as a term of its own, for
+            // its type is kept.
+            let t = self.look(s, e);
+            let mut args: Vec<u32> = Vec::new();
+            args.push(t.b);
+            let mut f = t.a;
+            loop {
+                let n = self.look(s, f);
+                if n.kind != APP || self.terms.is_shared(s, f) {
+                    break;
                 }
-                return Err(Stop::Reject(reject::APP_MISMATCH));
+                args.push(n.b);
+                f = n.a;
             }
-            self.terms.instantiate1(s, &mut self.levels, pi.b, t.b)
+            let ty = self.infer_type_core(s, env, f, false)?;
+            let mut o = Open::of(ty);
+            let mut i = args.len();
+            while i > 0 {
+                i -= 1;
+                let pi = self.ensure_binder(s, env, &mut o)?;
+                let a_type = self.infer_type_core(s, env, args[i], false)?;
+                let domain = self.domain(s, &o, pi)?;
+                let same = if self.is_eager_reduce(s, args[i]) {
+                    let before = self.eager;
+                    self.eager = true;
+                    let r = self.is_def_eq(s, env, a_type, domain);
+                    self.eager = before;
+                    r?
+                } else {
+                    self.is_def_eq(s, env, a_type, domain)?
+                };
+                if !same {
+                    if self.trace {
+                        eprintln!("application type mismatch\n  application: {}\n  argument: {}\n  expects:  {}\n  has:      {}",
+                            self.show(s, e, 6), self.show(s, args[i], 6), self.show(s, domain, 12), self.show(s, a_type, 12));
+                    }
+                    return Err(Stop::Reject(reject::APP_MISMATCH));
+                }
+                o.past(pi, args[i]);
+            }
+            self.terms.instantiate_rev(s, &mut self.levels, o.rest, &o.with)
         } else {
             let mut args: Vec<u32> = Vec::new();
             let f = self.rev_args(s, e, &mut args);
@@ -1458,46 +1578,45 @@ impl Checker {
         if self.param_count(s, c) != self.terms.levels_of(s, i.b).len() {
             return Err(Stop::Later);
         }
-        let mut r = self.instantiate_decl(s, c, self.decl(s, c).ty, i.b)?;
+        let ty_of_ctor = self.instantiate_decl(s, c, self.decl(s, c).ty, i.b)?;
+        let mut o = Open::of(ty_of_ctor);
         let mut k = 0;
         while k < nparams {
-            r = self.whnf(s, env, r)?;
-            let pi = self.look(s, r);
-            if pi.kind != PI {
-                return Err(Stop::Reject(reject::INVALID_PROJ));
-            }
-            r = self.terms.instantiate1(s, &mut self.levels, pi.b, args[k])?;
+            let pi = self.next_field(s, env, &mut o)?;
+            o.past(pi, args[k]);
             k += 1;
         }
         // Lean 4.38 has no such test: a type with projections isn't impredicative.
         let is_prop_type = if self.v438 { false } else { self.is_prop(s, env, ty)? };
         k = 0;
         while k < t.b as usize {
-            r = self.whnf(s, env, r)?;
-            let pi = self.look(s, r);
-            if pi.kind != PI {
-                return Err(Stop::Reject(reject::INVALID_PROJ));
-            }
-            if self.look(s, pi.b).loose > 0 {
-                if is_prop_type && !self.is_prop(s, env, pi.a)? {
+            let pi = self.next_field(s, env, &mut o)?;
+            if is_prop_type && self.terms.has_loose_bvar(s, pi.b, 0)? {
+                let domain = self.domain(s, &o, pi)?;
+                if !self.is_prop(s, env, domain)? {
                     return Err(Stop::Reject(reject::INVALID_PROJ));
                 }
-                let field = self.terms.proj(s, &self.levels, t.a, k as u32, t.c)?;
-                r = self.terms.instantiate1(s, &mut self.levels, pi.b, field)?;
-            } else {
-                r = pi.b;
             }
+            let field = self.terms.proj(s, &self.levels, t.a, k as u32, t.c)?;
+            o.past(pi, field);
             k += 1;
         }
-        r = self.whnf(s, env, r)?;
-        let pi = self.look(s, r);
-        if pi.kind != PI {
+        let pi = self.next_field(s, env, &mut o)?;
+        let domain = self.domain(s, &o, pi)?;
+        if is_prop_type && !self.is_prop(s, env, domain)? {
             return Err(Stop::Reject(reject::INVALID_PROJ));
         }
-        if is_prop_type && !self.is_prop(s, env, pi.a)? {
-            return Err(Stop::Reject(reject::INVALID_PROJ));
+        Ok(domain)
+    }
+
+    /// The next binder of a constructor's type under a projection.
+    fn next_field(&mut self, s: &Store, env: &Env, o: &mut Open) -> Result<Tm, Stop> {
+        if let Some(n) = self.written_pi(s, o)? {
+            return Ok(n);
         }
-        Ok(pi.a)
+        o.rest = self.whnf(s, env, o.rest)?;
+        let n = self.look(s, o.rest);
+        if n.kind == PI { Ok(n) } else { Err(Stop::Reject(reject::INVALID_PROJ)) }
     }
 
     /// The limbs of a literal of `Nat`, or of `Nat.zero`: none.

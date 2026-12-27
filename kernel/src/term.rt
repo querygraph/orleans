@@ -46,6 +46,8 @@ const CARRIED: u32 = HAS_PARAM | HAS_FVAR;
 
 /// How deep a traversal goes before the file is declined. Lean has no such number.
 const DEPTH: u32 = 500_000;
+/// How many loose variables are kept once they are made.
+const BVARS: usize = 256;
 const LIMIT: usize = 0xffff_ffff;
 
 /// A term, with the fields of the store's node: see `orleans_term::expr::Kind`.
@@ -291,6 +293,11 @@ pub struct Terms {
     canon: Vec<u32>,
     /// How many free variables were made.
     fvars: u32,
+    /// For each free variable that is being abstracted, by its number, its place among them plus
+    /// one (`mark`). 0 for every other, and for all of them between two calls.
+    places: Vec<u32>,
+    /// The loose variables made, by index, or 0.
+    bvars: Vec<u32>,
 }
 
 impl Terms {
@@ -316,6 +323,8 @@ impl Terms {
             equals: Memo::new(),
             canon: Vec::new(),
             fvars: 0,
+            places: Vec::new(),
+            bvars: Vec::new(),
         };
         // The store's large literals: by its list of them, or by looking at every term.
         let mut at = 0;
@@ -353,6 +362,7 @@ impl Terms {
         self.lists.truncate(0);
         self.pool.truncate(self.pool_base);
         self.fvars = 0;
+        self.bvars.truncate(0);
     }
 
     /// How many terms were made since `new` or the last `reset`.
@@ -595,7 +605,19 @@ impl Terms {
         if index >= expr::MAX_LOOSE {
             return Err(Stop::TooMany);
         }
-        self.make(store, levels, BVAR, index, 0, 0, 0, index + 1)
+        // The first of them are most, and each is made once.
+        let at = index as usize;
+        if at >= BVARS {
+            return self.make(store, levels, BVAR, index, 0, 0, 0, index + 1);
+        }
+        while self.bvars.len() <= at {
+            self.bvars.push(0);
+        }
+        if self.bvars[at] == 0 {
+            let made = self.make(store, levels, BVAR, index, 0, 0, 0, index + 1)?;
+            self.bvars[at] = made;
+        }
+        Ok(self.bvars[at])
     }
 
     /// A free variable that is no other one.
@@ -810,6 +832,41 @@ impl Terms {
     /// `abstract(e, n, subst)`: the free variable `subst[i]` becomes the loose variable
     /// `n - i - 1`. Each of `subst` must be a free variable.
     pub fn abstract_fvars(&mut self, store: &Store, levels: &mut Levels, e: u32, subst: &[u32]) -> Result<u32, Stop> {
+        self.mark(store, subst);
+        let r = self.abstract_marked(store, levels, e, subst);
+        self.unmark(store, subst);
+        r
+    }
+
+    /// Notes the place of each of these free variables, for `abstract_marked` over them or over
+    /// the first of them. `unmark` has to come after, whatever came of it.
+    pub fn mark(&mut self, store: &Store, fvars: &[u32]) {
+        while self.places.len() <= self.fvars as usize {
+            self.places.push(0);
+        }
+        let mut i = 0;
+        while i < fvars.len() {
+            let x = self.look(store, fvars[i]);
+            if x.kind == FVAR {
+                self.places[x.a as usize] = i as u32 + 1;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn unmark(&mut self, store: &Store, fvars: &[u32]) {
+        let mut i = 0;
+        while i < fvars.len() {
+            let x = self.look(store, fvars[i]);
+            if x.kind == FVAR {
+                self.places[x.a as usize] = 0;
+            }
+            i += 1;
+        }
+    }
+
+    /// `abstract_fvars` over the first `subst.len()` of the free variables marked.
+    pub fn abstract_marked(&mut self, store: &Store, levels: &mut Levels, e: u32, subst: &[u32]) -> Result<u32, Stop> {
         if !self.look(store, e).has_fvar() {
             return Ok(e);
         }
@@ -858,7 +915,8 @@ impl Terms {
             return Err(Stop::TooDeep);
         }
         let key = ((offset as u64) << 32) | e as u64;
-        let shared = self.is_shared(store, e);
+        // A variable is done sooner than looked up.
+        let shared = t.kind != BVAR && t.kind != FVAR && self.is_shared(store, e);
         if shared {
             let known = if op == Op::Lift || op == Op::Lower { self.lifts.get(key) } else { self.memo.get(key) };
             if let Some(r) = known {
@@ -892,18 +950,10 @@ impl Terms {
                 e
             }
         } else if t.kind == FVAR {
-            let mut found = e;
-            if op == Op::Abstract {
-                let mut i = subst.len();
-                while i > 0 {
-                    i -= 1;
-                    if self.look(store, subst[i]).a == t.a {
-                        found = self.bvar(store, levels, offset + n - i as u32 - 1)?;
-                        break;
-                    }
-                }
-            }
-            found
+            // Only `Abstract` gets here. A variable with a place past `n` is one of those marked,
+            // and not of `subst`, for they are all different.
+            let place = self.places[t.a as usize];
+            if place != 0 && place <= n { self.bvar(store, levels, offset + n - place)? } else { e }
         } else if t.kind == SORT {
             // Only `Params` gets here: nothing else is inside a sort.
             let level = levels.instantiate(store, t.a, params, subst)?;

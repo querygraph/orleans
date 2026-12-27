@@ -15,7 +15,7 @@
 //! says otherwise is declined, since later declarations are checked against the file's. So is a
 //! record that lacks a recursor that Lean would make.
 
-use crate::check::{find_name, reject, Checker, Env, NONE, SAFE_MODE};
+use crate::check::{find_name, reject, Checker, Env, Open, NONE, SAFE_MODE};
 use crate::level::Stop;
 use crate::term::{Tm, APP, BVAR, CONST, LAM, LET, MDATA, NONDEP, PI, PROJ};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, IS_IMPREDICATIVE, IS_REC, K, UNSAFE};
@@ -33,6 +33,34 @@ struct Info {
     major: u32,
     indices: Vec<u32>,
     minors: Vec<u32>,
+    /// Its type's constructors, in order.
+    ctors: Vec<Opened>,
+}
+
+/// A constructor with its fields as free variables. Lean opens it for the minor premise, for the
+/// recursor's rule and for the check of that rule, with new variables each time. They are bound
+/// again in all three, so one opening serves them all.
+#[derive(Drop)]
+struct Opened {
+    /// `b_u`: its fields.
+    fields: Vec<u32>,
+    /// `u`: the recursive ones.
+    recursive: Vec<Recursive>,
+    /// Which type of the block its result is of, and the indices there.
+    of: usize,
+    indices: Vec<u32>,
+    /// The constructor over the parameters and the fields.
+    intro: u32,
+}
+
+/// A recursive field: a function of `xs` to the block's type `of` at `indices`.
+#[derive(Drop)]
+struct Recursive {
+    xs: Vec<u32>,
+    of: usize,
+    indices: Vec<u32>,
+    /// The field applied to `xs`.
+    applied: u32,
 }
 
 /// `inductive_type`: a type of the declaration that `add_inductive_fn` is given.
@@ -95,6 +123,9 @@ struct Block {
     has_eta: Vec<bool>,
     is_rec: bool,
     params: Vec<u32>,
+    /// The parameters' types as the first type has them written, over the parameters before
+    /// each. `NONE` for one with an annotation, which the parameter's type lacks.
+    param_domains: Vec<u32>,
     ind_cnsts: Vec<u32>,
     elim_level: u32,
     k_target: bool,
@@ -138,6 +169,7 @@ fn empty_block(from: usize, to: usize, params_at: u32, nparams: usize, count: us
         has_eta: Vec::new(),
         is_rec: false,
         params: Vec::new(),
+        param_domains: Vec::new(),
         ind_cnsts: Vec::new(),
         elim_level: 0,
         k_target: false,
@@ -264,8 +296,24 @@ impl Checker {
         self.infer_type_core(s, env, e, false)
     }
 
-    fn inst1(&mut self, s: &Store, body: u32, with: u32) -> Result<u32, Stop> {
-        self.terms.instantiate1(s, &mut self.levels, body, with)
+    /// The next binder of a telescope, or `None` where the binders end. With `reduce` they end where
+    /// the rest's weak-head form is no function type. Lean asks for that form after every binder,
+    /// and a function type is its own.
+    fn next_pi(&mut self, s: &Store, env: &Env, o: &mut Open, reduce: bool) -> Result<Option<Tm>, Stop> {
+        let written = self.written_pi(s, o)?;
+        if written.is_some() || !reduce {
+            return Ok(written);
+        }
+        o.rest = self.tc_whnf(s, env, o.rest)?;
+        self.written_pi(s, o)
+    }
+
+    /// `mk_local_decl_for`: a free variable for the binder `n` of `o` with this domain, and past it.
+    fn enter(&mut self, s: &Store, o: &mut Open, n: Tm, domain: u32) -> Result<u32, Stop> {
+        let ty = self.consume_type_annotations(s, domain);
+        let x = self.local(s, n.c, ty, NONE, n.info())?;
+        o.past(n, x);
+        Ok(x)
     }
 
     /// `consume_type_annotations`.
@@ -291,13 +339,6 @@ impl Checker {
             }
             return e;
         }
-    }
-
-    /// `mk_local_decl_for`: a free variable for the binder of the pi `e`.
-    fn local_for(&mut self, s: &Store, e: u32) -> Result<u32, Stop> {
-        let t = self.look(s, e);
-        let ty = self.consume_type_annotations(s, t.a);
-        self.local(s, t.c, ty, NONE, t.info())
     }
 
     /// `mk_local_decl`: the names of these don't matter to `==`.
@@ -501,19 +542,18 @@ impl Checker {
     /// `get_params` of `elim_nested_inductive_fn` and the start of `restore_nested`: the first
     /// `nparams` binders of `e` as new free variables in `into`, and what is under them.
     fn open_params(&mut self, s: &Store, e: u32, nparams: usize, lambdas: bool, into: &mut Vec<u32>) -> Result<u32, Stop> {
-        let mut e = e;
-        let mut i = 0;
-        while i < nparams {
-            let n = self.look(s, e);
+        let mut o = Open::of(e);
+        while o.with.len() < nparams {
+            let n = self.look(s, o.rest);
             if n.kind != PI && !(lambdas && n.kind == LAM) {
                 return Err(Stop::Reject(reject::IND_PARAMS));
             }
-            let p = self.local(s, n.c, n.a, NONE, n.info())?;
+            let domain = self.domain(s, &o, n)?;
+            let p = self.local(s, n.c, domain, NONE, n.info())?;
             into.push(p);
-            e = self.inst1(s, n.b, p)?;
-            i += 1;
+            o.past(n, p);
         }
-        Ok(e)
+        self.terms.instantiate_rev(s, &mut self.levels, o.rest, &o.with)
     }
 
     /// `replace_params`: `e` over `as_`, over the block's own parameters instead.
@@ -722,17 +762,68 @@ impl Checker {
         Ok(r)
     }
 
+    /// Whether the constructor's type has the block's types only where they are applied to terms
+    /// without them, as its result and as the results of its fields. Then none is nested in
+    /// another type, for `replace_all_nested` finds no constant of the block declared yet. It
+    /// says `false` of some types that have none nested either.
+    fn has_none_nested(&mut self, s: &Store, b: &Block, ty: u32) -> Result<bool, Stop> {
+        let mut e = ty;
+        loop {
+            let n = self.look(s, e);
+            if n.kind != PI {
+                break;
+            }
+            if self.has_ind_occ(s, b, n.a, 0)? && !self.is_plain_result(s, b, n.a)? {
+                return Ok(false);
+            }
+            e = n.b;
+        }
+        self.is_plain_result(s, b, e)
+    }
+
+    /// Whether `e` is a function type to a constant applied to terms, and has the types of the
+    /// block as that constant only.
+    fn is_plain_result(&mut self, s: &Store, b: &Block, e: u32) -> Result<bool, Stop> {
+        let mut e = e;
+        loop {
+            let n = self.look(s, e);
+            if n.kind != PI && n.kind != APP {
+                return Ok(n.kind == CONST);
+            }
+            // A function type's domain and what is under it, or an argument and the function.
+            let (part, rest) = if n.kind == PI { (n.a, n.b) } else { (n.b, n.a) };
+            if self.has_ind_occ(s, b, part, 0)? {
+                return Ok(false);
+            }
+            e = rest;
+        }
+    }
+
     /// `elim_nested_inductive_fn::operator()`: the declaration with an auxiliary type for each
     /// nested occurrence.
     fn elim_nested(&mut self, s: &Store, env: &Env, b: &mut Block) -> Result<(), Stop> {
-        let mut params: Vec<u32> = Vec::new();
-        self.open_params(s, b.types[0].ty, b.nparams, false, &mut params)?;
-        b.nest_params = params;
+        if self.under_pis(s, b.types[0].ty, b.nparams) == NONE {
+            return Err(Stop::Reject(reject::IND_PARAMS));
+        }
+        let mut opened = false;
         let mut q = 0;
         while q < b.types.len() {
             let mut j = 0;
             while j < b.types[q].ctor_tys.len() {
                 let ty = b.types[q].ctor_tys[j];
+                if self.has_none_nested(s, b, ty)? {
+                    if self.under_pis(s, ty, b.nparams) == NONE {
+                        return Err(Stop::Reject(reject::IND_PARAMS));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !opened {
+                    let mut params: Vec<u32> = Vec::new();
+                    self.open_params(s, b.types[0].ty, b.nparams, false, &mut params)?;
+                    b.nest_params = params;
+                    opened = true;
+                }
                 let mut as_: Vec<u32> = Vec::new();
                 let rest = self.open_params(s, ty, b.nparams, false, &mut as_)?;
                 self.seen.clear();
@@ -1187,37 +1278,32 @@ impl Checker {
             self.tc_check(s, env, whole)?;
             let mut nindices = 0usize;
             let mut i = 0usize;
-            let mut ty = self.tc_whnf(s, env, whole)?;
-            loop {
-                let t = self.look(s, ty);
-                if t.kind != PI {
-                    break;
-                }
-                if i < b.nparams {
-                    if idx == 0 {
-                        let param = self.local_for(s, ty)?;
-                        b.params.push(param);
-                        ty = self.inst1(s, t.b, param)?;
-                    } else {
-                        let want = self.param_type(s, b, i);
-                        if !self.tc_is_def_eq(s, env, t.a, want)? {
-                            return Err(Stop::Reject(reject::IND_PARAMS));
-                        }
-                        ty = self.inst1(s, t.b, b.params[i])?;
+            let mut o = Open::of(whole);
+            while let Some(n) = self.next_pi(s, env, &mut o, true)? {
+                if i < b.nparams && idx > 0 {
+                    if !self.is_param(s, env, b, i, &o, n)? {
+                        return Err(Stop::Reject(reject::IND_PARAMS));
                     }
+                    o.past(n, b.params[i]);
+                    i += 1;
+                    continue;
+                }
+                let domain = self.domain(s, &o, n)?;
+                let x = self.enter(s, &mut o, n, domain)?;
+                if i < b.nparams {
+                    b.params.push(x);
+                    let plain = self.consume_type_annotations(s, n.a) == n.a;
+                    b.param_domains.push(if plain { n.a } else { NONE });
                     i += 1;
                 } else {
-                    let local = self.local_for(s, ty)?;
-                    ty = self.inst1(s, t.b, local)?;
                     nindices += 1;
                 }
-                ty = self.tc_whnf(s, env, ty)?;
             }
             if i != b.nparams {
                 return Err(Stop::Reject(reject::IND_PARAMS));
             }
             self.renew();
-            let sort = self.ensure_sort(s, env, ty)?;
+            let sort = self.ensure_sort(s, env, o.rest)?;
             let level = self.look(s, sort).a;
             if idx == 0 {
                 b.result_level = level;
@@ -1244,6 +1330,18 @@ impl Checker {
             idx += 1;
         }
         Ok(())
+    }
+
+    /// Whether the binder `n` of `o`, which is after the parameters before `i`, is one for the
+    /// parameter `i`: its domain is definitionally equal to the parameter's type. It mostly is
+    /// that type as it was written, and then it is equal over the same parameters too.
+    fn is_param(&mut self, s: &Store, env: &Env, b: &Block, i: usize, o: &Open, n: Tm) -> Result<bool, Stop> {
+        if n.a == b.param_domains[i] {
+            return Ok(true);
+        }
+        let domain = self.domain(s, o, n)?;
+        let want = self.param_type(s, b, i);
+        self.tc_is_def_eq(s, env, domain, want)
     }
 
     /// `is_rec`: a constructor has a field whose type, as written, has a type of the block.
@@ -1461,38 +1559,30 @@ impl Checker {
 
     /// `is_rec_argument`.
     fn is_rec_argument(&mut self, s: &Store, env: &Env, b: &Block, t: u32) -> Result<Option<usize>, Stop> {
-        let mut t = self.tc_whnf(s, env, t)?;
-        loop {
-            let n = self.look(s, t);
-            if n.kind != PI {
-                break;
-            }
-            let local = self.local_for(s, t)?;
-            let body = self.inst1(s, n.b, local)?;
-            t = self.tc_whnf(s, env, body)?;
+        let mut o = Open::of(t);
+        while let Some(n) = self.next_pi(s, env, &mut o, true)? {
+            let domain = self.domain(s, &o, n)?;
+            self.enter(s, &mut o, n, domain)?;
         }
-        self.is_valid_ind_app(s, b, t)
+        self.is_valid_ind_app(s, b, o.rest)
     }
 
     /// `check_positivity`.
-    fn check_positivity(&mut self, s: &Store, env: &Env, b: &Block, t: u32, depth: u32) -> Result<(), Stop> {
-        if depth > DEPTH {
-            return Err(Stop::TooDeep);
-        }
-        let t = self.tc_whnf(s, env, t)?;
-        if !self.has_ind_occ(s, b, t, 0)? {
-            return Ok(());
-        }
-        let n = self.look(s, t);
-        if n.kind == PI {
+    fn check_positivity(&mut self, s: &Store, env: &Env, b: &Block, t: u32) -> Result<(), Stop> {
+        let mut o = Open::of(t);
+        loop {
+            let next = self.next_pi(s, env, &mut o, true)?;
+            if !self.has_ind_occ(s, b, o.rest, 0)? {
+                return Ok(());
+            }
+            let Some(n) = next else { break };
             if self.has_ind_occ(s, b, n.a, 0)? {
                 return Err(Stop::Reject(reject::NON_POSITIVE));
             }
-            let local = self.local_for(s, t)?;
-            let body = self.inst1(s, n.b, local)?;
-            return self.check_positivity(s, env, b, body, depth + 1);
+            let domain = self.domain(s, &o, n)?;
+            self.enter(s, &mut o, n, domain)?;
         }
-        if self.is_valid_ind_app(s, b, t)?.is_some() {
+        if self.is_valid_ind_app(s, b, o.rest)?.is_some() {
             return Ok(());
         }
         Err(Stop::Reject(reject::NON_VALID_OCC))
@@ -1512,22 +1602,18 @@ impl Checker {
                     }
                     j2 += 1;
                 }
-                let mut t = b.types[idx].ctor_tys[j];
-                self.tc_check(s, env, t)?;
+                let mut o = Open::of(b.types[idx].ctor_tys[j]);
+                self.tc_check(s, env, o.rest)?;
                 let mut i = 0usize;
-                loop {
-                    let n = self.look(s, t);
-                    if n.kind != PI {
-                        break;
-                    }
+                while let Some(n) = self.next_pi(s, env, &mut o, false)? {
                     if i < b.nparams {
-                        let want = self.param_type(s, b, i);
-                        if !self.tc_is_def_eq(s, env, n.a, want)? {
+                        if !self.is_param(s, env, b, i, &o, n)? {
                             return Err(Stop::Reject(reject::CTOR_PARAM));
                         }
-                        t = self.inst1(s, n.b, b.params[i])?;
+                        o.past(n, b.params[i]);
                     } else {
-                        let level = self.tc_ensure_type(s, env, n.a)?;
+                        let domain = self.domain(s, &o, n)?;
+                        let level = self.tc_ensure_type(s, env, domain)?;
                         let fits = if self.v438 {
                             b.impredicative || self.levels.is_geq(s, b.result_level, level)?
                         } else {
@@ -1536,13 +1622,16 @@ impl Checker {
                         if !fits {
                             return Err(Stop::Reject(reject::CTOR_UNIVERSE));
                         }
-                        self.check_positivity(s, env, b, n.a, 0)?;
-                        let local = self.local_for(s, t)?;
-                        t = self.inst1(s, n.b, local)?;
+                        // Reducing a type brings no type of the block into it: no definition
+                        // that is there has one.
+                        if self.has_ind_occ(s, b, n.a, 0)? {
+                            self.check_positivity(s, env, b, domain)?;
+                        }
+                        self.enter(s, &mut o, n, domain)?;
                     }
                     i += 1;
                 }
-                if !self.is_valid_ind_app_of(s, b, t, idx)? {
+                if !self.is_valid_ind_app_of(s, b, o.rest, idx)? {
                     return Err(Stop::Reject(reject::CTOR_RESULT));
                 }
                 j += 1;
@@ -1604,26 +1693,22 @@ impl Checker {
         if b.types[0].ctor_tys.len() == 0 {
             return Ok(false);
         }
-        let mut ty = b.types[0].ctor_tys[0];
+        let mut o = Open::of(b.types[0].ctor_tys[0]);
         let mut i = 0usize;
         let mut to_check: Vec<u32> = Vec::new();
-        loop {
-            let n = self.look(s, ty);
-            if n.kind != PI {
-                break;
-            }
-            let fvar = self.local_for(s, ty)?;
+        while let Some(n) = self.next_pi(s, env, &mut o, false)? {
+            let domain = self.domain(s, &o, n)?;
+            let fvar = self.enter(s, &mut o, n, domain)?;
             if i >= b.nparams {
-                let level = self.tc_ensure_type(s, env, n.a)?;
+                let level = self.tc_ensure_type(s, env, domain)?;
                 if !self.levels.normalizes_to_zero(s, level) {
                     to_check.push(fvar);
                 }
             }
-            ty = self.inst1(s, n.b, fvar)?;
             i += 1;
         }
         let mut result_args: Vec<u32> = Vec::new();
-        self.args_of(s, ty, &mut result_args);
+        self.args_of(s, o.rest, &mut result_args);
         let mut k = 0;
         while k < to_check.len() {
             let mut found = false;
@@ -1701,30 +1786,6 @@ impl Checker {
         e
     }
 
-    /// A constructor's type under the block's parameters: its fields as new free variables in
-    /// `b_u`, those that are recursive in `u` if they are asked for, and its result.
-    fn fields(&mut self, s: &Store, env: &Env, b: &Block, ty: u32, recursive: bool, b_u: &mut Vec<u32>, u: &mut Vec<u32>) -> Result<u32, Stop> {
-        let mut t = ty;
-        let mut i = 0usize;
-        loop {
-            let n = self.look(s, t);
-            if n.kind != PI {
-                return Ok(t);
-            }
-            if i < b.nparams {
-                t = self.inst1(s, n.b, b.params[i])?;
-            } else {
-                let l = self.local_for(s, t)?;
-                b_u.push(l);
-                if recursive && self.is_rec_argument(s, env, b, n.a)?.is_some() {
-                    u.push(l);
-                }
-                t = self.inst1(s, n.b, l)?;
-            }
-            i += 1;
-        }
-    }
-
     /// `get_I_indices`: which type of the block `t` is an application of, and its indices.
     fn i_indices(&mut self, s: &Store, b: &Block, t: u32, indices: &mut Vec<u32>) -> Result<usize, Stop> {
         let Some(i) = self.is_valid_ind_app(s, b, t)? else { return Err(Stop::Given) };
@@ -1738,22 +1799,54 @@ impl Checker {
         Ok(i)
     }
 
-    /// For a recursive field `u_i`: its arguments as new free variables in `xs`, the indices of
-    /// its result in `indices`, and which type of the block the result is.
-    fn field_target(&mut self, s: &Store, env: &Env, b: &Block, u_i: u32, xs: &mut Vec<u32>, indices: &mut Vec<u32>) -> Result<usize, Stop> {
-        let ty = self.tc_infer(s, env, u_i)?;
-        let mut t = self.tc_whnf(s, env, ty)?;
-        loop {
-            let n = self.look(s, t);
-            if n.kind != PI {
-                break;
+    /// The constructor of this type and name under the block's parameters.
+    fn open_ctor(&mut self, s: &Store, env: &Env, b: &Block, ty: u32, name: u32) -> Result<Opened, Stop> {
+        let mut o = Open::of(ty);
+        let mut fields: Vec<u32> = Vec::new();
+        let mut u: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while let Some(n) = self.next_pi(s, env, &mut o, false)? {
+            if i < b.nparams {
+                o.past(n, b.params[i]);
+            } else {
+                let domain = self.domain(s, &o, n)?;
+                let x = self.enter(s, &mut o, n, domain)?;
+                fields.push(x);
+                if self.has_ind_occ(s, b, n.a, 0)? && self.is_rec_argument(s, env, b, domain)?.is_some() {
+                    u.push(x);
+                }
             }
-            let x = self.local_for(s, t)?;
-            xs.push(x);
-            let body = self.inst1(s, n.b, x)?;
-            t = self.tc_whnf(s, env, body)?;
+            i += 1;
         }
-        self.i_indices(s, b, t, indices)
+        let mut indices: Vec<u32> = Vec::new();
+        let of = self.i_indices(s, b, o.rest, &mut indices)?;
+        let intro = self.terms.constant(s, &self.levels, name, &b.levels)?;
+        let intro = self.mk_app(s, intro, &b.params)?;
+        let intro = self.mk_app(s, intro, &fields)?;
+        let mut recursive: Vec<Recursive> = Vec::new();
+        let mut k = 0;
+        while k < u.len() {
+            let field = self.open_field(s, env, b, u[k])?;
+            recursive.push(field);
+            k += 1;
+        }
+        Ok(Opened { fields, recursive, of, indices, intro })
+    }
+
+    /// The recursive field `x`.
+    fn open_field(&mut self, s: &Store, env: &Env, b: &Block, x: u32) -> Result<Recursive, Stop> {
+        let ty = self.tc_infer(s, env, x)?;
+        let mut o = Open::of(ty);
+        let mut xs: Vec<u32> = Vec::new();
+        while let Some(n) = self.next_pi(s, env, &mut o, true)? {
+            let domain = self.domain(s, &o, n)?;
+            let y = self.enter(s, &mut o, n, domain)?;
+            xs.push(y);
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        let of = self.i_indices(s, b, o.rest, &mut indices)?;
+        let applied = self.mk_app(s, x, &xs)?;
+        Ok(Recursive { xs, of, indices, applied })
     }
 
     /// `mk_rec_infos`.
@@ -1761,65 +1854,54 @@ impl Checker {
         let mut d_idx = 0;
         while d_idx < b.types.len() {
             let mut indices: Vec<u32> = Vec::new();
-            let mut t = self.tc_whnf(s, env, b.types[d_idx].ty)?;
+            let mut o = Open::of(b.types[d_idx].ty);
             let mut i = 0usize;
-            loop {
-                let n = self.look(s, t);
-                if n.kind != PI {
-                    break;
-                }
+            while let Some(n) = self.next_pi(s, env, &mut o, true)? {
                 if i < b.nparams {
-                    t = self.inst1(s, n.b, b.params[i])?;
+                    o.past(n, b.params[i]);
                 } else {
-                    let idx = self.local_for(s, t)?;
+                    let domain = self.domain(s, &o, n)?;
+                    let idx = self.enter(s, &mut o, n, domain)?;
                     indices.push(idx);
-                    t = self.inst1(s, n.b, idx)?;
                 }
                 i += 1;
-                t = self.tc_whnf(s, env, t)?;
             }
             let applied = self.mk_app(s, b.ind_cnsts[d_idx], &b.params)?;
             let applied = self.mk_app(s, applied, &indices)?;
             let major = self.local_of_type(s, applied)?;
-            let mut c_ty = self.terms.sort(s, &self.levels, b.elim_level)?;
-            c_ty = self.mk_binding(s, PI, &[major], c_ty, false)?;
-            c_ty = self.mk_binding(s, PI, &indices, c_ty, false)?;
+            let sort = self.terms.sort(s, &self.levels, b.elim_level)?;
+            let mut bound: Vec<u32> = Vec::new();
+            bound.extend_from_slice(&indices);
+            bound.push(major);
+            let c_ty = self.mk_binding(s, PI, &bound, sort, false)?;
             let c = self.local_of_type(s, c_ty)?;
-            b.infos.push(Info { c, major, indices, minors: Vec::new() });
+            b.infos.push(Info { c, major, indices, minors: Vec::new(), ctors: Vec::new() });
             d_idx += 1;
         }
         d_idx = 0;
         while d_idx < b.types.len() {
             let mut j = 0;
             while j < b.types[d_idx].ctor_tys.len() {
-                let mut b_u: Vec<u32> = Vec::new();
-                let mut u: Vec<u32> = Vec::new();
-                let mut v: Vec<u32> = Vec::new();
-                let t = self.fields(s, env, b, b.types[d_idx].ctor_tys[j], true, &mut b_u, &mut u)?;
-                let mut it_indices: Vec<u32> = Vec::new();
-                let it_idx = self.i_indices(s, b, t, &mut it_indices)?;
-                let mut c_app = self.mk_app(s, b.infos[it_idx].c, &it_indices)?;
-                let intro = self.terms.constant(s, &self.levels, b.types[d_idx].ctor_names[j], &b.levels)?;
-                let intro = self.mk_app(s, intro, &b.params)?;
-                let intro = self.mk_app(s, intro, &b_u)?;
-                c_app = self.terms.app(s, &self.levels, c_app, intro)?;
+                let c = self.open_ctor(s, env, b, b.types[d_idx].ctor_tys[j], b.types[d_idx].ctor_names[j])?;
+                let c_app = self.mk_app(s, b.infos[c.of].c, &c.indices)?;
+                let c_app = self.terms.app(s, &self.levels, c_app, c.intro)?;
+                // The fields, and after them `v`: for each recursive one its hypothesis.
+                let mut bound: Vec<u32> = Vec::new();
+                bound.extend_from_slice(&c.fields);
                 let mut k = 0;
-                while k < u.len() {
-                    let mut xs: Vec<u32> = Vec::new();
-                    let mut indices: Vec<u32> = Vec::new();
-                    let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
-                    let c_u = self.mk_app(s, b.infos[target].c, &indices)?;
-                    let u_app = self.mk_app(s, u[k], &xs)?;
-                    let c_u = self.terms.app(s, &self.levels, c_u, u_app)?;
-                    let v_ty = self.mk_binding(s, PI, &xs, c_u, false)?;
+                while k < c.recursive.len() {
+                    let u = &c.recursive[k];
+                    let c_u = self.mk_app(s, b.infos[u.of].c, &u.indices)?;
+                    let c_u = self.terms.app(s, &self.levels, c_u, u.applied)?;
+                    let v_ty = self.mk_binding(s, PI, &u.xs, c_u, false)?;
                     let v_i = self.local_of_type(s, v_ty)?;
-                    v.push(v_i);
+                    bound.push(v_i);
                     k += 1;
                 }
-                let minor_ty = self.mk_binding(s, PI, &v, c_app, false)?;
-                let minor_ty = self.mk_binding(s, PI, &b_u, minor_ty, false)?;
+                let minor_ty = self.mk_binding(s, PI, &bound, c_app, false)?;
                 let minor = self.local_of_type(s, minor_ty)?;
                 b.infos[d_idx].minors.push(minor);
+                b.infos[d_idx].ctors.push(c);
                 j += 1;
             }
             d_idx += 1;
@@ -1845,16 +1927,23 @@ impl Checker {
         let mut cs: Vec<u32> = Vec::new();
         let mut minors: Vec<u32> = Vec::new();
         self.motives_and_minors(b, &mut cs, &mut minors);
+        // The recursors' types and all rules are over the parameters, the motives and the minor
+        // premises, so the types of those are bound once for all.
+        let mut bound: Vec<u32> = Vec::new();
+        bound.extend_from_slice(&b.params);
+        bound.extend_from_slice(&cs);
+        bound.extend_from_slice(&minors);
+        let first = bound.len();
+        let types = self.binder_types(s, &bound)?;
         let mut minor_idx = 0usize;
         let mut d_idx = 0;
         while d_idx < b.types.len() {
             let c_app = self.mk_app(s, b.infos[d_idx].c, &b.infos[d_idx].indices)?;
             let c_app = self.terms.app(s, &self.levels, c_app, b.infos[d_idx].major)?;
-            let mut rec_ty = self.mk_binding(s, PI, &[b.infos[d_idx].major], c_app, false)?;
-            rec_ty = self.mk_binding(s, PI, &b.infos[d_idx].indices, rec_ty, false)?;
-            rec_ty = self.mk_binding(s, PI, &minors, rec_ty, false)?;
-            rec_ty = self.mk_binding(s, PI, &cs, rec_ty, false)?;
-            rec_ty = self.mk_binding(s, PI, &b.params, rec_ty, false)?;
+            bound.truncate(first);
+            bound.extend_from_slice(&b.infos[d_idx].indices);
+            bound.push(b.infos[d_idx].major);
+            let rec_ty = self.bind(s, PI, &bound, &types, c_app, false)?;
             // `mk_rec_rules`.
             let mut rules: Vec<u32> = Vec::new();
             let mut j = 0;
@@ -1863,35 +1952,24 @@ impl Checker {
                 j = b.types[d_idx].ctor_tys.len();
             }
             while j < b.types[d_idx].ctor_tys.len() {
-                let mut b_u: Vec<u32> = Vec::new();
-                let mut u: Vec<u32> = Vec::new();
-                let mut v: Vec<u32> = Vec::new();
-                self.fields(s, env, b, b.types[d_idx].ctor_tys[j], true, &mut b_u, &mut u)?;
+                let c = &b.infos[d_idx].ctors[j];
+                let mut e_app = self.mk_app(s, minors[minor_idx], &c.fields)?;
                 let mut k = 0;
-                while k < u.len() {
-                    let mut xs: Vec<u32> = Vec::new();
-                    let mut indices: Vec<u32> = Vec::new();
-                    let target = self.field_target(s, env, b, u[k], &mut xs, &mut indices)?;
-                    let rec_name = b.rec_names[target];
-                    let mut rec_app = self.terms.constant(s, &self.levels, rec_name, &b.rec_levels)?;
-                    rec_app = self.mk_app(s, rec_app, &b.params)?;
-                    rec_app = self.mk_app(s, rec_app, &cs)?;
-                    rec_app = self.mk_app(s, rec_app, &minors)?;
-                    rec_app = self.mk_app(s, rec_app, &indices)?;
-                    let u_app = self.mk_app(s, u[k], &xs)?;
-                    rec_app = self.terms.app(s, &self.levels, rec_app, u_app)?;
-                    let ih = self.mk_binding(s, LAM, &xs, rec_app, false)?;
-                    v.push(ih);
+                while k < c.recursive.len() {
+                    let u = &c.recursive[k];
+                    let mut rec_app = self.terms.constant(s, &self.levels, b.rec_names[u.of], &b.rec_levels)?;
+                    rec_app = self.mk_app(s, rec_app, &bound[..first])?;
+                    rec_app = self.mk_app(s, rec_app, &u.indices)?;
+                    rec_app = self.terms.app(s, &self.levels, rec_app, u.applied)?;
+                    let ih = self.mk_binding(s, LAM, &u.xs, rec_app, false)?;
+                    e_app = self.terms.app(s, &self.levels, e_app, ih)?;
                     k += 1;
                 }
-                let e_app = self.mk_app(s, minors[minor_idx], &b_u)?;
-                let e_app = self.mk_app(s, e_app, &v)?;
-                let mut rhs = self.mk_binding(s, LAM, &b_u, e_app, false)?;
-                rhs = self.mk_binding(s, LAM, &minors, rhs, false)?;
-                rhs = self.mk_binding(s, LAM, &cs, rhs, false)?;
-                rhs = self.mk_binding(s, LAM, &b.params, rhs, false)?;
+                bound.truncate(first);
+                bound.extend_from_slice(&c.fields);
+                let rhs = self.bind(s, LAM, &bound, &types, e_app, false)?;
                 rules.push(b.types[d_idx].ctor_names[j]);
-                rules.push(b_u.len() as u32);
+                rules.push(c.fields.len() as u32);
                 rules.push(rhs);
                 minor_idx += 1;
                 j += 1;
@@ -1950,16 +2028,9 @@ impl Checker {
             rec_pre = self.mk_app(s, rec_pre, &minors)?;
             let mut j = 0;
             while j < b.types[d_idx].ctor_tys.len() {
-                let mut b_u: Vec<u32> = Vec::new();
-                let mut u: Vec<u32> = Vec::new();
-                let t = self.fields(s, env, b, b.types[d_idx].ctor_tys[j], false, &mut b_u, &mut u)?;
-                let mut it_indices: Vec<u32> = Vec::new();
-                self.i_indices(s, b, t, &mut it_indices)?;
-                let intro = self.terms.constant(s, &self.levels, b.types[d_idx].ctor_names[j], &b.levels)?;
-                let intro = self.mk_app(s, intro, &b.params)?;
-                let intro = self.mk_app(s, intro, &b_u)?;
-                let lhs = self.mk_app(s, rec_pre, &it_indices)?;
-                let lhs = self.terms.app(s, &self.levels, lhs, intro)?;
+                let c = &b.infos[d_idx].ctors[j];
+                let lhs = self.mk_app(s, rec_pre, &c.indices)?;
+                let lhs = self.terms.app(s, &self.levels, lhs, c.intro)?;
                 self.renew();
                 let expected = self.infer_type_core(s, env, lhs, true)?;
                 let reduct = self.whnf(s, env, lhs)?;
