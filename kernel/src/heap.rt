@@ -76,7 +76,11 @@ pub const OK: u32 = 1;
 pub const PROOF: u32 = 2;
 pub const DATA: u32 = 4;
 /// From here on: one more than the highest number of a variable in it, or 0.
-const TOP_SHIFT: u32 = 8;
+const TOP_SHIFT: u32 = 20;
+/// And between: how many of the open scopes are of this type.
+const SCOPES_SHIFT: u32 = 8;
+const SCOPES: u32 = 0xfff;
+const NAMING: u32 = 2;
 
 /// What a constant may do at the head of an application.
 pub const C_STUCK: u32 = 1;
@@ -97,8 +101,6 @@ const ID: u32 = (1 << ID_BITS) - 1;
 
 /// How many values one declaration may make before it is handed to K0.
 const MOST: usize = 6_000_000;
-/// How deep a term may be.
-const DEPTH: u32 = 100_000;
 /// How many terms a comparison without evaluation looks at before it is left.
 const ROOM: u32 = 256;
 /// The index starts, and starts again, at this many places.
@@ -112,10 +114,24 @@ const INDEX_KEPT: usize = 1 << 19;
 const CANONICAL: u64 = 10_000;
 
 const CLOSED_BITS: u32 = 14;
+const SEEN_BITS: u32 = 14;
+const WIDE_BITS: u32 = 14;
 const OPEN_BITS: u32 = 10;
+const LIST_BITS: u32 = 10;
 /// Frames are counted anew, with `opens` empty, once a thread has used this many: a declaration
 /// uses fewer than as many again, since its steps of evaluation pay for them.
 const CTX_KEPT: u32 = 1 << 31;
+
+/// `args` starts with this many words of stack. They hold frames, and the arguments of
+/// applications being made; every nested evaluation takes one at least.
+const STACK: usize = 1 << 18;
+
+/// Set beside the levels in force, and in the keys of what depends on it: the term is evaluated
+/// as it stands, to be checked. Elsewhere a function that meets its arguments is applied.
+const AS_IS: u32 = 1 << 31;
+
+/// A key that no term has.
+const NO_KEY: u64 = 0xffff_ffff_ffff_ffff;
 
 #[derive(Clone, Copy, Drop)]
 pub struct Value {
@@ -151,12 +167,31 @@ pub struct Run {
     pub n: u32,
 }
 
-/// An environment being used: the stack up to `top`, and the levels.
+/// An environment being used: `args` up to `top`, where the innermost variable is the last, and
+/// the levels. `base` is where the stack ends without it.
 #[derive(Clone, Copy, Drop)]
 pub struct Frame {
     base: usize,
     top: usize,
     sub: u32,
+}
+
+/// What a closed term evaluated to: `key` is the term and its levels.
+#[derive(Clone, Copy, Drop)]
+struct Closed {
+    key: u64,
+    v: u64,
+}
+
+/// What an open application evaluated to: `key` is the term and its levels, and `x`, `y` and `z`
+/// the values of the variables that it reads, of which there are at most five.
+#[derive(Clone, Copy, Drop)]
+struct Seen {
+    key: u64,
+    x: u64,
+    y: u64,
+    z: u32,
+    v: u32,
 }
 
 /// One place of a table that forgets.
@@ -182,24 +217,30 @@ pub struct Heap {
     pub args: Vec<u32>,
     index: Vec<u32>,
     bigs: Vec<u32>,
-    /// Frames, one above another, and of the one in use its top and its levels.
-    env: Vec<u32>,
+    /// The types of the open scopes' variables.
+    scopes: Vec<u32>,
+    /// The first free place of the stack.
+    sp: usize,
+    /// Of the frame in force the top, the levels with `AS_IS`, and the number.
     top: usize,
     sub: u32,
-    /// Counts evaluations in a frame.
     ctx: u32,
-    /// Runs being made.
-    scratch: Vec<u32>,
-    /// What closed terms evaluated to, by term and levels.
-    closed: Vec<Cell>,
-    /// What terms with more than one parent evaluated to in the evaluation being done.
+    /// How many frames there were.
+    frames: u32,
+    closed: Vec<Closed>,
+    seen: Vec<Seen>,
+    wide: Vec<Wide>,
+    /// The levels of a constant, by their list in the store and the levels in force.
+    lists: Vec<Cell>,
+    /// What the applications that `seen` isn't for evaluated to in the frame of a number.
     opens: Vec<Cell>,
-    age: u32,
     /// How many terms `is` and `is_copy` may still look at.
     room: u32,
     pub levels: Levels,
     subs: Vec<Sub>,
     sub_of: Memo,
+    /// The first list of parameters of each hash; the store's, so it is never forgotten.
+    params_of: Memo,
     /// The parameters that stand for every declaration's, by place.
     own: Vec<u32>,
     /// A level under a substitution; the first level of each class; and the first level of
@@ -232,8 +273,33 @@ fn top24(h: u64) -> u32 {
     (h >> 40) as u32
 }
 
+/// Two words at `at`, which are inside what it points into.
+#[inline(always)]
+unsafe fn two(at: *const u32) -> u64 {
+    (at as *const u64).read_unaligned()
+}
+
 fn cell(a: u32, b: u32, bits: u32) -> usize {
     (key(a, b).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize
+}
+
+/// `Seen` for an application that reads from six to thirteen variables: a line of the cache.
+#[derive(Clone, Copy, Drop)]
+struct Wide {
+    key: u64,
+    x: [u64; 6],
+    z: u32,
+    v: u32,
+}
+
+fn no_wide() -> Vec<Wide> {
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < 1_usize << WIDE_BITS {
+        v.push(Wide { key: NO_KEY, x: [0; 6], z: 0, v: 0 });
+        k += 1;
+    }
+    v
 }
 
 fn cells(bits: u32) -> Vec<Cell> {
@@ -246,27 +312,51 @@ fn cells(bits: u32) -> Vec<Cell> {
     v
 }
 
+fn no_closed() -> Vec<Closed> {
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < 1_usize << CLOSED_BITS {
+        v.push(Closed { key: NO_KEY, v: 0 });
+        k += 1;
+    }
+    v
+}
+
+fn no_seen() -> Vec<Seen> {
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < 1_usize << SEEN_BITS {
+        v.push(Seen { key: NO_KEY, x: 0, y: 0, z: 0, v: 0 });
+        k += 1;
+    }
+    v
+}
+
 const NOTHING: Value = Value { kind: 0, a: 0, b: 0, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 };
 
 impl Heap {
     pub fn new(levels: Levels, op_names: Vec<u32>) -> Heap {
         let mut heap = Heap {
             vals: Vec::new(),
-            args: Vec::new(),
+            args: Vec::zeroed(STACK),
             index: Vec::zeroed(INDEX),
             bigs: Vec::new(),
-            env: Vec::new(),
+            sp: 0,
             top: 0,
             sub: 0,
+            scopes: Vec::new(),
             ctx: 0,
-            scratch: Vec::new(),
-            closed: cells(CLOSED_BITS),
+            frames: 0,
+            closed: no_closed(),
+            seen: no_seen(),
+            wide: no_wide(),
+            lists: cells(LIST_BITS),
             opens: cells(OPEN_BITS),
-            age: 1,
             room: 0,
             levels,
             subs: Vec::new(),
             sub_of: Memo::new(),
+            params_of: Memo::new(),
             own: Vec::new(),
             level_of: Memo::new(),
             level_first: Memo::new(),
@@ -292,10 +382,10 @@ impl Heap {
             // hold, and it is one of sixteen threads'.
             self.vals = Vec::new();
             self.vals.push(NOTHING);
-            self.args = Vec::new();
+            self.args = Vec::zeroed(STACK);
         } else {
             self.vals.truncate(1);
-            self.args.truncate(0);
+            self.args.truncate(STACK);
         }
         if self.index.len() > INDEX_KEPT {
             self.index = Vec::zeroed(INDEX);
@@ -316,23 +406,42 @@ impl Heap {
         self.forms.truncate(0);
         self.form_first.truncate(0);
         self.levels.reset();
-        self.age += 1;
+        let mut k = 0;
+        while k < self.closed.len() {
+            self.closed[k].key = NO_KEY;
+            k += 1;
+        }
+        k = 0;
+        while k < self.seen.len() {
+            self.seen[k].key = NO_KEY;
+            k += 1;
+        }
+        k = 0;
+        while k < self.wide.len() {
+            self.wide[k].key = NO_KEY;
+            k += 1;
+        }
+        // No list of the store is at 0, where that of nothing is.
+        k = 0;
+        while k < self.lists.len() {
+            self.lists[k].a = 0;
+            k += 1;
+        }
     }
 
     /// Before a declaration: what the last one left on the stacks goes, and it gets its limits.
     pub fn next_declaration(&mut self, place: u32, limit: u64) {
-        self.env.truncate(0);
-        self.scratch.truncate(0);
+        self.sp = 0;
         self.steps = 0;
         self.limit = limit;
         self.began = self.vals.len();
         self.most = self.began + MOST;
         self.place = place;
-        if self.ctx > CTX_KEPT {
+        if self.frames > CTX_KEPT {
             // Found by Astra: a counter that starts again would take what `opens` holds from
             // four thousand million frames ago for the present frame's.
             self.opens = cells(OPEN_BITS);
-            self.ctx = 0;
+            self.frames = 0;
         }
     }
 
@@ -349,14 +458,13 @@ impl Heap {
         self.vals[v as usize]
     }
 
-    /// The stacks as they are, for whoever catches a `Stop`.
-    pub fn marks(&self) -> (usize, usize) {
-        (self.env.len(), self.scratch.len())
+    /// The stack as it is, for whoever catches a `Stop`.
+    pub fn mark(&self) -> usize {
+        self.sp
     }
 
-    pub fn back_to(&mut self, marks: (usize, usize)) {
-        self.env.truncate(marks.0);
-        self.scratch.truncate(marks.1);
+    pub fn back_to(&mut self, mark: usize) {
+        self.sp = mark;
     }
 
     // Making values.
@@ -412,112 +520,174 @@ impl Heap {
         self.add(slot, Value { kind: tag | (h << HASH_SHIFT), a, b, c, ty: 0, core: 0, unfold: 0, bits: top << TOP_SHIFT })
     }
 
-    /// The value of the tag, two words and the run on `scratch` from `from` on, which is taken
-    /// off. `values` says that the run is of values, and `top` is that of `a` if it is one.
-    fn make_run(&mut self, tag: u32, a: u32, c: u32, from: usize, top: u32, values: bool) -> u32 {
-        let n = self.scratch.len() - from;
-        let mut h = mix(tag as u64, key(a, c));
+    /// Two words of `args`.
+    #[inline(always)]
+    fn pair(&self, at: usize) -> u64 {
+        // In bounds: whoever asks has two words there.
+        unsafe { (self.args.as_ptr().add(at) as *const u64).read_unaligned() }
+    }
+
+    /// Copies `n` words of `args` from one place to another, the first first.
+    #[inline(always)]
+    fn copy(&mut self, from: usize, to: usize, n: usize) {
         let mut k = 0;
         while k < n {
-            h = mix(h, self.scratch[from + k] as u64);
+            self.args[to + k] = self.args[from + k];
             k += 1;
         }
+    }
+
+    /// The value of the tag, two words and the `n` words of `args` from `from` on. `values` says
+    /// that those are values.
+    ///
+    /// The raw reads here and in `add_run` are of words of `args` below its length, which whoever
+    /// calls answers for, and of values that the index has.
+    fn make_run(&mut self, tag: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
+        let words = self.args.as_ptr();
+        let run = unsafe { words.add(from) };
+        let mut h = mix(tag as u64, key(a, c));
+        let mut k = 0;
+        while k + 2 <= n {
+            h = mix(h, unsafe { two(run.add(k)) });
+            k += 2;
+        }
+        if k < n {
+            h = mix(h, unsafe { *run.add(k) } as u64);
+        }
         let h = top24(h);
+        let kind = tag | (h << HASH_SHIFT);
+        let vals = self.vals.as_ptr();
+        let index = self.index.as_ptr();
         let mask = self.index.len() - 1;
-        let mark = (h >> 15) << ID_BITS;
         let mut slot = h as usize & mask;
         loop {
-            let there = self.index[slot];
+            let there = unsafe { *index.add(slot) };
             if there == 0 {
                 break;
             }
-            if there & !ID == mark {
-                let v = self.vals[(there & ID) as usize];
+            // The nine bits of the hash above the number are the same.
+            if (there >> ID_BITS) == h >> 15 {
+                let v = unsafe { &*vals.add((there & ID) as usize) };
                 // The run's length is the same: it is `c`, or the term `a` says it.
-                if v.kind & TAG == tag && v.a == a && v.c == c {
-                    let at = v.b as usize;
+                if v.kind == kind && v.a == a && v.c == c {
+                    let other = unsafe { words.add(v.b as usize) };
                     k = 0;
-                    while k < n && self.args[at + k] == self.scratch[from + k] {
-                        k += 1;
+                    while k + 2 <= n && unsafe { two(other.add(k)) == two(run.add(k)) } {
+                        k += 2;
                     }
-                    if k == n {
-                        self.scratch.truncate(from);
+                    if k == n || k + 1 == n && unsafe { *other.add(k) == *run.add(k) } {
                         return there & ID;
                     }
                 }
             }
             slot = (slot + 1) & mask;
         }
-        let b = self.args.len() as u32;
-        let mut top = top;
-        k = 0;
+        self.add_run(slot, kind, a, c, from, n, values)
+    }
+
+    /// The value that `make_run` didn't find, at the free place `slot` of the index.
+    #[inline(never)]
+    fn add_run(&mut self, slot: usize, kind: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
+        self.args.reserve(n);
+        let b = self.args.len();
+        let words = self.args.as_mut_ptr();
+        let vals = self.vals.as_ptr();
+        // The head of an application is a value too.
+        let mut top = if kind & TAG == T_APP { self.vals[a as usize].bits >> TOP_SHIFT } else { 0 };
+        let mut k = 0;
         while k < n {
-            let part = self.scratch[from + k];
-            if values {
-                let t = self.vals[part as usize].bits >> TOP_SHIFT;
-                if t > top {
-                    top = t;
+            unsafe {
+                let part = *words.add(from + k);
+                *words.add(b + k) = part;
+                if values {
+                    let its = (*vals.add(part as usize)).bits >> TOP_SHIFT;
+                    if its > top {
+                        top = its;
+                    }
                 }
             }
-            self.args.push(part);
             k += 1;
         }
-        self.scratch.truncate(from);
-        self.add(slot, Value { kind: tag | (h << HASH_SHIFT), a, b, c, ty: 0, core: 0, unfold: 0, bits: top << TOP_SHIFT })
+        unsafe { self.args.set_len(b + n) };
+        self.add(slot, Value { kind, a, b: b as u32, c, ty: 0, core: 0, unfold: 0, bits: top << TOP_SHIFT })
     }
 
-    fn push_run(&mut self, at: u32, n: u32) {
-        let mut k = 0;
-        while k < n as usize {
-            let part = self.args[at as usize + k];
-            self.scratch.push(part);
-            k += 1;
-        }
-    }
-
-    /// `f` at the arguments on `scratch` from `from` on; `f` is no application.
-    fn make_app(&mut self, f: u32, from: usize) -> u32 {
-        let n = (self.scratch.len() - from) as u32;
-        if n == 0 {
-            return f;
-        }
-        let top = self.vals[f as usize].bits >> TOP_SHIFT;
-        self.make_run(T_APP, f, n, from, top, true)
-    }
-
-    /// `f`, with its own arguments on `scratch` if it is an application: the head.
-    fn unpack(&mut self, f: u32) -> u32 {
-        let fv = self.vals[f as usize];
-        if fv.kind & TAG == T_APP {
-            self.push_run(fv.b, fv.c);
-            fv.a
-        } else {
-            f
-        }
+    /// `f` at the arguments in `args` from `from` up to `to`, one at least; `f` is no application.
+    #[inline(always)]
+    fn make_app(&mut self, f: u32, from: usize, to: usize) -> u32 {
+        self.make_run(T_APP, f, (to - from) as u32, from, to - from, true)
     }
 
     /// `f` at a run of arguments, with nothing reduced.
-    pub fn apply(&mut self, f: u32, run: Run) -> u32 {
-        let from = self.scratch.len();
-        let head = self.unpack(f);
-        self.push_run(run.at, run.n);
-        self.make_app(head, from)
+    pub fn apply(&mut self, f: u32, run: Run) -> Result<u32, Stop> {
+        if run.n == 0 {
+            return Ok(f);
+        }
+        let v = self.more_args(f, run.at as usize, (run.at + run.n) as usize);
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
     /// `f` at one argument.
-    pub fn apply_one(&mut self, f: u32, arg: u32) -> u32 {
-        let from = self.scratch.len();
-        let head = self.unpack(f);
-        self.scratch.push(arg);
-        self.make_app(head, from)
+    pub fn apply_one(&mut self, f: u32, arg: u32) -> Result<u32, Stop> {
+        let base = self.sp;
+        if base >= STACK {
+            return Err(Stop::Later);
+        }
+        self.args[base] = arg;
+        self.sp = base + 1;
+        let v = self.more_args(f, base, base + 1);
+        self.sp = base;
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
+    }
+
+    /// `f` at the arguments in `args` from `from` up to `to`, with nothing reduced. 0 if there
+    /// is no room.
+    fn more_args(&mut self, f: u32, from: usize, to: usize) -> u32 {
+        let fv = self.vals[f as usize];
+        if fv.kind & TAG != T_APP {
+            return self.make_app(f, from, to);
+        }
+        let base = self.sp;
+        let at = base + fv.c as usize;
+        let end = at + (to - from);
+        if end > STACK {
+            return 0;
+        }
+        self.copy(fv.b as usize, base, fv.c as usize);
+        self.copy(from, at, to - from);
+        self.make_app(fv.a, base, end)
     }
 
     /// The variable of a binder of the type `ty` opened in values whose tops are at most
     /// `number`, that of `ty` among them.
-    pub fn variable(&mut self, number: u32, ty: u32) -> u32 {
-        let v = self.make(T_VAR, number, ty, 0, number + 1);
+    ///
+    /// It is named by its type and a number that no variable of that type has in the values it
+    /// is opened in: both their top and the count of the open scopes of the type are above those.
+    pub fn fresh(&mut self, top: u32, ty: u32) -> Result<u32, Stop> {
+        let its = self.vals[ty as usize].bits;
+        let count = (its >> SCOPES_SHIFT) & SCOPES;
+        let own = its >> TOP_SHIFT;
+        let number = if NAMING == 0 || NAMING == 2 && top < count { top } else { count };
+        if number >= SCOPES - 1 || count >= SCOPES - 1 {
+            return Err(Stop::Later);
+        }
+        self.vals[ty as usize].bits = its + (1 << SCOPES_SHIFT);
+        self.scopes.push(ty);
+        let v = self.make(T_VAR, number, ty, 0, if own > number { own } else { number + 1 });
         self.vals[v as usize].ty = ty;
-        v
+        Ok(v)
+    }
+
+    pub fn scope(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Ends the scopes entered since there were `mark`.
+    pub fn leave(&mut self, mark: usize) {
+        while self.scopes.len() > mark {
+            let Some(ty) = self.scopes.pop() else { return };
+            self.vals[ty as usize].bits -= 1 << SCOPES_SHIFT;
+        }
     }
 
     pub fn projection(&mut self, name: u32, field: u32, of: u32) -> u32 {
@@ -665,7 +835,7 @@ impl Heap {
     }
 
     /// The parameters at `params` in the store's lists under the levels of `list`, as many.
-    fn sub_for(&mut self, params: u32, list: u32) -> u32 {
+    fn sub_for(&mut self, s: &Store, params: u32, list: u32) -> u32 {
         if list == 0 {
             return 0;
         }
@@ -673,10 +843,41 @@ impl Heap {
         if let Some(there) = self.sub_of.get(k) {
             return there;
         }
+        // Declarations with the same parameters have a list each: the first that is met stands
+        // for all, so that what is evaluated for one is found for another.
+        let first = self.first_params(s, params);
+        if first != params {
+            let sub = self.sub_for(s, first, list);
+            self.sub_of.put(k, sub);
+            return sub;
+        }
         self.subs.push(Sub { params, list });
         let sub = (self.subs.len() - 1) as u32;
         self.sub_of.put(k, sub);
         sub
+    }
+
+    /// The first list of parameters met with the names of the one at `params`.
+    fn first_params(&mut self, s: &Store, params: u32) -> u32 {
+        let at = params as usize;
+        let n = s.lists[at] as usize;
+        let mut h = n as u64;
+        let mut k = 0;
+        while k < n {
+            h = mix(h, s.lists[at + 1 + k] as u64);
+            k += 1;
+        }
+        let Some(first) = self.params_of.get(h >> 1) else {
+            self.params_of.put(h >> 1, params);
+            return params;
+        };
+        let other = first as usize;
+        k = 0;
+        while k <= n && s.lists[other + k] == s.lists[at + k] {
+            k += 1;
+        }
+        // Another list of one hash stays itself, and is found equal to less.
+        if k > n { first } else { params }
     }
 
     /// The levels that a declaration with its parameters at `params` is checked under: the
@@ -691,15 +892,17 @@ impl Heap {
             let level = self.first_level(s, level)?;
             self.own.push(level);
         }
-        let from = self.scratch.len();
+        let from = self.sp;
+        if from + n > STACK {
+            return Err(Stop::Later);
+        }
         let mut k = 0;
         while k < n {
-            let level = self.own[k];
-            self.scratch.push(level);
+            self.args[from + k] = self.own[k];
             k += 1;
         }
-        let list = self.make_run(T_LIST, 0, n as u32, from, 0, false);
-        Ok(self.sub_for(params, list))
+        let list = self.make_run(T_LIST, 0, n as u32, from, n, false);
+        Ok(self.sub_for(s, params, list))
     }
 
     // Constants.
@@ -761,85 +964,115 @@ impl Heap {
     /// The type, body or rule of a constant's declaration, a closed term of the store, at the
     /// constant's levels.
     pub fn eval_for(&mut self, s: &Store, env: &Env, constant: Value, term: u32) -> Result<u32, Stop> {
-        let sub = self.sub_for(s.decls[constant.a as usize].params, constant.b);
-        self.eval_closed(s, env, term, sub)
+        let sub = self.sub_for(s, s.decls[constant.a as usize].params, constant.b);
+        self.eval_closed(s, env, term, sub, false)
     }
 
     // Evaluation.
 
-    /// The frame that a closure's term stands in, with room for this many variables more.
-    pub fn open(&mut self, s: &Store, closure: Value, room: usize) -> Frame {
-        let base = self.env.len();
-        let t = s.nodes[closure.a as usize];
-        let at = closure.b as usize;
-        let mut i = t.loose() as usize;
-        if t.mask_is_exact() {
-            let mut k = t.mask.count_ones() as usize;
-            while i > 0 {
-                i -= 1;
-                if (t.mask >> (i as u32)) & 1 != 0 {
-                    k -= 1;
-                    let v = self.args[at + k];
-                    self.env.push(v);
-                } else {
-                    self.env.push(0);
-                }
-            }
-        } else {
+    /// Writes what a closure of `term` holds, from `held` on in `args`, to where the term reads it
+    /// in a frame that starts at `base`: the frame's top, or 0 if there is no room. What nothing
+    /// reads is left as it is.
+    fn spread(&mut self, s: &Store, term: u32, held: usize, base: usize) -> usize {
+        let t = &s.nodes[term as usize];
+        let n = t.loose() as usize;
+        let top = base + n;
+        if top > STACK {
+            return 0;
+        }
+        let mask = t.mask;
+        if !t.mask_is_exact() {
             // All that it may read was kept: under 65,536 binders that is as many for each of
             // them, and has to be paid for here and in `closure`.
-            self.steps += i as u64 >> COPIED;
-            while i > 0 {
-                i -= 1;
-                let v = self.args[at + i];
-                self.env.push(v);
-            }
+            self.steps += n as u64 >> COPIED;
         }
-        let top = self.env.len();
-        let mut r = 0;
-        while r < room {
-            self.env.push(0);
-            r += 1;
+        if !t.mask_is_exact() || mask & mask.wrapping_add(1) == 0 {
+            self.copy(held, base, n);
+            return top;
         }
-        Frame { base, top, sub: closure.c }
+        let mut mask = mask;
+        let mut from = held;
+        while mask != 0 {
+            let i = 31 - mask.leading_zeros();
+            self.args[top - 1 - i as usize] = self.args[from];
+            from += 1;
+            mask ^= 1 << i;
+        }
+        top
+    }
+
+    /// The frame that a closure's term stands in, with room for this many variables more.
+    pub fn open(&mut self, s: &Store, closure: Value, room: usize) -> Result<Frame, Stop> {
+        let base = self.sp;
+        let top = self.spread(s, closure.a, closure.b as usize, base);
+        // `STACK` is as good as any top, but of no variables and no room.
+        if top + room > STACK || top == 0 && base + s.nodes[closure.a as usize].loose() as usize != 0 {
+            return Err(Stop::Later);
+        }
+        self.sp = top + room;
+        Ok(Frame { base, top, sub: closure.c })
+    }
+
+    /// The same for a closure whose variables will be bound to `run`, from the `i`th on: a run is
+    /// a frame as it lies, if the closure holds nothing.
+    pub fn open_at(&mut self, s: &Store, closure: Value, run: Run, i: u32) -> Result<Frame, Stop> {
+        if s.nodes[closure.a as usize].loose() == 0 {
+            return Ok(Frame { base: self.sp, top: (run.at + i) as usize, sub: closure.c });
+        }
+        self.open(s, closure, (run.n - i) as usize)
     }
 
     /// One more variable, the innermost, in a frame that has room. 0 for one that nothing reads.
+    #[inline(always)]
     pub fn bind(&mut self, f: &mut Frame, v: u32) {
-        self.env[f.top] = v;
+        self.args[f.top] = v;
         f.top += 1;
     }
 
     /// Takes a frame off, and what is above it.
     pub fn close(&mut self, f: Frame) {
-        self.env.truncate(f.base);
+        self.sp = f.base;
     }
 
-    /// A term's value in a frame.
+    /// Puts a frame in force.
+    #[inline(always)]
+    fn enter(&mut self, top: usize, sub: u32) {
+        self.top = top;
+        self.sub = sub;
+        self.frames += 1;
+        self.ctx = self.frames;
+    }
+
+    /// A term's value in a frame, with functions applied where they meet their arguments: for a
+    /// term that was checked, or is a part of one.
     pub fn eval_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
-        self.top = f.top;
-        self.sub = f.sub;
-        self.ctx += 1;
-        self.eval(s, env, term, 0)
+        self.enter(f.top, f.sub);
+        let v = self.eval(s, env, term);
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
-    /// A closed term's value under the levels `sub`.
-    pub fn eval_closed(&mut self, s: &Store, env: &Env, term: u32, sub: u32) -> Result<u32, Stop> {
+    /// A term's value in a frame, as it stands: for a term to be checked.
+    pub fn eval_as_is(&mut self, s: &Store, env: &Env, f: &Frame, term: u32) -> Result<u32, Stop> {
+        self.enter(f.top, f.sub | AS_IS);
+        let v = self.eval(s, env, term);
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
+    }
+
+    /// A closed term's value under the levels `sub`, as it stands if `as_is`.
+    pub fn eval_closed(&mut self, s: &Store, env: &Env, term: u32, sub: u32, as_is: bool) -> Result<u32, Stop> {
         if s.nodes[term as usize].loose() != 0 {
             return Err(Stop::Later);
         }
-        self.top = 0;
-        self.sub = sub;
-        self.eval(s, env, term, 0)
+        self.enter(0, if as_is { sub | AS_IS } else { sub });
+        let v = self.eval(s, env, term);
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
     /// Whether a term's value in a frame is `v`, found with no value made for the term: most
     /// types that are compared are the same one, and to look is cheaper than to make it again.
     /// `false` says only that somebody has to evaluate it.
     pub fn is_in(&mut self, s: &Store, env: &Env, f: &Frame, term: u32, v: u32) -> Result<bool, Stop> {
-        self.top = f.top;
-        self.sub = f.sub;
-        self.ctx += 1;
+        self.enter(f.top, f.sub);
         self.room = ROOM;
         self.is(s, env, term, v)
     }
@@ -848,11 +1081,11 @@ impl Heap {
         let t = s.nodes[term as usize];
         let kind = t.head & 15;
         if kind == BVAR {
-            let i = t.a as usize;
-            return Ok(i < self.top && self.env[self.top - 1 - i] == v);
+            return Ok(self.args[self.top - 1 - t.a as usize] == v);
         }
         if t.head >> expr::LOOSE_SHIFT == 0 {
-            return Ok(self.eval(s, env, term, 0)? == v);
+            let there = self.eval(s, env, term);
+            return if there != 0 { Ok(there == v) } else { Err(Stop::Later) };
         }
         if self.room == 0 {
             // A term may be reached by very many ways, and this keeps no account of them.
@@ -887,7 +1120,10 @@ impl Heap {
                 return self.is(s, env, rest, val.a);
             }
             // The head's value is an application itself, of the first `k`.
-            let h = self.eval(s, env, rest, 0)?;
+            let h = self.eval(s, env, rest);
+            if h == 0 {
+                return Err(Stop::Later);
+            }
             let hv = self.vals[h as usize];
             if hv.kind & TAG != T_APP || hv.a != val.a || hv.c as usize != k {
                 return Ok(false);
@@ -902,20 +1138,20 @@ impl Heap {
         }
         if kind == LAM || kind == PI || kind == LET {
             let want = if kind == LAM { T_LAM } else if kind == PI { T_PI } else { T_LET };
-            let sub = if t.has_param() { self.sub } else { 0 };
-            if tag != want || val.a != term || val.c != sub || t.loose() as usize > self.top {
+            let sub = if t.has_param() { self.sub & !AS_IS } else { 0 };
+            if tag != want || val.a != t.copy || val.c != sub {
                 return Ok(false);
             }
             let mut at = val.b as usize;
-            let mut i = 0;
-            while i < t.loose() as usize {
+            let mut i = t.loose() as usize;
+            while i > 0 {
+                i -= 1;
                 if !t.mask_is_exact() || (t.mask >> (i as u32)) & 1 != 0 {
-                    if self.args[at] != self.env[self.top - 1 - i] {
+                    if self.args[at] != self.args[self.top - 1 - i] {
                         return Ok(false);
                     }
                     at += 1;
                 }
-                i += 1;
             }
             return Ok(true);
         }
@@ -984,85 +1220,276 @@ impl Heap {
         kind == MDATA && self.is_copy(s, ta.a, tb.a, k, ma, mb)
     }
 
-    fn eval(&mut self, s: &Store, env: &Env, term: u32, depth: u32) -> Result<u32, Stop> {
-        let t = s.nodes[term as usize];
-        if t.head & 15 == BVAR {
-            let i = t.a as usize;
-            let v = if i < self.top { self.env[self.top - 1 - i] } else { 0 };
-            // A variable that nothing in sight binds: not a term K2 is given.
-            return if v != 0 { Ok(v) } else { Err(Stop::Later) };
+    /// A term's value in the frame in force, or 0 if the declaration has to be given up.
+    ///
+    /// Every variable that the term reads has a value there: a declaration's terms are closed
+    /// (`eval_closed`), and who goes under a binder binds its variable.
+    #[inline(always)]
+    fn eval(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+        let head = s.nodes[term as usize].head;
+        if head & 15 == BVAR {
+            return self.args[self.top - 1 - s.nodes[term as usize].a as usize];
         }
-        if t.head >> expr::LOOSE_SHIFT != 0 {
-            if t.head & 15 != APP || t.head & expr::SHARED == 0 {
-                return self.eval_new(s, env, t, term, depth);
-            }
-            let slot = cell(term, 0, OPEN_BITS);
-            let there = self.opens[slot];
-            if there.a == term && there.b == self.ctx {
-                return Ok(there.v);
-            }
-            let v = self.eval_new(s, env, t, term, depth)?;
-            self.opens[slot] = Cell { a: term, b: self.ctx, v, age: 0 };
-            return Ok(v);
+        if head >> expr::LOOSE_SHIFT != 0 {
+            return self.eval_open(s, env, term);
         }
-        let sub = if t.head & expr::HAS_PARAM != 0 { self.sub } else { 0 };
-        let slot = cell(term, sub, CLOSED_BITS);
-        let there = self.closed[slot];
-        if there.a == term && there.b == sub && there.age == self.age {
-            return Ok(there.v);
+        let k = key(term, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
+        let slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - CLOSED_BITS)) as usize;
+        if self.closed[slot].key == k {
+            return self.closed[slot].v as u32;
         }
-        let v = self.eval_new(s, env, t, term, depth)?;
-        self.closed[slot] = Cell { a: term, b: sub, v, age: self.age };
-        Ok(v)
+        self.eval_new_closed(s, env, term, k, slot)
     }
 
-    fn eval_new(&mut self, s: &Store, env: &Env, t: Node, term: u32, depth: u32) -> Result<u32, Stop> {
-        self.steps += 1;
-        if self.steps > self.limit || self.vals.len() > self.most || depth > DEPTH {
-            return Err(Stop::Later);
+    #[inline(never)]
+    fn eval_new_closed(&mut self, s: &Store, env: &Env, term: u32, k: u64, slot: usize) -> u32 {
+        let kind = s.nodes[term as usize].head & 15;
+        let v = if kind == APP { self.eval_app(s, env, term) } else { self.eval_other(s, env, term) };
+        if v != 0 {
+            self.closed[slot] = Closed { key: k, v: v as u64 };
         }
-        let kind = t.head & 15;
-        if kind == APP {
-            let from = self.scratch.len();
-            let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
-            let mut head = t.c & (expr::SPINE_LIMIT - 1);
-            if n == 0 {
-                n = 1;
-                head = t.a;
-                loop {
-                    let h = s.nodes[head as usize];
-                    if h.head & 15 != APP {
-                        break;
+        v
+    }
+
+    /// The value of a term that reads variables and isn't one. An application is what the
+    /// variables that it reads make of it, so it is looked up by their values.
+    #[inline(never)]
+    fn eval_open(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+        let t = &s.nodes[term as usize];
+        let head = t.head;
+        if head & 15 != APP {
+            return self.eval_other(s, env, term);
+        }
+        let mut mask = t.mask;
+        if head & expr::INEXACT != 0 {
+            return self.eval_far(s, env, term);
+        }
+        let last = unsafe { self.args.as_ptr().add(self.top - 1) };
+        let k = key(t.copy, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
+        let mut x = unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64;
+        let mut y = 0;
+        let mut z = 0;
+        mask &= mask - 1;
+        if mask != 0 {
+            x |= (unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64) << 32;
+            mask &= mask - 1;
+            if mask != 0 {
+                y = unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64;
+                mask &= mask - 1;
+                if mask != 0 {
+                    y |= (unsafe { *last.sub(mask.trailing_zeros() as usize) } as u64) << 32;
+                    mask &= mask - 1;
+                    if mask != 0 {
+                        z = unsafe { *last.sub(mask.trailing_zeros() as usize) };
+                        mask &= mask - 1;
+                        if mask != 0 {
+                            return self.eval_far(s, env, term);
+                        }
                     }
-                    head = h.a;
-                    n += 1;
                 }
             }
-            let f = self.eval(s, env, head, depth + 1)?;
-            let f = self.unpack(f);
-            let first = self.scratch.len();
-            self.steps += (first - from + n) as u64 >> COPIED;
-            let mut k = 0;
-            while k < n {
-                self.scratch.push(0);
-                k += 1;
+        }
+        let h = mix(mix(k.wrapping_mul(0x9e37_79b9_7f4a_7c15), x), y ^ ((z as u64) << 20));
+        let slot = (h >> (64 - SEEN_BITS)) as usize;
+        let there = &self.seen[slot];
+        if there.key == k && there.x == x && there.y == y && there.z == z {
+            return there.v;
+        }
+        let v = self.eval_app(s, env, term);
+        if v != 0 {
+            self.seen[slot] = Seen { key: k, x, y, z, v };
+        }
+        v
+    }
+
+    /// The value of an application that `seen` has no room for, kept for its frame if more than
+    /// one term has it.
+    #[inline(never)]
+    fn eval_far(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+        let t = &s.nodes[term as usize];
+        let head = t.head;
+        let mut mask = t.mask;
+        if head & expr::INEXACT == 0 && mask.count_ones() <= 13 {
+            let last = self.top - 1;
+            let k = key(t.copy, if head & expr::HAS_PARAM != 0 { self.sub } else { self.sub & AS_IS });
+            let mut w: [u64; 7] = [0; 7];
+            let mut n = 0;
+            while mask != 0 {
+                let v = self.args[last - mask.trailing_zeros() as usize] as u64;
+                w[n >> 1] |= v << ((n as u32 & 1) << 5);
+                mask &= mask - 1;
+                n += 1;
             }
-            // From the last argument in, which is how the term is walked.
-            let mut arg = t.b;
-            let mut rest = t.a;
+            let mut h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = mix(h, w[0]);
+            h = mix(h, w[1]);
+            h = mix(h, w[2]);
+            h = mix(h, w[3]);
+            h = mix(h, w[4]);
+            h = mix(h, w[5] ^ (w[6] << 20));
+            let slot = (h >> (64 - WIDE_BITS)) as usize;
+            let there = &self.wide[slot];
+            if there.key == k && there.x[0] == w[0] && there.x[1] == w[1] && there.x[2] == w[2] && there.x[3] == w[3] && there.x[4] == w[4] && there.x[5] == w[5] && there.z == w[6] as u32 {
+                return there.v;
+            }
+            let v = self.eval_app(s, env, term);
+            if v != 0 {
+                self.wide[slot] = Wide { key: k, x: [w[0], w[1], w[2], w[3], w[4], w[5]], z: w[6] as u32, v };
+            }
+            return v;
+        }
+        if s.nodes[term as usize].head & expr::SHARED == 0 {
+            return self.eval_app(s, env, term);
+        }
+        let slot = cell(term, 0, OPEN_BITS);
+        let there = self.opens[slot];
+        if there.a == term && there.b == self.ctx {
+            return there.v;
+        }
+        let v = self.eval_app(s, env, term);
+        if v != 0 {
+            self.opens[slot] = Cell { a: term, b: self.ctx, v, age: 0 };
+        }
+        v
+    }
+
+    /// An application: the values of its head and arguments put together, and a function that
+    /// is met is applied.
+    #[inline(never)]
+    fn eval_app(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+        let t = &s.nodes[term as usize];
+        let mut n = (t.c >> expr::SPINE_SHIFT) as usize;
+        let mut head = t.c & (expr::SPINE_LIMIT - 1);
+        if n == 0 {
+            n = 1;
+            head = t.a;
             loop {
-                let v = self.eval(s, env, arg, depth + 1)?;
-                n -= 1;
-                self.scratch[first + n] = v;
-                if n == 0 {
+                let h = &s.nodes[head as usize];
+                if h.head & 15 != APP {
                     break;
                 }
-                let h = s.nodes[rest as usize];
-                arg = h.b;
-                rest = h.a;
+                head = h.a;
+                n += 1;
             }
-            return Ok(self.make_app(f, from));
         }
+        self.steps += 1 + (n as u64 >> COPIED);
+        let mut f = self.eval(s, env, head);
+        if f == 0 || self.steps > self.limit {
+            return 0;
+        }
+        let base = self.sp;
+        let mut at = base;
+        let fv = self.vals[f as usize];
+        let tag = fv.kind & TAG;
+        let mut calls = false;
+        if tag == T_APP {
+            // Its own arguments come first.
+            let m = fv.c as usize;
+            if base + m > STACK {
+                return 0;
+            }
+            self.steps += m as u64 >> COPIED;
+            self.copy(fv.b as usize, base, m);
+            at = base + m;
+            f = fv.a;
+        } else if tag == T_LAM && self.sub & AS_IS == 0 {
+            // What it holds comes first, and the arguments after it are the rest of the frame.
+            if s.nodes[fv.a as usize].loose() != 0 {
+                at = self.spread(s, fv.a, fv.b as usize, base);
+                if at == 0 {
+                    return 0;
+                }
+            }
+            calls = true;
+        }
+        let end = at + n;
+        if end > STACK {
+            return 0;
+        }
+        self.sp = end;
+        // From the last argument in, which is how the term is walked. Whatever is evaluated on the way
+        // may move `args`, and leaves the frame in force.
+        let nodes = s.nodes.as_ptr();
+        let last = self.top.wrapping_sub(1);
+        let mut words = self.args.as_mut_ptr();
+        let mut node = t;
+        let mut k = end;
+        loop {
+            k -= 1;
+            let arg = unsafe { &*nodes.add(node.b as usize) };
+            let v = if arg.head & 15 == BVAR {
+                unsafe { *words.add(last.wrapping_sub(arg.a as usize)) }
+            } else {
+                let v = self.eval(s, env, node.b);
+                if v == 0 {
+                    return 0;
+                }
+                words = self.args.as_mut_ptr();
+                v
+            };
+            unsafe { *words.add(k) = v };
+            if k == at {
+                break;
+            }
+            node = unsafe { &*nodes.add(node.a as usize) };
+        }
+        let v = if calls { self.call(s, env, fv, at, end) } else { self.make_app(f, base, end) };
+        self.sp = base;
+        v
+    }
+
+    /// The function `f` at the arguments in `args` from `from` up to `to`, after which the stack
+    /// ends or which are off it. What `f` holds is right before them. 0 if it is given up.
+    fn call(&mut self, s: &Store, env: &Env, f: Value, from: usize, to: usize) -> u32 {
+        let (top, sub, ctx) = (self.top, self.sub, self.ctx);
+        let mut term = s.nodes[f.a as usize].b;
+        let mut k = from + 1;
+        while k < to && s.nodes[term as usize].head & 15 == LAM {
+            term = s.nodes[term as usize].b;
+            k += 1;
+        }
+        self.enter(k, f.c);
+        let mut v = self.eval(s, env, term);
+        if v != 0 && k < to {
+            v = self.call_more(s, env, v, k, to);
+        }
+        self.top = top;
+        self.sub = sub;
+        self.ctx = ctx;
+        v
+    }
+
+    /// A value at the arguments in `args` from `from` up to `to`, applied if it is a function.
+    #[inline(never)]
+    fn call_more(&mut self, s: &Store, env: &Env, f: u32, from: usize, to: usize) -> u32 {
+        let fv = self.vals[f as usize];
+        if fv.kind & TAG != T_LAM {
+            return self.more_args(f, from, to);
+        }
+        let base = self.sp;
+        let at = if s.nodes[fv.a as usize].loose() != 0 { self.spread(s, fv.a, fv.b as usize, base) } else { base };
+        let n = to - from;
+        // One word at least, so that the stack's end is an end to calls in calls too.
+        if at + n > STACK || at == 0 && base != 0 {
+            return 0;
+        }
+        self.steps += 1;
+        self.copy(from, at, n);
+        self.sp = at + n;
+        let v = self.call(s, env, fv, at, at + n);
+        self.sp = base;
+        v
+    }
+
+    /// The value of a term that is neither an application nor a variable.
+    #[inline(never)]
+    fn eval_other(&mut self, s: &Store, env: &Env, term: u32) -> u32 {
+        self.steps += 1;
+        if self.steps > self.limit {
+            return 0;
+        }
+        let t = s.nodes[term as usize];
+        let kind = t.head & 15;
         if kind == LAM {
             return self.closure(s, T_LAM, t, term);
         }
@@ -1072,13 +1499,23 @@ impl Heap {
         if kind == LET {
             return self.closure(s, T_LET, t, term);
         }
-        if kind == PROJ {
-            let of = self.eval(s, env, t.c, depth + 1)?;
-            return Ok(self.projection(t.a, t.b, of));
+        if kind == PROJ || kind == MDATA {
+            if self.sp >= STACK {
+                return 0;
+            }
+            self.sp += 1;
+            let of = self.eval(s, env, if kind == PROJ { t.c } else { t.a });
+            self.sp -= 1;
+            return if of == 0 || kind == MDATA { of } else { self.projection(t.a, t.b, of) };
         }
-        if kind == MDATA {
-            return self.eval(s, env, t.a, depth + 1);
+        match self.eval_atom(s, env, t) {
+            Ok(v) => v,
+            Err(_) => 0,
         }
+    }
+
+    fn eval_atom(&mut self, s: &Store, env: &Env, t: Node) -> Result<u32, Stop> {
+        let kind = t.head & 15;
         if kind == CONST {
             let d = self.visible(s, env, t.a)?;
             let at = t.b as usize;
@@ -1090,7 +1527,7 @@ impl Heap {
             return Ok(self.constant(s, d, list));
         }
         if kind == SORT {
-            let level = self.level_in(s, t.a, self.sub)?;
+            let level = self.level_in(s, t.a, self.sub & !AS_IS)?;
             return Ok(self.make(T_SORT, level, 0, 0, 0));
         }
         if kind == NAT {
@@ -1114,96 +1551,109 @@ impl Heap {
         if n == 0 {
             return Ok(0);
         }
-        let from = self.scratch.len();
-        let mut k = 0;
-        while k < n {
-            let level = self.level_in(s, s.lists[at + k], self.sub)?;
-            self.scratch.push(level);
-            k += 1;
+        // The store has a list once, mostly, and constants with the same levels share it.
+        let sub = self.sub & !AS_IS;
+        let slot = cell(at as u32, sub, LIST_BITS);
+        let there = self.lists[slot];
+        if there.a == at as u32 && there.b == sub {
+            return Ok(there.v);
         }
-        Ok(self.make_run(T_LIST, 0, n as u32, from, 0, false))
-    }
-
-    /// The values of the variables that a term reads, and the levels if it names a parameter.
-    fn closure(&mut self, s: &Store, tag: u32, t: Node, term: u32) -> Result<u32, Stop> {
-        let from = self.scratch.len();
-        let top = self.top;
-        if t.loose() as usize > top {
+        let from = self.sp;
+        if from + n > STACK {
             return Err(Stop::Later);
         }
-        if t.mask_is_exact() {
-            let mut mask = t.mask;
-            while mask != 0 {
-                let i = mask.trailing_zeros() as usize;
-                let v = self.env[top - 1 - i];
-                self.scratch.push(v);
-                mask &= mask - 1;
-            }
-        } else {
-            self.steps += t.loose() as u64 >> COPIED;
-            let mut i = 0;
-            while i < t.loose() as usize {
-                let v = self.env[top - 1 - i];
-                self.scratch.push(v);
-                i += 1;
-            }
+        let mut k = 0;
+        while k < n {
+            let level = self.level_in(s, s.lists[at + k], sub)?;
+            self.args[from + k] = level;
+            k += 1;
         }
-        let sub = if t.has_param() { self.sub } else { 0 };
-        Ok(self.make_run(tag, term, sub, from, 0, true))
+        let list = self.make_run(T_LIST, 0, n as u32, from, n, false);
+        self.lists[slot] = Cell { a: at as u32, b: sub, v: list, age: 0 };
+        Ok(list)
+    }
+
+    /// The values of the variables that a term reads, the outermost first, and the levels if it
+    /// names a parameter.
+    fn closure(&mut self, s: &Store, tag: u32, t: Node, term: u32) -> u32 {
+        let sub = if t.has_param() { self.sub & !AS_IS } else { 0 };
+        let loose = t.loose() as usize;
+        let mut mask = t.mask;
+        if !t.mask_is_exact() {
+            self.steps += loose as u64 >> COPIED;
+        }
+        if !t.mask_is_exact() || mask & mask.wrapping_add(1) == 0 {
+            // The frame's own last places are the run.
+            return self.make_run(tag, t.copy, sub, self.top - loose, loose, true);
+        }
+        let from = self.sp;
+        let mut to = from;
+        if from + 32 > STACK {
+            return 0;
+        }
+        while mask != 0 {
+            let i = 31 - mask.leading_zeros();
+            self.args[to] = self.args[self.top - 1 - i as usize];
+            to += 1;
+            mask ^= 1 << i;
+        }
+        self.make_run(tag, t.copy, sub, from, to - from, true)
     }
 
     /// A function at runs of arguments: down its binders with as many as there are, and what is
     /// left over is applied to the body's value. What isn't a function gets them all.
     pub fn beta(&mut self, s: &Store, env: &Env, f: u32, runs: &[Run]) -> Result<u32, Stop> {
         let fv = self.vals[f as usize];
-        let mut r = 0;
-        let mut k = 0;
-        let mut v = f;
-        if fv.kind & TAG == T_LAM {
+        let is_function = fv.kind & TAG == T_LAM;
+        let holds = is_function && s.nodes[fv.a as usize].loose() != 0;
+        self.sub = 0;
+        let v = if runs.len() == 1 && !holds {
+            let (from, to) = (runs[0].at as usize, (runs[0].at + runs[0].n) as usize);
+            if from == to {
+                f
+            } else if is_function {
+                self.call(s, env, fv, from, to)
+            } else {
+                self.more_args(f, from, to)
+            }
+        } else {
+            let base = self.sp;
             let mut n = 0;
+            let mut r = 0;
             while r < runs.len() {
                 n += runs[r].n as usize;
                 r += 1;
             }
-            let mut frame = self.open(s, fv, n);
-            let mut term = fv.a;
+            let at = if holds { self.spread(s, fv.a, fv.b as usize, base) } else { base };
+            if at + n > STACK || holds && at == 0 {
+                return Err(Stop::Later);
+            }
+            let mut to = at;
             r = 0;
             while r < runs.len() {
-                if k == runs[r].n {
-                    r += 1;
-                    k = 0;
-                    continue;
-                }
-                let t = s.nodes[term as usize];
-                if t.head & 15 != LAM {
-                    break;
-                }
-                let x = self.args[(runs[r].at + k) as usize];
-                self.bind(&mut frame, x);
-                k += 1;
-                term = t.b;
+                self.copy(runs[r].at as usize, to, runs[r].n as usize);
+                to += runs[r].n as usize;
+                r += 1;
             }
-            v = self.eval_in(s, env, &frame, term)?;
-            self.close(frame);
-            if r == runs.len() {
-                return Ok(v);
-            }
-        }
-        let from = self.scratch.len();
-        let head = self.unpack(v);
-        while r < runs.len() {
-            self.push_run(runs[r].at + k, runs[r].n - k);
-            r += 1;
-            k = 0;
-        }
-        Ok(self.make_app(head, from))
+            self.sp = to;
+            let v = if n == 0 {
+                f
+            } else if is_function {
+                self.call(s, env, fv, at, to)
+            } else {
+                self.more_args(f, at, to)
+            };
+            self.sp = base;
+            v
+        };
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
     }
 
     /// A `let`'s body with its value in the place of its variable.
     pub fn zeta(&mut self, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
         let val = self.vals[v as usize];
         let t = s.nodes[val.a as usize];
-        let mut frame = self.open(s, val, 1);
+        let mut frame = self.open(s, val, 1)?;
         let x = self.eval_in(s, env, &frame, t.b)?;
         self.bind(&mut frame, x);
         let r = self.eval_in(s, env, &frame, t.c)?;
@@ -1223,7 +1673,7 @@ impl Heap {
         if val.core != 0 {
             return Ok(val.core);
         }
-        let frame = self.open(s, val, 0);
+        let frame = self.open(s, val, 0)?;
         let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].a)?;
         self.close(frame);
         self.vals[v as usize].core = r;
@@ -1233,7 +1683,7 @@ impl Heap {
     /// The body of a function, or the result of a `T_PI`, at a value for its variable.
     pub fn body(&mut self, s: &Store, env: &Env, v: u32, x: u32) -> Result<u32, Stop> {
         let val = self.vals[v as usize];
-        let mut frame = self.open(s, val, 1);
+        let mut frame = self.open(s, val, 1)?;
         self.bind(&mut frame, x);
         let r = self.eval_in(s, env, &frame, s.nodes[val.a as usize].b)?;
         self.close(frame);

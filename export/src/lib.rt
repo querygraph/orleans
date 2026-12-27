@@ -8,6 +8,7 @@
 //! the same work for a file of some size on many threads, and leaves every refusal to `read`.
 
 mod ahead;
+mod copies;
 pub mod read;
 pub mod record;
 pub mod scan;

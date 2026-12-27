@@ -42,7 +42,7 @@ const PROBE: u64 = 256;
 const DEPTH: u32 = 20_000;
 /// How many values a session may hold when a declaration starts. On Mathlib, with 16 threads,
 /// four times as many save 6% of the steps and take 5% longer: they are more than a CPU's cache.
-const SESSION: usize = 1 << 16;
+const SESSION: usize = 1 << 18;
 
 /// The operations on literals: one more than their place among `Heap`'s names. The first
 /// fourteen are `check::NAT_OPS`.
@@ -249,6 +249,7 @@ impl K2 {
         match self.decl_core(s, env, d) {
             Ok(()) => true,
             Err(_) => {
+                self.heap.leave(0);
                 if self.reason == 0 {
                     self.reason = 10;
                 }
@@ -273,12 +274,12 @@ impl K2 {
             i += 1;
         }
         let sub = self.heap.own_params(s, decl.params)?;
-        let ty = self.heap.eval_closed(s, env, decl.ty, sub)?;
+        let ty = self.heap.eval_closed(s, env, decl.ty, sub, true)?;
         let level = self.check_type(s, env, ty, 0)?;
         if decl.kind == DeclKind::Thm && level != 0 {
             return Err(self.fail(12));
         }
-        let value = self.heap.eval_closed(s, env, decl.value, sub)?;
+        let value = self.heap.eval_closed(s, env, decl.value, sub, true)?;
         self.check_against(s, env, value, ty, 0)
     }
 
@@ -421,9 +422,12 @@ impl K2 {
             // A function is a proof just when its body is one.
             self.step(depth)?;
             let dom = self.heap.domain(s, env, v)?;
-            let x = self.heap.variable(val.top(), dom);
+            let mark = self.heap.scope();
+            let x = self.heap.fresh(val.top(), dom)?;
             let body = self.heap.body(s, env, v, x)?;
-            self.is_proof(s, env, body, depth + 1)?
+            let yes = self.is_proof(s, env, body, depth + 1)?;
+            self.heap.leave(mark);
+            yes
         } else {
             let ty = self.type_of(s, env, v, depth + 1)?;
             self.is_prop(s, env, ty, depth + 1)?
@@ -446,9 +450,12 @@ impl K2 {
             // `(x : A) → B` is a proposition just when `B` is.
             self.step(depth)?;
             let dom = self.heap.domain(s, env, ty)?;
-            let x = self.heap.variable(val.top(), dom);
+            let mark = self.heap.scope();
+            let x = self.heap.fresh(val.top(), dom)?;
             let body = self.heap.body(s, env, ty, x)?;
-            return self.is_prop(s, env, body, depth + 1);
+            let yes = self.is_prop(s, env, body, depth + 1)?;
+            self.heap.leave(mark);
+            return Ok(yes);
         }
         let sort = self.type_of(s, env, ty, depth + 1)?;
         Ok(self.level_of(s, env, sort, depth)? == 0)
@@ -522,10 +529,12 @@ impl K2 {
             let dom = self.heap.domain(s, env, v)?;
             let sort = self.type_of(s, env, dom, depth + 1)?;
             let l = self.level_of(s, env, sort, depth)?;
-            let x = self.heap.variable(val.top(), dom);
+            let mark = self.heap.scope();
+            let x = self.heap.fresh(val.top(), dom)?;
             let body = self.result(s, env, v, x, depth)?;
             let sort = self.type_of(s, env, body, depth + 1)?;
             let m = self.level_of(s, env, sort, depth)?;
+            self.heap.leave(mark);
             let level = self.heap.levels.imax_flat(s, l, m)?;
             self.heap.sort(s, level)?
         } else if tag == T_NAT || tag == T_BIG {
@@ -558,7 +567,7 @@ impl K2 {
                 val = self.heap.look(val.a);
             }
             let want = if of_function { LAM } else { PI };
-            let mut frame = self.heap.open(s, val, (run.n - i) as usize);
+            let mut frame = self.heap.open_at(s, val, run, i)?;
             let mut term = val.a;
             while i < run.n && kind_of(s, term) == want {
                 let x = self.heap.args[(run.at + i) as usize];
@@ -579,13 +588,15 @@ impl K2 {
     /// types if `check`.
     fn pi_sort(&mut self, s: &Store, env: &Env, val: Value, check: bool, depth: u32) -> Result<u32, Stop> {
         let mut levels: Vec<u32> = Vec::new();
-        let mut frame = self.heap.open(s, val, binders(s, val.a, PI));
+        let mut frame = self.heap.open(s, val, binders(s, val.a, PI))?;
+        let mark = self.heap.scope();
         let mut top = val.top();
         let mut term = val.a;
         let last = loop {
             let t = s.nodes[term as usize];
             let is_pi = t.head & 15 == PI;
-            let part = self.heap.eval_in(s, env, &frame, if is_pi { t.a } else { term })?;
+            let place = if is_pi { t.a } else { term };
+            let part = if check { self.heap.eval_as_is(s, env, &frame, place)? } else { self.heap.eval_in(s, env, &frame, place)? };
             let sort = if check { self.check(s, env, part, depth + 1)? } else { self.type_of(s, env, part, depth + 1)? };
             let level = self.level_of(s, env, sort, depth)?;
             if !is_pi {
@@ -593,8 +604,8 @@ impl K2 {
             }
             levels.push(level);
             let x = if reads(s, t.b) {
-                let x = self.heap.variable(top, part);
-                top += 1;
+                let x = self.heap.fresh(top, part)?;
+                top = larger(top, self.heap.look(x).top());
                 x
             } else {
                 0
@@ -603,6 +614,7 @@ impl K2 {
             term = t.b;
         };
         self.heap.close(frame);
+        self.heap.leave(mark);
         let mut level = last;
         let mut i = levels.len();
         while i > 0 {
@@ -645,7 +657,7 @@ impl K2 {
             if val.tag() != T_PI {
                 return Err(self.fail(11));
             }
-            let mut frame = self.heap.open(s, val, (p.b - k) as usize);
+            let mut frame = self.heap.open(s, val, (p.b - k) as usize)?;
             let mut term = val.a;
             while k < p.b && kind_of(s, term) == PI {
                 let body = s.nodes[term as usize].b;
@@ -706,16 +718,17 @@ impl K2 {
 
     /// The parts of a function that nothing says the type of.
     fn check_function(&mut self, s: &Store, env: &Env, val: Value, depth: u32) -> Result<(), Stop> {
-        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM));
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM))?;
+        let mark = self.heap.scope();
         let mut top = val.top();
         let mut term = val.a;
         while kind_of(s, term) == LAM {
             let t = s.nodes[term as usize];
-            let dom = self.heap.eval_in(s, env, &frame, t.a)?;
+            let dom = self.heap.eval_as_is(s, env, &frame, t.a)?;
             self.check_type(s, env, dom, depth)?;
             let x = if reads(s, t.b) {
-                let x = self.heap.variable(top, dom);
-                top += 1;
+                let x = self.heap.fresh(top, dom)?;
+                top = larger(top, self.heap.look(x).top());
                 x
             } else {
                 0
@@ -723,27 +736,28 @@ impl K2 {
             self.heap.bind(&mut frame, x);
             term = t.b;
         }
-        let body = self.heap.eval_in(s, env, &frame, term)?;
+        let body = self.heap.eval_as_is(s, env, &frame, term)?;
         self.heap.close(frame);
         self.check(s, env, body, depth + 1)?;
+        self.heap.leave(mark);
         Ok(())
     }
 
     /// The types and values of a `let` and of those in its body, checked: the last body, with
     /// the values in the places of the variables.
     fn check_let(&mut self, s: &Store, env: &Env, val: Value, depth: u32) -> Result<u32, Stop> {
-        let mut frame = self.heap.open(s, val, binders(s, val.a, LET));
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LET))?;
         let mut term = val.a;
         while kind_of(s, term) == LET {
             let t = s.nodes[term as usize];
-            let ty = self.heap.eval_in(s, env, &frame, t.a)?;
+            let ty = self.heap.eval_as_is(s, env, &frame, t.a)?;
             self.check_type(s, env, ty, depth)?;
-            let x = self.heap.eval_in(s, env, &frame, t.b)?;
+            let x = self.heap.eval_as_is(s, env, &frame, t.b)?;
             self.check_against(s, env, x, ty, depth + 1)?;
             self.heap.bind(&mut frame, x);
             term = t.c;
         }
-        let body = self.heap.eval_in(s, env, &frame, term)?;
+        let body = self.heap.eval_as_is(s, env, &frame, term)?;
         self.heap.close(frame);
         Ok(body)
     }
@@ -761,7 +775,7 @@ impl K2 {
                 val = self.heap.look(val.a);
             }
             let want = if of_function { LAM } else { PI };
-            let mut frame = self.heap.open(s, val, (run.n - i) as usize);
+            let mut frame = self.heap.open_at(s, val, run, i)?;
             let mut term = val.a;
             while i < run.n && kind_of(s, term) == want {
                 let t = s.nodes[term as usize];
@@ -773,7 +787,7 @@ impl K2 {
                 } else if xv.tag() != T_LAM && xv.tag() != T_LET && !self.is_eager(s, x) {
                     found = self.check(s, env, x, depth + 1)?;
                 }
-                if found != 0 && self.heap.is_in(s, env, &frame, t.a, found)? {
+                if found != 0 && self.heap.eval_in(s, env, &frame, t.a)? == found {
                     // Its type is the domain, as nearly always.
                     self.heap.bind(&mut frame, x);
                     term = t.b;
@@ -853,16 +867,17 @@ impl K2 {
         self.counts[INFER] += 1;
         self.step(depth)?;
         let val = self.heap.look(v);
+        let mark = self.heap.scope();
         let mut top = larger(val.top(), wv.top());
-        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM));
-        let mut other = self.heap.open(s, wv, binders(s, wv.a, PI));
+        let mut frame = self.heap.open(s, val, binders(s, val.a, LAM))?;
+        let mut other = self.heap.open(s, wv, binders(s, wv.a, PI))?;
         let mut term = val.a;
         let mut want = wv.a;
         loop {
             // `term` is a function in `frame`, and `want` a function type in `other`.
             let t = s.nodes[term as usize];
             let p = s.nodes[want as usize];
-            let dom = self.heap.eval_in(s, env, &frame, t.a)?;
+            let dom = self.heap.eval_as_is(s, env, &frame, t.a)?;
             if !self.heap.is_in(s, env, &other, p.a, dom)? {
                 let wanted = self.heap.eval_in(s, env, &other, p.a)?;
                 self.check_type(s, env, dom, depth)?;
@@ -871,8 +886,8 @@ impl K2 {
                 }
             }
             let x = if reads(s, t.b) || reads(s, p.b) {
-                let x = self.heap.variable(top, dom);
-                top += 1;
+                let x = self.heap.fresh(top, dom)?;
+                top = larger(top, self.heap.look(x).top());
                 x
             } else {
                 0
@@ -891,16 +906,17 @@ impl K2 {
                 wv = self.heap.look(w);
                 if wv.tag() == T_PI {
                     top = larger(top, wv.top());
-                    other = self.heap.open(s, wv, binders(s, wv.a, PI));
+                    other = self.heap.open(s, wv, binders(s, wv.a, PI))?;
                     want = wv.a;
                     continue;
                 }
             }
-            let body = self.heap.eval_in(s, env, &frame, term)?;
+            let body = self.heap.eval_as_is(s, env, &frame, term)?;
             self.heap.close(frame);
             self.check_against(s, env, body, rest, depth + 1)?;
             break;
         }
+        self.heap.leave(mark);
         self.heap.vals[v as usize].bits |= OK;
         Ok(true)
     }
@@ -974,7 +990,7 @@ impl K2 {
                 if f == val.a {
                     return Ok(0);
                 }
-                return if self.heap.look(f).tag() == T_LAM { self.heap.beta(s, env, f, &[run]) } else { Ok(self.heap.apply(f, run)) };
+                return if self.heap.look(f).tag() == T_LAM { self.heap.beta(s, env, f, &[run]) } else { self.heap.apply(f, run) };
             }
             return Ok(0);
         }
@@ -1073,7 +1089,7 @@ impl K2 {
         self.step(depth)?;
         let body = self.body_of(s, env, val.a, hv)?;
         let bv = self.heap.look(body);
-        let mut frame = self.heap.open(s, bv, n as usize + lets);
+        let mut frame = self.heap.open(s, bv, n as usize + lets)?;
         k = 0;
         while k < n as usize {
             let x = self.heap.args[val.b as usize + k];
@@ -1249,7 +1265,7 @@ impl K2 {
                     let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
                     let c = self.heap.constant(s, ctor, hv.b);
                     let keep = if rec.params < n { rec.params } else { n };
-                    let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep }) };
+                    let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep })? };
                     let its = self.type_of(s, env, made, depth + 1)?;
                     if self.same(s, env, app, its, depth + 1)? {
                         rule = 0;
@@ -1338,7 +1354,7 @@ impl K2 {
         }
         let less = self.heap.number(&nat::sub(&limbs, &[1]));
         let succ = self.heap.named(s, env, self.known.nat_succ)?;
-        Ok(self.heap.apply_one(succ, less))
+        self.heap.apply_one(succ, less)
     }
 
     /// A number literal, or `Nat.zero`, which is 0: the literal, or 0 for anything else.
@@ -1442,7 +1458,7 @@ impl K2 {
             if inner != NO {
                 r = self.heap.projection(hv.a, hv.b, inner);
                 if applied {
-                    r = self.heap.apply(r, run);
+                    r = self.heap.apply(r, run)?;
                 }
             }
             self.heap.vals[w as usize].unfold = r;
@@ -1553,12 +1569,12 @@ impl K2 {
         let tx = vx.tag();
         let ty = vy.tag();
         if tx == T_LAM && ty == T_LAM {
-            return Ok(if self.same_binders(s, env, x, y, depth)? { 1 } else { 2 });
+            return self.binders_in_scope(s, env, x, y, depth);
         }
         let px = tx == T_PI || tx == T_TLAM;
         let py = ty == T_PI || ty == T_TLAM;
         if px && py {
-            return Ok(if self.same_binders(s, env, x, y, depth)? { 1 } else { 2 });
+            return self.binders_in_scope(s, env, x, y, depth);
         }
         let fx = px || tx == T_SORT || tx == T_NAT || tx == T_BIG || tx == T_STR || tx == T_BYTES;
         let fy = py || ty == T_SORT || ty == T_NAT || ty == T_BIG || ty == T_STR || ty == T_BYTES;
@@ -1572,6 +1588,13 @@ impl K2 {
             return Ok(2);
         }
         Ok(0)
+    }
+
+    fn binders_in_scope(&mut self, s: &Store, env: &Env, x: u32, y: u32, depth: u32) -> Result<u32, Stop> {
+        let mark = self.heap.scope();
+        let r = self.same_binders(s, env, x, y, depth)?;
+        self.heap.leave(mark);
+        Ok(if r { 1 } else { 2 })
     }
 
     /// Two functions, or two function types: equal domains, and equal bodies at a new variable.
@@ -1598,7 +1621,7 @@ impl K2 {
         }
         let mut top = larger(vx.top(), vy.top());
         if vx.tag() == T_TLAM || vy.tag() == T_TLAM {
-            let v = self.heap.variable(top, dx);
+            let v = self.heap.fresh(top, dx)?;
             let bx = self.result(s, env, x, v, depth)?;
             let by = self.result(s, env, y, v, depth)?;
             return self.same(s, env, bx, by, depth + 1);
@@ -1606,14 +1629,14 @@ impl K2 {
         let kind = if vx.tag() == T_LAM { LAM } else { PI };
         let mut tx = vx.a;
         let mut ty = vy.a;
-        let mut fx = self.heap.open(s, vx, binders(s, tx, kind));
-        let mut fy = self.heap.open(s, vy, binders(s, ty, kind));
+        let mut fx = self.heap.open(s, vx, binders(s, tx, kind))?;
+        let mut fy = self.heap.open(s, vy, binders(s, ty, kind))?;
         loop {
             tx = s.nodes[tx as usize].b;
             ty = s.nodes[ty as usize].b;
             let v = if reads(s, tx) || reads(s, ty) {
-                let v = self.heap.variable(top, dx);
-                top += 1;
+                let v = self.heap.fresh(top, dx)?;
+                top = larger(top, self.heap.look(v).top());
                 v
             } else {
                 0
@@ -1663,7 +1686,8 @@ impl K2 {
             return self.same_args(s, env, x, y, depth);
         }
         let limit = self.heap.limit;
-        let marks = self.heap.marks();
+        let mark = self.heap.mark();
+        let scope = self.heap.scope();
         let evals = self.heap.steps + most * EVALS;
         self.fuel = most;
         self.heap.limit = if evals < limit { evals } else { limit };
@@ -1680,7 +1704,8 @@ impl K2 {
                     return Err(stop);
                 }
                 self.reason = 0;
-                self.heap.back_to(marks);
+                self.heap.back_to(mark);
+                self.heap.leave(scope);
                 Ok(false)
             }
         }
@@ -1830,10 +1855,13 @@ impl K2 {
         if !self.same(s, env, dom, wanted, depth + 1)? {
             return Ok(false);
         }
-        let v = self.heap.variable(larger(self.heap.look(f).top(), self.heap.look(other).top()), dom);
+        let mark = self.heap.scope();
+        let v = self.heap.fresh(larger(self.heap.look(f).top(), self.heap.look(other).top()), dom)?;
         let bf = self.heap.body(s, env, f, v)?;
-        let bo = self.heap.apply_one(other, v);
-        self.same(s, env, bf, bo, depth + 1)
+        let bo = self.heap.apply_one(other, v)?;
+        let r = self.same(s, env, bf, bo, depth + 1)?;
+        self.heap.leave(mark);
+        Ok(r)
     }
 
     /// Two values with nothing left to unfold, whose arguments aren't all equal.
@@ -1924,9 +1952,12 @@ impl K2 {
         let wv = self.heap.look(w);
         if wv.tag() == T_PI || wv.tag() == T_TLAM {
             let dom = self.heap.domain(s, env, w)?;
-            let x = self.heap.variable(wv.top(), dom);
+            let mark = self.heap.scope();
+            let x = self.heap.fresh(wv.top(), dom)?;
             let body = self.result(s, env, w, x, depth)?;
-            return self.unit_like(s, env, body, depth + 1);
+            let r = self.unit_like(s, env, body, depth + 1)?;
+            self.heap.leave(mark);
+            return Ok(r);
         }
         let (h, run) = if wv.tag() == T_APP { (wv.a, Run { at: wv.b, n: wv.c }) } else { (w, Run { at: 0, n: 0 }) };
         let hv = self.heap.look(h);
@@ -1943,6 +1974,7 @@ impl K2 {
         let c = self.heap.constant(s, ctor, hv.b);
         let its = self.type_of(s, env, c, depth + 1)?;
         let mut its = self.type_at(s, env, its, run, depth)?;
+        let mark = self.heap.scope();
         loop {
             let w = self.whnf(s, env, its, depth + 1)?;
             let field = self.heap.look(w);
@@ -1951,11 +1983,13 @@ impl K2 {
             }
             let dom = self.heap.domain(s, env, w)?;
             if !self.is_prop(s, env, dom, depth + 1)? && !self.unit_like(s, env, dom, depth + 1)? {
+                self.heap.leave(mark);
                 return Ok(false);
             }
-            let x = self.heap.variable(field.top(), dom);
+            let x = self.heap.fresh(field.top(), dom)?;
             its = self.result(s, env, w, x, depth)?;
         }
+        self.heap.leave(mark);
         Ok(true)
     }
 }

@@ -1,4 +1,4 @@
-//! Expressions, five 32-bit words each.
+//! Expressions, six 32-bit words each.
 
 use std::alloc::allocate_zeroed;
 use std::vec::Zeroable;
@@ -64,7 +64,15 @@ pub struct Node {
     pub c: u32,
     /// Bit `i` is set if the loose variable `i` occurs, for `i` below 32.
     pub mask: u32,
+    /// A term that this one is a copy of: the two are one term, once each loose variable is known
+    /// by its place among those that the term reads. Such a term reads as many variables as this
+    /// one, and `mask` has all of them in both. The term itself, if nobody looked for another or
+    /// there is none; and `ANY_VARIABLE` of a variable, for each is a copy of each.
+    pub copy: u32,
 }
+
+/// No term has this id where copies are looked for.
+pub const ANY_VARIABLE: u32 = (1 << 28) - 1;
 
 const KINDS: [Kind; 13] = [
     Kind::BVar,
@@ -82,7 +90,7 @@ const KINDS: [Kind; 13] = [
     Kind::Bytes,
 ];
 
-/// Five words of any value are a node, and all zeros are `Node::NONE`.
+/// Six words of any value are a node, and all zeros are `Node::NONE`.
 impl Zeroable for Node {
     fn zeroed() -> Node {
         Node::NONE
@@ -96,7 +104,7 @@ impl Zeroable for Node {
 impl Node {
     /// No term: a place of the store that isn't filled yet. A variable's loose bound is at least
     /// 1, so no head that `head` makes for a term is 0.
-    pub const NONE: Node = Node { head: 0, a: 0, b: 0, c: 0, mask: 0 };
+    pub const NONE: Node = Node { head: 0, a: 0, b: 0, c: 0, mask: 0, copy: 0 };
 
     pub fn is_none(&self) -> bool {
         self.head == 0
@@ -146,7 +154,7 @@ pub fn sealed(node: Node) -> Node {
 }
 
 // The nodes of terms made of others: their words, and what the nodes of the others give. Both
-// ways of filling a store make their nodes here.
+// ways of filling a store make their nodes here, and fill in `copy` themselves.
 
 pub const SPINE_SHIFT: u32 = 27;
 pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
@@ -165,7 +173,7 @@ pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
     } else {
         0
     };
-    sealed(Node { head, a: function, b: argument, c, mask: f.mask | x.mask })
+    sealed(Node { head, a: function, b: argument, c, mask: f.mask | x.mask, copy: 0 })
 }
 
 /// A lambda or a function type, by `kind`. `info` is below 4.
@@ -173,23 +181,23 @@ pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
 pub fn binder(kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) -> Node {
     let bits = ((t.head | b.head) & CARRIED) | ((info & 3) << BINDER_SHIFT);
     let head = head(kind, bits, larger(t.loose(), lower(b.loose())));
-    sealed(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1) })
+    sealed(Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1), copy: 0 })
 }
 
 pub fn let_in(nondep: bool, ty: u32, value: u32, body: u32, t: Node, v: Node, b: Node) -> Node {
     let bits = ((t.head | v.head | b.head) & CARRIED) | if nondep { NONDEP } else { 0 };
     let head = head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
-    sealed(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1) })
+    sealed(Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1), copy: 0 })
 }
 
 pub fn proj(structure: u32, index: u32, of: u32, e: Node) -> Node {
     let head = head(Kind::Proj, e.head & CARRIED, e.loose());
-    sealed(Node { head, a: structure, b: index, c: of, mask: e.mask })
+    sealed(Node { head, a: structure, b: index, c: of, mask: e.mask, copy: 0 })
 }
 
 pub fn mdata(of: u32, e: Node) -> Node {
     let head = head(Kind::MData, e.head & CARRIED, e.loose());
-    sealed(Node { head, a: of, b: 0, c: 0, mask: e.mask })
+    sealed(Node { head, a: of, b: 0, c: 0, mask: e.mask, copy: 0 })
 }
 
 #[cfg(test)]
@@ -198,7 +206,7 @@ mod tests {
 
     #[test]
     fn spine_summary_never_truncates() {
-        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0 };
+        let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
         let mut f = x;
         let mut n = 1u32;
         while n <= 33 {

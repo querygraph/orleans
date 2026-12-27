@@ -5,10 +5,18 @@
 //! Lean walks the constants in the order of their names' hashes, and the order decides what a
 //! declaration finds of what it doesn't name (`Nat` for a literal): `plan` walks as Lean does.
 //!
+//! That walk asks for the constants of every declaration, which costs as much as reading the
+//! file. A file as lean4export writes it has a declaration's constants before it, so its own
+//! order is a replay too, in which each declaration finds what it names. What it finds beside
+//! that is what Lean replays before all else, if that has every constant that the kernels bring
+//! in by themselves. So `replay` tries that order first (`plan`, `short`): a file of which every
+//! declaration passes in it is one that Lean takes. If one doesn't, or the file isn't in such an
+//! order, it is replayed as Lean does it, and that says what comes of it.
+//!
 //! An inductive block that `inductive` can't check yet (a nested one) is taken as the file has
 //! it, and a file that has one among what is replayed is declined.
 
-use crate::check::{reject, Checker, Env, NEVER, name_text, prepare};
+use crate::check::{Checker, Env, Known, NEVER, known, name_text, prepare, reject};
 use std::time::Instant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -111,6 +119,8 @@ const OWN: usize = 1 << 17;
 /// A file has the terms of a declaration that nothing before it has right before it. So those
 /// from `low` on are looked through in order, down from the last: a term's operands are before
 /// it, and `marks` says which are wanted. Older ones may be anywhere, and are walked to.
+///
+/// `ranks` is empty, or has each declaration's place in Lean's order above the declaration.
 fn used(store: &Store, low: usize, sc: &mut Scratch, ranks: &[u64]) -> u32 {
     let Scratch { seen, marks, work, keys, .. } = sc;
     let mut high = low;
@@ -167,7 +177,7 @@ fn used(store: &Store, low: usize, sc: &mut Scratch, ranks: &[u64]) -> u32 {
             // `foldConsts` counts a projection's structure as a constant.
             let of = store.decl_of[node.a as usize];
             if of != 0 {
-                keys.push(ranks[(of - 1) as usize]);
+                keys.push(rank(ranks, of - 1));
             }
             if kind == 7 {
                 parts[0] = node.c;
@@ -185,6 +195,10 @@ fn used(store: &Store, low: usize, sc: &mut Scratch, ranks: &[u64]) -> u32 {
             k += 1;
         }
     }
+}
+
+fn rank(ranks: &[u64], d: u32) -> u64 {
+    if ranks.len() == 0 { d as u64 } else { ranks[d as usize] }
 }
 
 fn is_plain(kind: DeclKind) -> bool {
@@ -255,6 +269,25 @@ fn mix_hash(h: u64, k: u64) -> u64 {
     k ^= k >> 47;
     k ^= M;
     (h ^ k).wrapping_mul(M)
+}
+
+/// `Name.hash` of a name and of its prefixes, each kept in `hashes`, where 0 is for one that
+/// nobody has asked for.
+fn name_hash(store: &Store, hashes: &mut Vec<u64>, name: u32) -> u64 {
+    if name == 0 {
+        return 1723;
+    }
+    if hashes[name as usize] == 0 {
+        let node = store.names.nodes[name as usize];
+        let pre = name_hash(store, hashes, node.pre);
+        hashes[name as usize] = if node.is_number() {
+            mix_hash(pre, node.number())
+        } else {
+            let (start, end) = node.text();
+            mix_hash(pre, murmur(&store.text[start..end], 11))
+        };
+    }
+    hashes[name as usize]
 }
 
 /// `Name.hash` of every name of the store: a `NameSet` of Lean is walked by it.
@@ -466,7 +499,7 @@ fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut
     while k < n {
         let of = store.decl_of[store.lists[at + k] as usize];
         if of != 0 {
-            sc.keys.push(ranks[(of - 1) as usize]);
+            sc.keys.push(rank(ranks, of - 1));
         }
         k += 1;
     }
@@ -477,7 +510,7 @@ fn used_set(store: &Store, ranks: &[u64], sc: &mut Scratch, d: usize, list: &mut
     k = 0;
     while k < sc.keys.len() {
         if k == 0 || sc.keys[k] != sc.keys[k - 1] {
-            list.push(sc.keys[k] as u32);
+            list.push((sc.keys[k] & 0xffff_ffff) as u32);
         }
         k += 1;
     }
@@ -594,12 +627,64 @@ fn uses(store: &Store, ranks: &[u64], todo: &[u8], threads: usize, slow: bool) -
     out
 }
 
+/// Where the terms start that declaration `d` has and none before it: the `SPAN` before are
+/// enough to know.
+fn low_of(store: &Store, d: usize) -> usize {
+    let mut low = 0;
+    let mut k = if d > SPAN { d - SPAN } else { 0 };
+    while k < d {
+        low = past(store, k, low);
+        k += 1;
+    }
+    low
+}
+
+/// The set of one declaration at a time, for a walk that asks for few.
+#[derive(Drop)]
+struct Single {
+    sc: Scratch,
+    /// `name_hash`'s.
+    hashes: Vec<u64>,
+    spare: Vec<u32>,
+}
+
+impl Single {
+    fn new(store: &Store) -> Single {
+        let sc = Scratch { seen: Seen::new(), low: 0, marks: Vec::new(), work: Vec::new(), keys: Vec::new() };
+        Single { sc, hashes: Vec::zeroed(store.names.nodes.len()), spare: Vec::new() }
+    }
+
+    /// Adds declaration `d`'s set to `list`.
+    fn add(&mut self, store: &Store, d: usize, list: &mut Vec<u32>) {
+        let from = list.len();
+        self.sc.low = low_of(store, d);
+        used_set(store, &[], &mut self.sc, d, list);
+        let mut k = from;
+        while k < list.len() {
+            name_hash(store, &mut self.hashes, store.decls[list[k] as usize].name);
+            k += 1;
+        }
+        sort_set(store, &self.hashes, list, from, &mut self.spare);
+    }
+}
+
+/// How `add_set` finds what a declaration names.
+#[derive(Drop)]
+enum Sets {
+    /// All of them are there.
+    All(Uses),
+    /// When it is asked.
+    Each(Single),
+    /// It doesn't: whatever a declaration names is replayed before it is walked to.
+    Before,
+}
+
 /// What the planner keeps while it walks.
 #[derive(Drop)]
 struct Walk {
     /// For each declaration: 1 in `remaining`, 2 in `pending`, 0 in neither.
     todo: Vec<u8>,
-    uses: Uses,
+    sets: Sets,
     /// The sets of the declarations on the stack.
     deps: Vec<u32>,
     stack: Vec<Frame>,
@@ -608,22 +693,32 @@ struct Walk {
     broken: Vec<u8>,
 }
 
-/// Adds declaration `d`'s set to `deps`.
-fn add_set(w: &mut Walk, d: usize) -> u32 {
-    let from = w.uses.at[d] as usize;
-    let end = w.uses.at[d + 1] as usize;
-    w.deps.extend_from_slice(&w.uses.list[from..end]);
-    w.uses.weights[d]
+/// Adds declaration `d`'s set to `deps`, and says how many terms the declaration has, if the set
+/// was there.
+fn add_set(store: &Store, w: &mut Walk, d: usize) -> u32 {
+    match &mut w.sets {
+        Sets::All(uses) => {
+            let from = uses.at[d] as usize;
+            let end = uses.at[d + 1] as usize;
+            w.deps.extend_from_slice(&uses.list[from..end]);
+            uses.weights[d]
+        }
+        Sets::Each(single) => {
+            single.add(store, d, &mut w.deps);
+            0
+        }
+        Sets::Before => 0,
+    }
 }
 
 /// `isTodo`, and then the constants that `replayConstant` replays first.
-fn enter(w: &mut Walk, d: usize) {
+fn enter(store: &Store, w: &mut Walk, d: usize) {
     if w.todo[d] != 1 {
         return;
     }
     w.todo[d] = 2;
     let start = w.deps.len();
-    let weight = add_set(w, d);
+    let weight = add_set(store, w, d);
     w.stack.push(Frame { decl: d, base: start, start, end: w.deps.len(), phase: 0, weight });
 }
 
@@ -750,39 +845,53 @@ pub struct Plan {
     /// Lean 4.38: a term of the file names a recursor or a constant of the quotient that the
     /// file doesn't store. Lean's kernel makes it, and here nothing stands under the name.
     pub phantom: bool,
-    uses: Uses,
+    known: Known,
+    /// The file's own order, but for the first of `units`: `sound` says of each of those what
+    /// `is_sound` would, which holds for every record after them.
+    pub short: bool,
+    sound: Vec<u8>,
+    /// For another order.
+    uses: Option<Uses>,
 }
 
 impl Plan {
-    /// Whether every constant that the declaration `d` names is before its place in the replay.
-    /// Then whatever is reached from it through bodies and types is before it too, or a record
-    /// before it fails; so K2 may keep what it found while it goes back in the replay.
+    /// Whether every constant that the declaration `d` names is before its place in the replay,
+    /// or in no place, where K2 never has a value of it. Then whatever is reached from it
+    /// through bodies and types is before it too, or a record before it fails; so K2 may keep
+    /// what it found while it goes back in the replay.
     fn is_sound(&self, d: usize, place: usize) -> bool {
-        let mut u = self.uses.at[d] as usize;
-        let end = self.uses.at[d + 1] as usize;
-        while u < end {
-            if self.env.pos[self.uses.list[u] as usize] as usize >= place {
-                return false;
-            }
-            u += 1;
+        match &self.uses {
+            Some(uses) => all_before(&self.env, &uses.list[uses.at[d] as usize..uses.at[d + 1] as usize], place),
+            None => place >= self.sound.len() || self.sound[place] != 0,
         }
-        true
     }
+}
+
+/// Whether each of these declarations has a place in the replay before this one.
+fn all_before(env: &Env, set: &[u32], place: usize) -> bool {
+    for &d in set {
+        if env.pos[d as usize] as usize >= place {
+            return false;
+        }
+    }
+    true
 }
 
 /// `Lean.Kernel.Environment.replay`, without the kernel: which record is added when. Lean
 /// walks its sets of names by `Name.quickCmp`, hash first, and so does this: the order decides
 /// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
-pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow: bool) -> Plan {
+///
+/// If `short`, only what Lean 4.38 replays before all else is walked to so, and the rest is as the
+/// file has it. Nothing, if the file isn't one for that.
+pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short: bool, slow: bool) -> Option<Plan> {
+    if short && !(v438 && store.in_order) {
+        return None;
+    }
     let began = Instant::now();
     let n = store.decls.len();
     let mut pos: Vec<u32> = Vec::new();
     pos.resize(n, NEVER);
     let mut todo: Vec<u8> = Vec::zeroed(n);
-    let hashes = name_hashes(store);
-    if slow {
-        eprintln!("phase:   names hashed at {} ms", began.elapsed().as_millis() as u64);
-    }
     let mut d = 0;
     while d < n {
         let decl = store.decls[d];
@@ -807,26 +916,35 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
         }
         d += 1;
     }
-    // Every declaration's place in Lean's order, once: a set is sorted by the places.
-    let every = in_leans_order(store, &hashes);
-    if slow {
-        eprintln!("phase:   sorted at {} ms", began.elapsed().as_millis() as u64);
-    }
-    let mut ranks: Vec<u64> = Vec::zeroed(n);
-    let mut roots: Vec<u32> = Vec::new();
-    d = 0;
-    while d < every.len() {
-        ranks[every[d] as usize] = ((d as u64) << 32) | every[d] as u64;
-        if todo[every[d] as usize] == 1 {
-            roots.push(every[d]);
+    let mut roots: Vec<u32> = Vec::with_capacity(n);
+    let sets = if short {
+        d = 0;
+        while d < n {
+            roots.push(d as u32);
+            d += 1;
         }
-        d += 1;
-    }
-    let uses = uses(store, &ranks, &todo, threads, slow);
+        Sets::Each(Single::new(store))
+    } else {
+        // Every declaration's place in Lean's order, once: a set is sorted by the places.
+        let every = in_leans_order(store, &name_hashes(store));
+        if slow {
+            eprintln!("phase:   sorted at {} ms", began.elapsed().as_millis() as u64);
+        }
+        let mut ranks: Vec<u64> = Vec::zeroed(n);
+        d = 0;
+        while d < every.len() {
+            ranks[every[d] as usize] = ((d as u64) << 32) | every[d] as u64;
+            if todo[every[d] as usize] == 1 {
+                roots.push(every[d]);
+            }
+            d += 1;
+        }
+        Sets::All(uses(store, &ranks, &todo, threads, slow))
+    };
     if slow {
-        eprintln!("phase:   uses at {} ms", began.elapsed().as_millis() as u64);
+        eprintln!("phase:   sets at {} ms", began.elapsed().as_millis() as u64);
     }
-    let mut w = Walk { todo, uses, deps: Vec::new(), stack: Vec::new(), broken: Vec::zeroed(n) };
+    let mut w = Walk { todo, sets, deps: Vec::new(), stack: Vec::new(), broken: Vec::zeroed(n) };
     let eq = find_decl(store, &[b"Eq"]);
     // `replayConstant ``String.ofList` and `replayConstant ``Char.ofNat` come first; in Lean
     // 4.38, `String`, `ByteArray` and `UInt8.ofNat`.
@@ -867,7 +985,8 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
             d += 1;
         }
     }
-    let phantom = v438 && phantom(store, &w.todo);
+    // Only a rejection asks for it.
+    let phantom = v438 && !short && phantom(store, &w.todo);
     if slow {
         eprintln!("phase:   phantom at {} ms", began.elapsed().as_millis() as u64);
     }
@@ -875,21 +994,49 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
     let mut units: Vec<u32> = Vec::new();
     let mut weights: Vec<u32> = Vec::new();
     let mut quot = NEVER;
+    let known = known(store);
+    let mut sound: Vec<u8> = Vec::new();
     let mut root = 0;
     while root < roots.len() + 3 {
+        if root == 3 && short {
+            // From here on nobody asks for a set. Every constant that the kernels bring in by
+            // themselves has to have its place by now, as it has in Lean's order then.
+            for name in known.brought_in() {
+                if (name as usize) < store.decl_of.len() && store.decl_of[name as usize] != 0 && pos[(store.decl_of[name as usize] - 1) as usize] == NEVER {
+                    return None;
+                }
+            }
+            if let Sets::Each(single) = &mut w.sets {
+                while sound.len() < units.len() {
+                    let place = sound.len();
+                    let of = units[place] as usize;
+                    w.deps.truncate(0);
+                    single.add(store, of, &mut w.deps);
+                    let mut is_sound = 1;
+                    for &named in &w.deps {
+                        if pos[named as usize] as usize >= place {
+                            is_sound = 0;
+                        }
+                    }
+                    sound.push(is_sound);
+                }
+            }
+            w.deps.truncate(0);
+            w.sets = Sets::Before;
+        }
         let next = if root < 3 { first[root] } else { roots[root - 3] + 1 };
         root += 1;
         if next == 0 {
             continue;
         }
-        enter(&mut w, (next - 1) as usize);
+        enter(store, &mut w, (next - 1) as usize);
         while w.stack.len() > 0 {
             let top = w.stack.len() - 1;
             let frame = w.stack[top];
             if frame.start < frame.end {
                 w.stack[top].start += 1;
                 let next = w.deps[frame.start] as usize;
-                enter(&mut w, next);
+                enter(store, &mut w, next);
                 continue;
             }
             let d = frame.decl;
@@ -953,14 +1100,14 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
                             continue;
                         }
                         let o = (of - 1) as usize;
-                        weight += add_set(&mut w, o);
+                        weight += add_set(store, &mut w, o);
                         let om = store.decls[o].more as usize;
                         let ctors = om + 4 + store.lists[om + 3] as usize;
                         let mut j = 0;
                         while j < store.lists[ctors] as usize {
                             let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
                             if c != 0 {
-                                weight += add_set(&mut w, (c - 1) as usize);
+                                weight += add_set(store, &mut w, (c - 1) as usize);
                             }
                             j += 1;
                         }
@@ -1081,6 +1228,28 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
             orphan = (q - 1) as usize;
         }
     }
+    if short {
+        // Nobody counted terms: a record weighs what the file has for it alone.
+        let mut own: Vec<u32> = Vec::zeroed(n + 1);
+        let mut low = 0;
+        d = 0;
+        while d < n {
+            let to = past(store, d, low);
+            own[d] = (to - low) as u32;
+            low = to;
+            d += 1;
+        }
+        let mut k = 0;
+        while k < units.len() {
+            let (from, to) = unit(store, units[k] as usize);
+            let mut j = from;
+            while j < to {
+                weights[k] += own[j];
+                j += 1;
+            }
+            k += 1;
+        }
+    }
     // By the size's two-power and its next four bits: enough of an order for a schedule.
     let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
     let mut bucket_of: Vec<u32> = Vec::new();
@@ -1167,7 +1336,11 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, slow:
             }
         }
     }
-    Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom, uses: w.uses }
+    let uses = match w.sets {
+        Sets::All(uses) => Some(uses),
+        _ => None,
+    };
+    Some(Plan { units, order, heavy, env: Env { pos, quot, rec_of, aux }, orphan, broken: bad, v438, phantom, known, short, sound, uses })
 }
 
 /// What one thread found: the first record, by its place, that isn't accepted, and the first
@@ -1220,7 +1393,7 @@ const HEAVY: usize = 512;
 fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run: &Run, threads: usize) -> Found {
     let (slow, only) = (run.slow, run.only);
     let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
-    let mut checker = match Checker::new(store) {
+    let mut checker = match Checker::new(store, plan.known) {
         Ok(checker) => checker,
         Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0 },
     };
@@ -1336,8 +1509,9 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
                     found.place = place;
                     found.outcome = outcome;
                 }
-                // The least of the places, whatever the other threads store meanwhile.
-                stop.fetch_min(place, Ordering::Relaxed);
+                // The least of the places, whatever the other threads store meanwhile; or none
+                // is left to look at, where all have to pass.
+                stop.fetch_min(if plan.short { 0 } else { place }, Ordering::Relaxed);
             }
         }
     }
@@ -1350,17 +1524,29 @@ fn work(store: &Store, plan: &Plan, next: &AtomicUsize, stop: &AtomicUsize, run:
 /// those alone.
 pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
     let threads = if threads == 0 { 1 } else { threads };
-    let trace = run.trace;
-    let began = Instant::now();
     prepare(store, threads);
-    if run.slow {
-        eprintln!("phase: prepared at {} ms", began.elapsed().as_millis() as u64);
-    }
     let store: &Store = store;
-    let plan = plan(store, threads, run.v438, run.k2, run.slow);
-    if run.slow {
-        eprintln!("phase: planned at {} ms", began.elapsed().as_millis() as u64);
+    if run.k2 {
+        if let Some(plan) = plan(store, threads, run.v438, true, true, run.slow) {
+            let answer = check_all(store, &plan, run, threads);
+            if let Ok((Outcome::Accepted, _)) = answer {
+                return answer;
+            }
+            if run.slow {
+                eprintln!("phase: not all pass in the file's order");
+            }
+        }
     }
+    match plan(store, threads, run.v438, run.k2, false, run.slow) {
+        Some(plan) => check_all(store, &plan, run, threads),
+        // Only a short plan is ever refused.
+        None => Err(Stop::Later),
+    }
+}
+
+/// Checks every record of the plan.
+fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
+    let trace = run.trace;
     // A thread costs its tables: a small file is done before many have started.
     let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
     if trace && plan.units.len() < 100 {
@@ -1377,7 +1563,7 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, 
         let mut handles = Vec::new();
         let mut k = 0;
         while k < threads {
-            let (plan, next, stop) = (&plan, &next, &stop);
+            let (next, stop) = (&next, &stop);
             // The kernel recurses as Lean's does, and Lean's frames are smaller.
             handles.push(scope.spawn_with_stack(STACK, move || work(store, plan, next, stop, run, threads)));
             k += 1;

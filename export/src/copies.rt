@@ -1,0 +1,198 @@
+//! Which terms of a file are copies of others.
+//!
+//! A file has each term once, but a term that reads variables is written again wherever it
+//! stands at another depth: `f #2 #0` and `f #5 #1` are two terms that say the same of two
+//! values. They are **copies**: one term, once each loose variable is known by its place among
+//! those that the term reads. A kernel that keeps a term's value by the values of those variables
+//! finds it again for a copy, if it asks by the first of them (`Node::copy`).
+//!
+//! Every thread that fills in rows looks each up here, in one table for all of them. A place of
+//! the table holds all that makes a term a copy: its kind, the copies that its parts are of, and
+//! which of its variables each part reads. So nothing rests on a hash, and one place, sixteen
+//! bytes, is all that is read. Which of a term's copies is the first is up to the threads.
+
+use orleans_term::expr::{ANY_VARIABLE, Node};
+use std::hint;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A term with more variables is a copy of none.
+const VARIABLES: u32 = 17;
+/// The low bits of a place's first word: one more than the id of the term that took it.
+const ID: u64 = (1 << 28) - 1;
+/// After so many places the term is a copy of none.
+const TRIES: usize = 24;
+
+const APP: u64 = 0;
+const LAM: u64 = 1;
+const PI: u64 = 2;
+const PROJ: u64 = 3;
+
+/// The table, as each thread has it.
+///
+/// A place's first word is 0 till a thread takes it, and its second is 0 till that thread has
+/// written it, which it does next: neither is ever 0 after.
+#[derive(Clone, Copy, Drop)]
+pub struct Copies {
+    at: *mut u64,
+    /// The places are `1 << bits`. 0 for none: no term is a copy then.
+    bits: u32,
+}
+
+// SAFETY: the threads that have it look at its words only by atomic reads and writes, and are done
+// before the `Table` is dropped.
+unsafe impl Send for Copies {}
+
+unsafe impl Sync for Copies {}
+
+/// The table's own memory.
+#[derive(Drop)]
+pub struct Table {
+    words: Vec<u64>,
+    bits: u32,
+}
+
+impl Table {
+    /// For so many terms, each with an id below `ANY_VARIABLE`.
+    pub fn new(terms: usize) -> Table {
+        if terms >= ANY_VARIABLE as usize {
+            return Table { words: Vec::new(), bits: 0 };
+        }
+        let mut bits = 10;
+        while 1_usize << bits < terms / 2 {
+            bits += 1;
+        }
+        Table { words: Vec::zeroed(2 << bits), bits }
+    }
+
+    pub fn copies(&mut self) -> Copies {
+        Copies { at: self.words.as_mut_ptr(), bits: self.bits }
+    }
+}
+
+impl Copies {
+    /// Writes to every page of the `part`th of `parts` parts of the table, before any thread
+    /// looks at it: a page that is read before it is written interrupts every thread.
+    pub fn touch(&self, part: usize, parts: usize) {
+        if self.bits == 0 {
+            return;
+        }
+        const PAGE: usize = 512;
+        let pages = (2_usize << self.bits) / PAGE;
+        let mut page = pages * part / parts;
+        let end = pages * (part + 1) / parts;
+        while page < end {
+            self.word(page * PAGE).store(0, Ordering::Relaxed);
+            page += 1;
+        }
+    }
+
+    /// `k` is below the count of the table's words.
+    #[inline(always)]
+    fn word(&self, k: usize) -> &AtomicU64 {
+        // SAFETY: the words are the table's, which outlives the threads, and nobody looks at one
+        // but by this.
+        unsafe { &*(self.at.add(k) as *const AtomicU64) }
+    }
+
+    /// The first copy of an application `id`, whose parts are `f` and `x`.
+    #[inline(always)]
+    pub fn of_app(&self, id: u32, node: &Node, f: Node, x: Node) -> u32 {
+        if !is_open(node) {
+            return id;
+        }
+        self.look(id, node.mask, APP, f.copy, x.copy, f.mask as u64 | (x.mask as u64) << 32, 0)
+    }
+
+    /// The same of a binder over the type `t` and the body `b`.
+    #[inline(never)]
+    pub fn of_binder(&self, id: u32, node: &Node, lambda: bool, t: Node, b: Node) -> u32 {
+        if !is_open(node) {
+            return id;
+        }
+        let kind = if lambda { LAM } else { PI };
+        self.look(id, node.mask, kind, t.copy, b.copy, t.mask as u64 | (b.mask as u64 >> 1) << 32, b.mask as u64 & 1)
+    }
+
+    /// The same of a projection from `e`.
+    #[inline(never)]
+    pub fn of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
+        if !is_open(node) || node.a as u64 > ID || self.bits == 0 {
+            return id;
+        }
+        // It reads all variables that `e` does.
+        self.find(id, (e.copy as u64) << 36 | PROJ << 34, (node.a as u64) << 36 | (node.b as u64 + 1))
+    }
+
+    /// The first copy of a term that reads the variables `mask`. `parts` has those that its first
+    /// part reads, and above them those of its second, which is below a binder that it reads if
+    /// `bound` is 1. The two parts are copies of `first` and `second`.
+    #[inline(always)]
+    fn look(&self, id: u32, mask: u32, kind: u64, first: u32, second: u32, parts: u64, bound: u64) -> u32 {
+        let below = mask.trailing_zeros();
+        let mut mask = mask >> below;
+        let mut parts = parts >> below;
+        // Now each variable is to be at its place among them: the gaps go, from the lowest up.
+        // Neither part has a bit where the mask has none, so nothing of the second part comes
+        // down into the first but what is cut off here.
+        while mask & mask.wrapping_add(1) != 0 {
+            let run = (!mask).trailing_zeros();
+            let gap = (mask >> run).trailing_zeros();
+            let keep = (1_u32 << run) - 1;
+            let both = keep as u64 | (keep as u64) << 32;
+            parts = parts & both | (parts & !both) >> gap;
+            mask = mask & keep | (mask & !keep) >> gap;
+        }
+        if mask >> VARIABLES != 0 || self.bits == 0 {
+            return id;
+        }
+        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | (parts & 0x1ffff) << 18 | (parts >> 32) << 1 | bound)
+    }
+
+    /// The term that has the place of these words, with the id in the first of them. `second`
+    /// isn't 0, and the table isn't empty.
+    #[inline(always)]
+    fn find(&self, id: u32, first: u64, second: u64) -> u32 {
+        let h = (first.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut slot = (h >> (64 - self.bits)) as usize;
+        let last = (1_usize << self.bits) - 1;
+        let mut tries = 0;
+        while tries < TRIES {
+            let place = self.word(2 * slot);
+            let mut there = place.load(Ordering::Acquire);
+            if there == 0 {
+                match place.compare_exchange(0, first | (id as u64 + 1), Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        self.word(2 * slot + 1).store(second, Ordering::Release);
+                        return id;
+                    }
+                    Err(taken) => there = taken,
+                }
+            }
+            if there & !ID == first && self.second(slot) == second {
+                return ((there & ID) - 1) as u32;
+            }
+            slot = (slot + 1) & last;
+            tries += 1;
+        }
+        id
+    }
+
+    /// The second word of a place that is taken.
+    #[inline(always)]
+    fn second(&self, slot: usize) -> u64 {
+        let word = self.word(2 * slot + 1);
+        loop {
+            let there = word.load(Ordering::Acquire);
+            if there != 0 {
+                return there;
+            }
+            hint::spin_loop();
+        }
+    }
+}
+
+/// Whether a term reads variables, and its mask has all of them.
+#[inline(always)]
+fn is_open(node: &Node) -> bool {
+    node.loose() != 0 && node.mask_is_exact()
+}

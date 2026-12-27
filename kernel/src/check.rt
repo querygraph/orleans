@@ -234,6 +234,62 @@ pub struct Known {
     pub array_mk: u32,
     pub byte_array_size: u32,
     pub byte_array_get: u32,
+    /// `Nat`'s, in the order of `NAT_OPS`.
+    pub nat_ops: [u32; 14],
+}
+
+impl Known {
+    /// The constants that Lean 4.38's kernel brings in though no term names them: the types of
+    /// literals, what a numeral and a byte array's literal are made of, and what `Nat.beq` and
+    /// `Nat.ble` give.
+    pub fn brought_in(&self) -> [u32; 12] {
+        [
+            self.nat, self.nat_zero, self.nat_succ, self.string, self.byte_array, self.bool_true, self.bool_false, self.list_nil, self.list_cons, self.array_mk,
+            self.uint8, self.uint8_of_nat,
+        ]
+    }
+}
+
+/// Looks them up. A name that the file hasn't is looked for among all of its names, so once is
+/// enough for all threads.
+pub fn known(store: &Store) -> Known {
+    let mut nat_ops = [NONE; 14];
+    let mut k = 0;
+    while k < NAT_OPS.len() {
+        nat_ops[k] = find_name(store, &[b"Nat", NAT_OPS[k]]);
+        k += 1;
+    }
+    Known {
+        bool_true: find_name(store, &[b"Bool", b"true"]),
+        eager_reduce: find_name(store, &[b"eagerReduce"]),
+        nat_zero: find_name(store, &[b"Nat", b"zero"]),
+        nat_succ: find_name(store, &[b"Nat", b"succ"]),
+        string_of_list: find_name(store, &[b"String", b"ofList"]),
+        nat: find_name(store, &[b"Nat"]),
+        string: find_name(store, &[b"String"]),
+        bool_false: find_name(store, &[b"Bool", b"false"]),
+        list_nil: find_name(store, &[b"List", b"nil"]),
+        list_cons: find_name(store, &[b"List", b"cons"]),
+        char: find_name(store, &[b"Char"]),
+        char_of_nat: find_name(store, &[b"Char", b"ofNat"]),
+        quot_mk: find_name(store, &[b"Quot", b"mk"]),
+        quot_lift: find_name(store, &[b"Quot", b"lift"]),
+        quot_ind: find_name(store, &[b"Quot", b"ind"]),
+        eq: find_name(store, &[b"Eq"]),
+        quot: find_name(store, &[b"Quot"]),
+        nested: find_name(store, &[b"_nested"]),
+        out_param: find_name(store, &[b"outParam"]),
+        semi_out_param: find_name(store, &[b"semiOutParam"]),
+        opt_param: find_name(store, &[b"optParam"]),
+        auto_param: find_name(store, &[b"autoParam"]),
+        byte_array: find_name(store, &[b"ByteArray"]),
+        uint8: find_name(store, &[b"UInt8"]),
+        uint8_of_nat: find_name(store, &[b"UInt8", b"ofNat"]),
+        array_mk: find_name(store, &[b"Array", b"mk"]),
+        byte_array_size: find_name(store, &[b"ByteArray", b"size"]),
+        byte_array_get: find_name(store, &[b"ByteArray", b"getAsNat!"]),
+        nat_ops,
+    }
 }
 
 /// How many terms a thread of `prepare` takes at a time.
@@ -705,7 +761,8 @@ const SUCCESS: usize = 0;
 const FAILURE: usize = 1;
 
 impl Checker {
-    pub fn new(store: &Store) -> Result<Checker, Stop> {
+    /// `known` is what the function of that name gives for the store.
+    pub fn new(store: &Store, known: Known) -> Result<Checker, Stop> {
         let levels = Levels::new(store)?;
         let terms = Terms::new(store, &levels);
         let k1_own_levels = Levels::new(store)?;
@@ -728,41 +785,7 @@ impl Checker {
             k += 1;
         }
         let mut nat_ops = Vec::new();
-        k = 0;
-        while k < NAT_OPS.len() {
-            nat_ops.push(find_name(store, &[b"Nat", NAT_OPS[k]]));
-            k += 1;
-        }
-        let known = Known {
-            bool_true: find_name(store, &[b"Bool", b"true"]),
-            eager_reduce: find_name(store, &[b"eagerReduce"]),
-            nat_zero: find_name(store, &[b"Nat", b"zero"]),
-            nat_succ: find_name(store, &[b"Nat", b"succ"]),
-            string_of_list: find_name(store, &[b"String", b"ofList"]),
-            nat: find_name(store, &[b"Nat"]),
-            string: find_name(store, &[b"String"]),
-            bool_false: find_name(store, &[b"Bool", b"false"]),
-            list_nil: find_name(store, &[b"List", b"nil"]),
-            list_cons: find_name(store, &[b"List", b"cons"]),
-            char: find_name(store, &[b"Char"]),
-            char_of_nat: find_name(store, &[b"Char", b"ofNat"]),
-            quot_mk: find_name(store, &[b"Quot", b"mk"]),
-            quot_lift: find_name(store, &[b"Quot", b"lift"]),
-            quot_ind: find_name(store, &[b"Quot", b"ind"]),
-            eq: find_name(store, &[b"Eq"]),
-            quot: find_name(store, &[b"Quot"]),
-            nested: find_name(store, &[b"_nested"]),
-            out_param: find_name(store, &[b"outParam"]),
-            semi_out_param: find_name(store, &[b"semiOutParam"]),
-            opt_param: find_name(store, &[b"optParam"]),
-            auto_param: find_name(store, &[b"autoParam"]),
-            byte_array: find_name(store, &[b"ByteArray"]),
-            uint8: find_name(store, &[b"UInt8"]),
-            uint8_of_nat: find_name(store, &[b"UInt8", b"ofNat"]),
-            array_mk: find_name(store, &[b"Array", b"mk"]),
-            byte_array_size: find_name(store, &[b"ByteArray", b"size"]),
-            byte_array_get: find_name(store, &[b"ByteArray", b"getAsNat!"]),
-        };
+        nat_ops.extend_from_slice(&known.nat_ops);
         let k2 = crate::k2::K2::new(store, Levels::new(store)?, known, &nat_ops);
         Ok(Checker {
             levels,

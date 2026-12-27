@@ -57,6 +57,12 @@ pub struct Store {
     pub ahead: bool,
     pub rows: usize,
     pub to_close: Vec<u32>,
+    /// Whether every constant that a term names is declared before the declarations that may have
+    /// the term, or in the record right after it, once `freeze` has said so.
+    pub in_order: bool,
+    /// Names that a term had as a constant before the store had a declaration of it, each with
+    /// how many declarations there were.
+    early: Vec<(u32, u32)>,
 }
 
 /// A term's hash, which any thread may fill in: whoever does finds the same.
@@ -173,6 +179,8 @@ impl Store {
             ahead: false,
             rows: 0,
             to_close: Vec::new(),
+            in_order: false,
+            early: Vec::new(),
         }
     }
 
@@ -192,11 +200,19 @@ impl Store {
         if more <= LIMIT && self.text.len() <= LIMIT - more { Ok(()) } else { Err(Fault::TooLarge) }
     }
 
-    /// Ends the building: after it `decl_of` has a place for every name.
+    /// Ends the building: after it `decl_of` has a place for every name, and `in_order` holds.
     pub fn freeze(&mut self) {
         if self.decl_of.len() < self.names.len() {
             self.decl_of.resize(self.names.len(), 0);
         }
+        self.in_order = true;
+        for &(name, next) in &self.early {
+            let of = self.decl_of[name as usize] as usize;
+            if of == 0 || self.decls[of - 1].block != self.decls[next as usize].block {
+                self.in_order = false;
+            }
+        }
+        self.early = Vec::new();
     }
 
     // Names.
@@ -374,8 +390,11 @@ impl Store {
         if self.nodes.len() >= LIMIT {
             return Err(Fault::TooLarge);
         }
-        self.nodes.push(expr::sealed(node));
-        Ok((self.nodes.len() - 1) as u32)
+        let id = self.nodes.len() as u32;
+        let mut node = expr::sealed(node);
+        node.copy = id;
+        self.nodes.push(node);
+        Ok(id)
     }
 
     pub fn bvar(&mut self, index: u64) -> Result<u32, Fault> {
@@ -384,16 +403,19 @@ impl Store {
         }
         let index = index as u32;
         let mask = if index < 32 { 1 << index } else { 0 };
-        self.push(Node { head: expr::head(Kind::BVar, 0, index + 1), a: index, b: 0, c: 0, mask })
+        self.push(Node { head: expr::head(Kind::BVar, 0, index + 1), a: index, b: 0, c: 0, mask, copy: 0 })
     }
 
     pub fn sort(&mut self, level: u32) -> Result<u32, Fault> {
         let bits = if self.level(level)?.has_param { expr::HAS_PARAM } else { 0 };
-        self.push(Node { head: expr::head(Kind::Sort, bits, 0), a: level, b: 0, c: 0, mask: 0 })
+        self.push(Node { head: expr::head(Kind::Sort, bits, 0), a: level, b: 0, c: 0, mask: 0, copy: 0 })
     }
 
     pub fn constant(&mut self, name: u32, levels: &[u32]) -> Result<u32, Fault> {
         self.name(name)?;
+        if name as usize >= self.decl_of.len() || self.decl_of[name as usize] == 0 {
+            self.early.push((name, self.decls.len() as u32));
+        }
         let mut bits = 0;
         let mut at = 0;
         if levels.len() > 0 {
@@ -407,7 +429,7 @@ impl Store {
             self.lists.push(levels.len() as u32);
             self.lists.extend_from_slice(levels);
         }
-        self.push(Node { head: expr::head(Kind::Const, bits, 0), a: name, b: at, c: 0, mask: 0 })
+        self.push(Node { head: expr::head(Kind::Const, bits, 0), a: name, b: at, c: 0, mask: 0, copy: 0 })
     }
 
     pub fn app(&mut self, function: u32, argument: u32) -> Result<u32, Fault> {
@@ -472,20 +494,20 @@ impl Store {
         if small {
             let low = (value & 0xffff_ffff) as u32;
             let high = (value >> 32) as u32;
-            return self.push(Node { head: expr::head(Kind::Nat, 0, 0), a: low, b: high, c: 0, mask: 0 });
+            return self.push(Node { head: expr::head(Kind::Nat, 0, 0), a: low, b: high, c: 0, mask: 0, copy: 0 });
         }
         let kept = &digits[first..];
         self.text_room(kept.len())?;
         let start = self.text.len() as u32;
         self.text.extend_from_slice(kept);
-        self.push(Node { head: expr::head(Kind::BigNat, 0, 0), a: start, b: kept.len() as u32, c: 0, mask: 0 })
+        self.push(Node { head: expr::head(Kind::BigNat, 0, 0), a: start, b: kept.len() as u32, c: 0, mask: 0, copy: 0 })
     }
 
     pub fn string(&mut self, text: &[u8]) -> Result<u32, Fault> {
         self.text_room(text.len())?;
         let start = self.text.len() as u32;
         self.text.extend_from_slice(text);
-        self.push(Node { head: expr::head(Kind::Str, 0, 0), a: start, b: text.len() as u32, c: 0, mask: 0 })
+        self.push(Node { head: expr::head(Kind::Str, 0, 0), a: start, b: text.len() as u32, c: 0, mask: 0, copy: 0 })
     }
 
     /// A byte array literal, from two lowercase hexadecimal digits a byte.
@@ -506,7 +528,7 @@ impl Store {
             self.text.push(high * 16 + low);
             k += 2;
         }
-        self.push(Node { head: expr::head(Kind::Bytes, 0, 0), a: start, b: (hex.len() / 2) as u32, c: 0, mask: 0 })
+        self.push(Node { head: expr::head(Kind::Bytes, 0, 0), a: start, b: (hex.len() / 2) as u32, c: 0, mask: 0, copy: 0 })
     }
 
     /// Metadata around a term.
