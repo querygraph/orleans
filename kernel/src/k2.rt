@@ -21,7 +21,7 @@
 //! as it is unless it has rule K, and so does one whose type has no large elimination.
 
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
-use crate::heap::{larger, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, NO, OK, OP_SHIFT, PROOF};
+use crate::heap::{larger, Down, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
@@ -499,11 +499,14 @@ impl K2 {
     }
 
     /// The type of a value, without checks.
+    #[inline(always)]
     fn type_of(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let ty = self.heap.vals[v as usize].ty;
+        if ty != 0 { Ok(ty) } else { self.new_type(s, env, v, depth) }
+    }
+
+    fn new_type(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
         let val = self.heap.look(v);
-        if val.ty != 0 {
-            return Ok(val.ty);
-        }
         self.counts[TYPE] += 1;
         self.step(depth)?;
         let tag = val.tag();
@@ -678,7 +681,16 @@ impl K2 {
     // Checking.
 
     /// The type of a value, with every part of it checked as Lean's `infer_type_core` does.
+    #[inline(always)]
     fn check(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = &self.heap.vals[v as usize];
+        if val.bits & OK != 0 && val.ty != 0 {
+            return Ok(val.ty);
+        }
+        self.check_new(s, env, v, depth)
+    }
+
+    fn check_new(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
         let val = self.heap.look(v);
         if val.bits & OK != 0 {
             return self.type_of(s, env, v, depth);
@@ -777,27 +789,26 @@ impl K2 {
                 val = self.heap.look(val.a);
             }
             let want = if of_function { LAM } else { PI };
-            let mut frame = self.heap.open_at(s, val, run, i)?;
-            let mut term = val.a;
-            while i < run.n && kind_of(s, term) == want {
-                let t = s.nodes[term as usize];
-                let x = self.heap.args[(run.at + i) as usize];
+            let mut at = Down { frame: self.heap.open_at(s, val, run, i)?, term: val.a, i };
+            loop {
+                self.heap.fitting(&mut at, want, run)?;
+                if at.i == run.n || kind_of(s, at.term) != want {
+                    break;
+                }
+                let x = self.heap.args[(run.at + at.i) as usize];
                 let xv = self.heap.look(x);
-                let mut found = 0;
-                if xv.bits & OK != 0 && xv.ty != 0 {
-                    found = xv.ty;
-                } else if xv.tag() != T_LAM && xv.tag() != T_LET && !self.is_eager(s, x) {
-                    found = self.check(s, env, x, depth + 1)?;
+                let eager = self.is_eager(s, x);
+                if (xv.bits & OK == 0 || xv.ty == 0) && xv.tag() != T_LAM && xv.tag() != T_LET && !eager {
+                    self.check(s, env, x, depth + 1)?;
+                    let now = self.heap.look(x);
+                    if now.bits & OK != 0 && now.ty != 0 {
+                        // It fits now, as nearly always, or comes here once more.
+                        continue;
+                    }
                 }
-                if found != 0 && self.heap.eval_in(s, env, &frame, t.a)? == found {
-                    // Its type is the domain, as nearly always.
-                    self.heap.bind(&mut frame, x);
-                    term = t.b;
-                    i += 1;
-                    continue;
-                }
-                let dom = self.heap.eval_in(s, env, &frame, t.a)?;
-                if self.is_eager(s, x) {
+                let t = s.nodes[at.term as usize];
+                let dom = self.heap.eval_in(s, env, &at.frame, t.a)?;
+                if eager {
                     // `eagerReduce _ _`: while its type is compared, numbers are computed in
                     // terms with free variables too.
                     let found = self.check(s, env, x, depth + 1)?;
@@ -811,12 +822,13 @@ impl K2 {
                 } else {
                     self.check_against(s, env, x, dom, depth + 1)?;
                 }
-                self.heap.bind(&mut frame, x);
-                term = t.b;
-                i += 1;
+                self.heap.bind(&mut at.frame, x);
+                at.term = t.b;
+                at.i += 1;
             }
-            ty = self.heap.eval_in(s, env, &frame, term)?;
-            self.heap.close(frame);
+            i = at.i;
+            ty = self.heap.eval_in(s, env, &at.frame, at.term)?;
+            self.heap.close(at.frame);
             if of_function {
                 ty = self.type_of(s, env, ty, depth + 1)?;
             }
@@ -1062,7 +1074,7 @@ impl K2 {
     /// the constructor's application as it stands: the field's value, or 0 for any other shape.
     fn field_of_body(&mut self, s: &Store, env: &Env, val: Value, i: u32, name: u32, depth: u32) -> Result<u32, Stop> {
         let hv = self.heap.look(val.a);
-        if hv.tag() != T_CONST || hv.core & CLASS != C_DEF || hv.core >> OP_SHIFT != 0 {
+        if hv.tag() != T_CONST || hv.core & MAKES == 0 || hv.core >> OP_SHIFT != 0 {
             return Ok(0);
         }
         let mut term = s.decls[hv.a as usize].value;
@@ -1129,6 +1141,9 @@ impl K2 {
     /// What a projection function's application unfolds to if its structure is a constructor's
     /// application: the field, at the arguments that are left over. Otherwise 0.
     fn projected(&mut self, s: &Store, env: &Env, hv: Value, run: Run, depth: u32) -> Result<u32, Stop> {
+        if hv.core & FIELD == 0 {
+            return Ok(0);
+        }
         let mut term = s.decls[hv.a as usize].value;
         let mut n = 0;
         while n < run.n && kind_of(s, term) == LAM {
@@ -1136,7 +1151,8 @@ impl K2 {
             n += 1;
         }
         let t = s.nodes[term as usize];
-        if n == 0 || t.head & 15 != PROJ || kind_of(s, t.c) != BVAR || s.nodes[t.c as usize].a != 0 {
+        if t.head & 15 != PROJ {
+            // Too few arguments.
             return Ok(0);
         }
         let of = self.heap.args[(run.at + n - 1) as usize];
@@ -1554,10 +1570,12 @@ impl K2 {
     // Comparing.
 
     /// Whether two values are equal by the rules K2 has. `false` is "not found equal".
+    #[inline(always)]
     fn same(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
-        if a == b {
-            return Ok(true);
-        }
+        if a == b { Ok(true) } else { self.same_pair(s, env, a, b, depth) }
+    }
+
+    fn same_pair(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
         let pair = if a < b { key(a, b) } else { key(b, a) };
         if let Some(r) = self.pairs.get(pair) {
             if r == 1 || !self.eager {
