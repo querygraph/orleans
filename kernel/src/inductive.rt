@@ -24,6 +24,9 @@ use orleans_term::{Decl, DeclKind, Store};
 const NO_DECL: usize = 0xffff_ffff_ffff;
 /// How deep a term may be for a walk here.
 const DEPTH: u32 = 20_000;
+/// How many steps an auxiliary type of a nested block costs (`Checker::spend`): a block that makes
+/// 256 waits until all before it is settled.
+const NESTED: u64 = 1 << 10;
 
 /// `rec_info`.
 #[derive(Drop)]
@@ -665,6 +668,8 @@ impl Checker {
                 // Lean goes on with what it has, and what that does isn't followed here.
                 return Err(Stop::Given);
             }
+            // Over a type that is itself wrong, auxiliary types may need others without end.
+            self.spend(env, NESTED)?;
             let j = self.terms.constant(s, &self.levels, j_name, &i_levels)?;
             let jas = self.mk_app(s, j, &args[0..i_nparams])?;
             let at = b.types.len();

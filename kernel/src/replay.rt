@@ -1389,12 +1389,14 @@ const CHUNK: usize = 1;
 const RUN: usize = 1024;
 /// About how many of the largest records go first (LeanOx's number).
 const HEAVY: usize = 512;
-/// How many definitions K0 unfolds for a record before it leaves it for later.
+/// How many steps K0 takes for a record, of those that `Checker::spend` counts, before it leaves
+/// it for later.
 ///
-/// The records aren't checked in the replay's order. So one may be at hand while one before it, whose
-/// definition isn't sound, waits for its turn, and unfolding that need not end. A record left so
-/// is checked once more when all others are done, those left in the replay's order: by then
-/// either one before it has failed, and nobody asks, or it takes as long as it takes Lean.
+/// The records aren't checked in the replay's order. So one may be at hand while one before it, a
+/// definition or a type that isn't sound, waits for its turn, and to reduce by that need not end,
+/// nor need the translation of a type nested in it (the Arena's `nested-in-nonuniform`). A record
+/// left so is checked once more when all others are done, those left in the replay's order: by
+/// then either one before it has failed, and nobody asks, or it takes as long as it takes Lean.
 const PATIENCE: u64 = 1 << 18;
 
 /// The places that a pass over the plan checks: the first `heavy` one at a time.
@@ -1493,7 +1495,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
             found.checked += 1;
             let started = Instant::now();
             checker.missing = false;
-            checker.unfoldings = 0;
+            checker.spent = 0;
             let checked = if plan.broken[place] != 0 {
                 Err(Stop::Reject(reject::IND_MISMATCH))
             } else if plan.v438 && store.decls[d].kind == DeclKind::Induct {
@@ -1504,7 +1506,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
                 let (from, to) = unit(store, d);
                 checker.check_block(store, &plan.env, from, to)
             };
-            if checked != Ok(()) && checker.unfoldings >= checker.patience {
+            if checked != Ok(()) && checker.spent >= checker.patience {
                 later.push(place as u32);
                 continue;
             }

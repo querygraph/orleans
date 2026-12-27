@@ -717,8 +717,9 @@ pub struct Checker {
     /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
-    /// How many definitions K0 unfolded for this declaration, and how many it may.
-    pub unfoldings: u64,
+    /// How many steps K0 took for this declaration of those that `spend` counts, and how many it
+    /// may.
+    pub spent: u64,
     pub patience: u64,
 }
 
@@ -850,7 +851,7 @@ impl Checker {
             v438: false,
             nat_max: NAT_MAX_SIZE,
             missing: false,
-            unfoldings: 0,
+            spent: 0,
             patience: u64::MAX,
         })
     }
@@ -1779,7 +1780,11 @@ impl Checker {
             return Ok(None);
         }
         let at = self.word(s, more + 2) as usize + idx as usize;
-        Ok(if at < args.len() { Some(args[at]) } else { None })
+        if at >= args.len() {
+            return Ok(None);
+        }
+        self.spend(env, 1)?;
+        Ok(Some(args[at]))
     }
 
     /// `reduce_proj`.
@@ -1812,6 +1817,7 @@ impl Checker {
         if mk_fn.kind != CONST || mk_fn.a != self.known.quot_mk || mk_args.len() != 3 {
             return Ok(None);
         }
+        self.spend(env, 1)?;
         let r = self.terms.app(s, &self.levels, args[3], mk_args[0])?;
         Ok(Some(self.mk_app(s, r, &args[mk_pos + 1..])?))
     }
@@ -1981,6 +1987,7 @@ impl Checker {
         if self.terms.levels_of(s, rec_fn.b).len() != self.param_count(s, d) {
             return Ok(None);
         }
+        self.spend(env, 1)?;
         let at = decl.params as usize;
         let n = self.word(s, at) as usize;
         let mut values: Vec<u32> = Vec::new();
@@ -2193,6 +2200,20 @@ impl Checker {
         None
     }
 
+    /// Pays for `steps` of what need not end while a record before this one is wrong and not yet
+    /// rejected: unfolding a definition, applying a recursor's rule or `Quot.lift`, taking a field
+    /// of a constructor, translating a nested type. In Lean's order there is no such record.
+    ///
+    /// `Later` once this thread's patience is at an end, or if what the record gives says nothing
+    /// any more.
+    pub fn spend(&mut self, env: &Env, steps: u64) -> Result<(), Stop> {
+        if self.spent >= self.patience || env.is_moot(self.limit) {
+            return Err(Stop::Later);
+        }
+        self.spent += steps;
+        Ok(())
+    }
+
     /// `unfold_definition_core`.
     pub fn unfold_definition_core(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
         let t = self.look(s, e);
@@ -2200,10 +2221,7 @@ impl Checker {
             return Ok(None);
         }
         let Some(d) = self.is_delta(s, env, e) else { return Ok(None) };
-        if self.unfoldings >= self.patience || env.is_moot(self.limit) {
-            return Err(Stop::Later);
-        }
-        self.unfoldings += 1;
+        self.spend(env, 1)?;
         if self.terms.levels_of(s, t.b).len() > 0 {
             if let Some(r) = self.map_find(s, UNFOLD, e)? {
                 return Ok(Some(r));
