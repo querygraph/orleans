@@ -26,7 +26,7 @@ python3 "$root/tools/profile/orleans.py" "$work/compiler/counts.rt" "$work/orlea
 
 docker exec "$box" sh -c 'rm -rf /work/profile && mkdir /work/profile'
 COPYFILE_DISABLE=1 tar cf - -C "$work" compiler orleans | docker exec -i "$box" tar xf - -C /work/profile 2>/dev/null
-docker exec "$box" bash -ec '
+docker exec "$box" nice -n 10 bash -ec '
     export RATTLE=/work/tc/rattle RATTLE_LIBRARY=/work/tc/source/rattle/library
     cd /work/profile/compiler
     mapfile -t crates < crates.args
