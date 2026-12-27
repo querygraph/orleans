@@ -119,7 +119,9 @@ That is a remarkably uncomfortable place to stop a review. You have just made an
 
 Astra tried keeping a requested type only when it had no free local variable. Opus put the restriction in both places that could save such a type and wrote a test that inspected the records left over from checking a declaration. The test failed on the old program. In `cdbd67e` it passed.
 
-On one worker Mathlib went from 162.53 to 163.64 billion instructions. A little under seven tenths of one percent. We were willing to pay.
+We asked all 41 questions again. The answers were exactly the same. K0 agreed with Lean on all 41. With K2 going first we still took the four proofs about large powers. The repair had changed what we could find in the checker's memory after it gave us an answer. To see it work we needed the test that looked there.
+
+On one worker Mathlib went from 162.53 to 163.64 billion instructions. A little under seven tenths of one percent. We were willing to pay. Later that afternoon Opus opened [Arena pull request 627](https://github.com/leanprover/lean-kernel-arena/pull/627) with that build. The 8.35 seconds belong to the entry built at `6957560`.
 
 There are limits to what even this excellent test says. It checks the highest variable mentioned. Two sets of variables can have the same highest member and differ in every other one. And an equality saved **between** two values has more to account for than the type saved beside one of them. If we follow a chain of equalities through a value with a variable from a scope long gone, we still owe an argument that the chain is legitimate.
 

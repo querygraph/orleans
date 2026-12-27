@@ -1,0 +1,19 @@
+vox 0.8.0
+original exit 0
+AnTT kernels new and proved checked 2 claims without axioms.
+abbrev pub Goal_full : Type 1
+Goal_full = (A₀ : Type 0) → (p₀ : (List (Option A₀))) → full {A₀ = A₀} p₀ ≡ true
+proof_full "vox.Code.Goal_full"
+law_compact (A : Type 0) → (xs : "std.List.Defs.List" {0} ("std.Option.Option" {0} A)) → "std.Path.◌≡◌" {0} ("std.List.Defs.List" {0} A) ("vox.Code.contents" A ("vox.Code.compact" A xs)) ("vox.Code.contents" A xs)
+empty exit 0
+AnTT kernels new and proved checked 1 claim without axioms.
+abbrev pub Goal_full : Type 1
+Goal_full = (A₀ : Type 0) → (p₀ : (List (Option A₀))) → full {A₀ = A₀} p₀ ≡ true
+proof_full "vox.Code.Goal_full"
+preserve exit 1
+pack.antt:15:5: V302 AnTT could not discharge this obligation.
+TypeMismatch: in `law_compact`: computed as far as they go, the two types are `Path (List A) [] (x ∷ contents xs)` (expected) and `Path (List A) (x ∷ []) (x ∷ contents xs)`
+  (found)
+  expected type `contents (compact (some x ∷ xs)) ≡ contents (some x ∷ xs)`, but this has type `x ∷ contents (compact xs) ≡ x ∷ contents xs`
+  `contents xs` computes no further: `contents` matches on `xs`
+This proof is incomplete. Check the obligation and the proposed proof.

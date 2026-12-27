@@ -1575,7 +1575,12 @@ nine of them for inductive types. No single place is left that could give 5%.
 sixteen chapters and [notes on the experiments](book/chapters/17-notes-and-experiments.md).
 The Arena result in it is for `6957560` at 18:50:19 UTC, second by elapsed time
 and sixth by instructions. Proof work on two private candidates for `orleans_nat`
-is kept separate from the public release. Opus was asked to review the complete draft.
+is kept separate from the public release. Opus took the first manuscript for review.
+The [laboratory](book/lab/README.md) rebuilds the four historical checkers and
+reconstructs 41 review files. All sixteen earlier answers and all 123 answers on
+the scope and limit files matched in a fresh x86-64 Linux guest. The three
+arithmetic packages repacked to the original digests. With the Arena recipe
+all three gave the same program. The offline reader has five experiments.
 [Build instructions](FIRSTPAIR.md). No public release of the book.
 
 ### Next

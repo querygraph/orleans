@@ -4,6 +4,8 @@ This is an account of December 25–27, 2026. In the story the two desks keep Ca
 
 The book comes with a small laboratory. Paths in these notes start in the [Orleans repository](https://github.com/querygraph/orleans) at the book revision on the title page. The short names of other revisions below refer to Orleans unless a different repository is named. A full history is useful here. One of the programs we most want you to be able to run has long since been repaired.
 
+Start with `book/lab/README.md`. The command `python3 -IB book/tools/check.py` recalculates the tables and tries some deliberately spoiled records. It works without contacting any of the services in this book. For a shorter visit, open the offline laboratory built by `book/tools/reader.py`. You can use it to change the order of finish, break a proof, try the arithmetic, ask about the age of a proof and put people on a ferry.
+
 ## Sort the leaderboard
 
 The [Lean Kernel Arena](https://arena.lean-lang.org/) changes as new results come in. We saved the numbers for this book in `book/sources/arena-20261227.tsv`. The date of generation was December 27 at 18:50:19 UTC, the [Arena revision was 0f1680bc](https://github.com/leanprover/lean-kernel-arena/tree/0f1680bcad10a23170495b412e58374c0470fdc4). See the [definition of the Mathlib input](https://github.com/leanprover/lean-kernel-arena/blob/0f1680bcad10a23170495b412e58374c0470fdc4/tests/mathlib.yaml) and [our fourth entry](https://github.com/leanprover/lean-kernel-arena/pull/616).
@@ -42,6 +44,8 @@ The second command needs the historical commits, and the build scripts may fetch
 
 The running notebook is `GOALS.md`. The [design after the first four entries](https://github.com/querygraph/orleans/blob/2bdc534/DESIGN.md) has the two evaluators, the numbered claims and the plan for lending out part of the store. For the scope repair look for `cdbd67e`. The limitations on arithmetic are in section 17.8. Read `UPSTREAM.md` for what we first thought was a compiler error.
 
+To recover the 41 files from the review, run `python3 -IB book/tools/scope.py` with the name of a new directory. The script checks the bytes of each file against the digest beside its answers in `book/sources/closures.tsv`. Look for the four rows where the last two columns differ from Lean. Try to explain why `bad_eta` is missing from those four.
+
 The three `ASTRA-REVIEW` files catch the design as it changed. We have kept the measurements of the experiment with the application word in `book/sources/ordeal.tsv`, including the column indicating a concurrent build. The time charged to a run in this table belongs to Morrobay. Please leave it there.
 
 For the alternative designs start with [Lean's own kernel](https://github.com/leanprover/lean4/tree/v4.38.0-rc2/src/kernel), [slean](https://github.com/vjeux/slean), [Gruszka](https://github.com/jasisz/gruszka), [lojok](https://github.com/pmatos/lojok) and [AITP](https://github.com/wogikaze/AITP). The program that finished a twentieth of a second before us was [PluPlu](https://github.com/firstpair/pluplu). The source at the head of any of these projects may differ considerably from an Arena entry. The Arena's checker definition at the dated revision is the place to look for the particular program.
@@ -54,7 +58,7 @@ The three program digests are in `book/sources/programs.sha256`. The build recip
 
 The starting point for the registry experiment was [Continuous Proving](https://firstpair.org/books/continuous-proving/), edition `1.1.1-a09b15d9`, especially *The registry remembers* and *The design ahead*. Read [The Rat Guide](https://firstpair.org/books/rat/) and the sources of [Rat](https://github.com/querygraph/rat) and [the Den](https://github.com/querygraph/den) alongside it. The [package index](https://den.rattle.fast/index/orleans_nat.json) and [history](https://den.rattle.fast/assets/proofs.json) are live. The account here begins with signed list 34. The examples of a new-style proof record, replay and reconciliation are development experiments.
 
-For the ferry compare [the two implementations](https://github.com/firstpair/brattle/tree/356f2ab2db1cccfebadd8855115e85b9bbce4c04/examples). For the Rust report see [Rox](https://github.com/querygraph/rox). The OCaml statements and both companion proofs belong to [the Vox example](https://github.com/querygraph/vox/tree/73ff4f3/examples/data).
+For the ferry compare [the two implementations](https://github.com/firstpair/brattle/tree/356f2ab2db1cccfebadd8855115e85b9bbce4c04/examples). For the Rust report see [Rox](https://github.com/querygraph/rox). The OCaml statements and both companion proofs belong to [the Vox example](https://github.com/querygraph/vox/tree/73ff4f3/examples/data). The small experiment in `book/tools/vox.py` uses this version and separate copies to show the two claims coming apart.
 
 ## Who did what
 

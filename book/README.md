@@ -6,4 +6,6 @@ Lean 4 implemented in Rattle · Alexy Khrabrov · First Pair Press
 
 The dated account ends on 27 December 2026. The measured program is `6957560`. Later experiments don't contribute to its Arena time. The laboratory candidates of `orleans_nat` 0.1.1 are separate from the published version 0.1.0.
 
+Open the [laboratory](lab/README.md) to check the figures, replay old verdicts and prepare the three libraries. For an offline tour, run `python3 -IB book/tools/reader.py` at the root of this checkout and open `book/build/orleans-lab.html` in a browser.
+
 See [FIRSTPAIR.md](../FIRSTPAIR.md) for the First Pair build. The edition number applies to the book alone.

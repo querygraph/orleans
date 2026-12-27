@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Orleans · A reader’s laboratory</title>
+<style>
+:root {
+  --sea:#062d49; --ink:#193746; --muted:#465e68; --teal:#06636a; --dark:#004c50;
+  --sun:#ffbb4a; --rust:#943c0b; --line:#bfcece; --paper:#fffcf5; --mist:#e4f0ee;
+  font:17px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--ink); background:var(--paper);
+}
+* { box-sizing:border-box }
+body, h1, h2, h3, p, ul, dl, dd, figure {margin:0}
+h1,h2,h3 {line-height:1.04; color:var(--sea); font-family:Georgia,"Iowan Old Style",serif; letter-spacing:-.03em; font-weight:normal}
+h1 {font-size:clamp(3.6rem,7.25vw,5.5rem); color:white}
+h2 {font-size:clamp(2.05rem,4.5vw,3rem); margin:.38em 0}
+h3 {font-size:1.55rem; margin:1.2em 0 .55em}
+p {max-width:70ch;margin-top:.78em}
+a {color:var(--teal); text-decoration-thickness:.08em; text-underline-offset:.15em}
+button, input, select {font:inherit; accent-color:var(--teal)}
+button,select,input[type=text] {cursor:pointer; border:1px solid var(--line);background:#fff;color:var(--sea); border-radius:6px;padding:.53em .8em;min-height:44px;max-width:100%}
+input[type=text] {font-family:monospace;cursor:text;min-width:0;width:100%;font-size:1rem}
+button,select {font-size:.92rem; font-weight:600}
+button[aria-pressed=true] {background:var(--teal);color:white;border-color:var(--teal)}
+button:hover,select:hover {box-shadow:inset 0 0 0 2px var(--teal)}
+:focus-visible {outline:3px solid #cf6908; outline-offset:3px}
+header {background:var(--sea);color:white;border-top:4px solid var(--sun)}
+header .spread {display:flex;align-items:center;max-width:1240px;margin:auto;justify-content:space-between}
+header img {display:block; width:59%;height:auto}
+.title {padding:1.65em 2.2em}
+.title .over {color:var(--sun);margin-bottom:.6rem}
+.title p {color:#d8e8ec; font:italic 1.23em Georgia,serif; margin:.3em 0}
+.over {display:block;font-weight:750;font-size:.74rem;letter-spacing:.12em;line-height:1.35;text-transform:uppercase;color:var(--teal)}
+nav {background:white;border-bottom:1px solid var(--line)}
+nav div,main,footer {width:min(1080px,91%);margin-inline:auto}
+nav div {display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 .6em}
+nav a {color:var(--sea);font-size:.93rem; font-weight:650; text-decoration:none; padding:1em .25em .77em;border-bottom:4px solid transparent;text-align:center}
+nav a .number {font-variant-numeric:tabular-nums;font-size:.78em;color:var(--teal);margin-right:.36em}
+nav a[aria-current],nav a:hover {border-color:var(--rust);color:var(--rust)}
+nav a[aria-current] .number {color:var(--rust)}
+main {padding:2.3em 0 3.7em}
+footer {font-size:.8em; color:var(--muted);border-top:1px solid var(--line);padding:1.4em 0 2.4em;display:flex;flex-wrap:wrap;gap:.45em 1em;justify-content:space-between}
+.columns {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:2.25em;align-items:start}
+.lede {font:1.21rem/1.48 Georgia,serif;max-width:57ch}
+fieldset {padding:0;margin:1.65em 0 .8em;border:0; min-width:0}
+legend, label.label {display:block;padding:0;font-size:.87rem;font-weight:680;color:var(--sea);margin:0 0 .55em}
+label input {width:1.13rem;height:1.13rem;vertical-align:-.16rem;margin:0 .5rem 0 0}
+label,summary {cursor:pointer}
+.controls {display:flex;flex-wrap:wrap;gap:.41em}
+.controls.small button {font-size:.83rem}
+.panel {background:#fff;border-top:4px solid var(--sea);padding:1.25rem 1.35rem 1.45rem; box-shadow:0 1px 0 var(--line);min-width:0}
+.panel h3 {margin-top:.25em}
+.detail,.note {font-size:.9rem;color:var(--muted)}
+.note {padding-top:.85em;margin-top:1.5em;border-top:1px solid var(--line)}
+.callout {border-left:4px solid var(--teal);padding:.78em 1em;background:var(--mist);margin-top:1.1em;color:var(--dark)}
+.warning {border-color:var(--rust);color:#763407;background:#fff2e2}
+.callout p:first-child {margin-top:0}
+aside {padding-top:.9em}
+summary {color:var(--teal);font-weight:660;font-size:.91rem}
+details {margin-top:1.25em}
+table {font-size:.89rem;width:100%; border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th {padding:.58em .4em; border-bottom:1px solid #d4e0df;vertical-align:top;text-align:left}
+th {font-weight:670;color:var(--sea)}
+th:last-child,td:last-child {text-align:right}
+thead th {font-size:.92em;color:var(--muted)}
+tr.highlight {background:var(--sea);color:white}
+tr.highlight th {color:var(--sun)}
+td.here {font-weight:730;color:var(--teal)}
+.highlight td.here {color:white}
+td small {display:block;font-size:.82em}
+tr:not(.highlight) td small {color:var(--muted)}
+table .numeric {text-align:right;white-space:nowrap}
+input[type=range] {min-height:2.25rem;width:100%;margin:0}
+.outcome {font-size:1.2em;color:var(--teal);margin-top:.5em;font-weight:680}
+.big {font:3.3rem/1 Georgia,serif;display:block;margin:.6em 0 .13em;color:var(--sea);font-variant-numeric:tabular-nums}
+.mini {font-size:.82rem;color:var(--muted)}
+code, pre, .mono {font: .94em/1.5 "SFMono-Regular",Menlo,monospace;overflow-wrap:anywhere}
+pre {padding:1.1em 1.2em;white-space:pre-wrap;margin:1.1em 0;background:var(--sea);color:white;line-height:1.65}
+mark {background:var(--sun);color:var(--sea);padding:.15em .18em;font-weight:700}
+.question {font:2.1rem Georgia,serif;color:var(--sea);margin:.55em 0}
+dl {padding-top:.25em}
+dt {margin:.8em 0 .22em;color:var(--muted);font-size:.84rem}
+dd {font-weight:640;overflow-wrap:anywhere}
+.digits,.queue {display:flex;align-items:center;gap:.44rem;flex-wrap:wrap;min-height:2.6rem}
+.digits span,.queue span {color:white;background:var(--teal);padding:.56em .65em;border-radius:3px;font:normal .94rem/1.3 Menlo,monospace}
+.digits span.extra,.queue span.pending {background:#dae5e7;color:var(--sea);border:1px dashed var(--teal)}
+.queue {margin:.9em 0}
+.queue span {font-size:1.38rem; min-width:2.4em;text-align:center}
+.queue span.skipped {border-color:var(--rust);color:var(--rust);background:#fff2e2}
+.skip {position:fixed;left:-100vw;top:0;padding:1rem;background:white;z-index:2}
+.skip:focus {left:0}
+[hidden] {display:none!important}
+nav a .short { display:none }
+@media(max-width:840px) {
+  .columns {grid-template-columns:1fr;gap:1.7em}
+  .title {padding:1.25em}
+  .title p {font-size:1rem}
+  nav div {gap:0 .5em}
+  nav a {font-size:.86em}
+  .panel {padding:1.05em}
+  :root {font-size:16px}
+  main {padding-top:1.7em}
+}
+@media(max-width:650px) {
+  header .spread {flex-direction:column-reverse}
+  header img {width:100%}
+  .title {display:flex;width:91%;padding:.9rem 0 1rem;align-items:baseline;justify-content:space-between;gap:.8em}
+  h1 {font-size:2.45rem}
+  .title .over {display:none}
+  .title p {font-size:.97rem;text-align:right}
+  nav div {width:94%;gap:0 .25em;justify-content:center}
+  nav a {padding:.7em .3em .42em;font-size:.86rem}
+  nav a .number {display:none}
+  #conversion h3 {font-size:clamp(1.09rem,6.4vw,1.55rem);overflow-wrap:anywhere}
+  .panel {padding:1rem .7rem}
+  table {font-size:.81rem}
+  td,th {padding:.48rem .23rem}
+  td:nth-child(2),th:nth-child(2) {overflow-wrap:anywhere}
+  .lede {font-size:1.12rem}
+  .controls {gap:.38rem}
+  .digits span {font-size:.79rem;padding:.58em .43em}
+  main {padding-top:1.5em}
+}
+@media(max-width:445px) {
+  nav div {justify-content:space-between;gap:0}
+  nav a {padding:.8em .28em .56em;min-height:44px;display:inline-grid;place-items:center}
+  nav a .short {display:inline}
+  nav a .full {display:none}
+}
+@media print {header,nav,footer,.controls {display:none} section[hidden]{display:block!important} section{break-before:page} .columns{display:block}}
+</style>
+</head>
+<body>
+<a class="skip" href="#experiments">Skip to the experiment</a>
+<header>
+  <div class="spread">
+    <div class="title"><span class="over">First Pair Press</span><h1>Orleans</h1><p>A reader’s laboratory</p></div>
+    <img src="data:image/png;base64,@@ART@@" alt="A pelican crosses the sun above the riverfront in New Orleans.">
+  </div>
+</header>
+<nav aria-label="Experiments"><div>
+  <a href="#race"><span class="number">01</span><span class="full">The race</span><span class="short">Race</span></a>
+  <a href="#digit"><span class="number">02</span><span class="full">One digit</span><span class="short">Digit</span></a>
+  <a href="#word"><span class="number">03</span><span class="full">Two limbs</span><span class="short">Limbs</span></a>
+  <a href="#record"><span class="number">04</span><span class="full">Two dates</span><span class="short">Dates</span></a>
+  <a href="#ferry"><span class="number">05</span><span class="full">The ferry</span><span class="short">Ferry</span></a>
+</div></nav>
+<main id="experiments" tabindex="-1">
+  <noscript>This offline companion uses JavaScript. The printed experiments are in the book’s notes.</noscript>
+  <section id="race" class="columns" aria-labelledby="race-heading">
+    <div>
+      <span class="over">Chapter 1 · Mathlib</span>
+      <h2 id="race-heading">Where did we finish?</h2>
+      <p class="lede">We wanted to know how long we had to wait. The Arena counted instructions, too. Try putting the same runs in both orders.</p>
+      <fieldset><legend>Sort the Mathlib finishers by</legend>
+        <div class="controls" id="metric">
+          <button data-v="wall" aria-pressed="true">Elapsed time</button>
+          <button data-v="instructions" aria-pressed="false">Instructions</button>
+        </div>
+      </fieldset>
+      <label class="detail"><input type="checkbox" id="correct">Exclude checkers that gave a wrong answer on a required file</label>
+      <div aria-live="polite" id="rank"></div>
+      <p class="note">Table generated on 27 December 2026 at 18:50:19 UTC. One run per checker. A 0.05 second gap tells us little about the likely order of the next three runs.</p>
+    </div>
+    <div class="panel">
+      <span class="over">Lean Kernel Arena · 38 entries</span>
+      <h3>Mathlib finishers</h3>
+      <table aria-label="Mathlib results">
+        <thead><tr><th scope="col">Place</th><th scope="col">Checker</th><th class="numeric" scope="col">Time</th><th class="numeric" scope="col">Work</th></tr></thead>
+        <tbody id="places"></tbody>
+      </table>
+      <p class="mini">Work is in billions (G) or trillions (T) of instructions. A dagger (†) marks a wrong answer on at least one required small file. A declined file is counted separately.</p>
+      <p><button id="more" aria-expanded="false" aria-controls="places">Show all</button></p>
+      <details><summary>Who else entered?</summary><p id="others" class="detail"></p></details>
+    </div>
+  </section>
+  <section id="digit" hidden class="columns" aria-labelledby="digit-heading">
+    <div>
+      <span class="over">Chapters 2 and 4 · Proof checking</span>
+      <h2 id="digit-heading">One digit</h2>
+      <p class="lede">We have a proof <i>p</i> of <i>P a</i>. Two different things, <i>a</i> and <i>b</i>, have the same type. Which conclusion will this proof justify?</p>
+      <fieldset><legend>Use the same proof at</legend><div class="controls" id="goal">
+        <button data-v="a" aria-pressed="true">P a</button><button data-v="b" aria-pressed="false">P b</button>
+      </div></fieldset>
+      <div id="ask" aria-live="polite"></div>
+      <details><summary>Read all 25 lines</summary><pre id="whole"></pre></details>
+      <p><a id="download" download>Save the export</a></p>
+    </div>
+    <div class="panel">
+      <span class="over">Four historical programs</span>
+      <h3>Which one had the bug?</h3>
+      <p class="detail">The second pair of files tests the induction hypothesis of a recursive definition. Compare the last two columns. A correct checker accepts the valid proof and rejects the false one.</p>
+      <table aria-label="Recorded checker verdicts">
+        <thead><tr><th>Build</th><th id="chosen">P a</th><th>Valid</th><th>False</th></tr></thead>
+        <tbody id="decisions"></tbody>
+      </table>
+      <p class="callout">All four programs agree on the little pair. Only one of them accepts the proof of False. How much could a test suite containing just those two files tell us?</p>
+      <p class="note">Each answer comes from the recorded Linux runs. The browser reads the transcript. It does no proof checking.</p>
+    </div>
+  </section>
+  <section id="word" hidden class="columns" aria-labelledby="word-heading">
+    <div>
+      <span class="over">Chapters 10–12 · Rattle</span>
+      <h2 id="word-heading">A zero at the far end</h2>
+      <p class="lede">A machine word fits in two 32-bit digits. What happens if a customer adds a third?</p>
+      <fieldset><legend>Start with an unsigned 64-bit integer</legend>
+        <input type="text" id="integer" value="4294967296" inputmode="numeric" maxlength="24" aria-label="Unsigned decimal integer">
+        <p class="controls small" id="presets">
+          <button data-v="0">0</button><button data-v="4294967295">2³² − 1</button><button data-v="4294967296">2³²</button><button data-v="18446744073709551615">2⁶⁴ − 1</button>
+        </p>
+      </fieldset>
+      <fieldset><legend>Append one more digit before trimming</legend>
+        <div class="controls" id="pad"><button data-v="0" aria-pressed="true">Append 0</button><button data-v="1" aria-pressed="false">Append 1</button></div>
+      </fieldset>
+      <p class="note">This model uses exact integer arithmetic in the browser. The Rattle experiment ran both callers on 2³². The independent proof asks about every word when the extra digit is zero.</p>
+    </div>
+    <div class="panel">
+      <span class="over">Low digit first</span>
+      <div id="conversion" aria-live="polite"></div>
+    </div>
+  </section>
+  <section id="record" hidden class="columns" aria-labelledby="record-heading">
+    <div>
+      <span class="over">Chapters 13 and 14 · Rat and the Den</span>
+      <h2 id="record-heading">Which proof came back?</h2>
+      <p class="lede">Two private candidates called themselves 0.1.1. Try serving the right version from the wrong shelf.</p>
+      <fieldset><legend>Archive selected by the customer</legend>
+        <div class="controls" id="candidate"><button data-v="1" aria-pressed="false">Length</button><button data-v="2" aria-pressed="true">Digits</button></div>
+      </fieldset>
+      <fieldset><legend>Private copy of the Den</legend>
+        <div class="controls" id="shelf"><button data-v="1" aria-pressed="false">Length</button><button data-v="2" aria-pressed="true">Digits</button></div>
+      </fieldset>
+      <label class="label" for="threshold">Require a recheck at or after <output id="asof"></output> UTC</label>
+      <input type="range" min="-30" max="2" step="1" value="0" id="threshold">
+      <div class="controls small"><button id="latest">Last check</button><button id="later">One second later</button></div>
+      <p class="note">These are observations on private copies dated 27 December 2026. The public release studied here was 0.1.0. This exercise checks a date and two identities against saved records. It cannot verify a live registry.</p>
+    </div>
+    <div class="panel" id="judgement" aria-live="polite"></div>
+  </section>
+  <section id="ferry" hidden class="columns" aria-labelledby="ferry-heading">
+    <div>
+      <span class="over">Chapter 15 · Blood and Rattle</span>
+      <h2 id="ferry-heading">Two empty seats</h2>
+      <p class="lede">Three parties are waiting. The first has three people. The second has three. The last has two. The ferry has five places.</p>
+      <fieldset><legend>Choose a boarding rule</legend>
+        <div class="controls" id="rule"><button data-v="stop" aria-pressed="true">Stop at the first refusal</button><button data-v="skip" aria-pressed="false">Let a smaller party pass</button></div>
+      </fieldset>
+      <label class="label" for="seats">Seats on the ferry · <output id="capacity">5</output></label>
+      <input type="range" min="0" max="10" value="5" id="seats">
+      <p><button id="reset">Restore the test case</button></p>
+      <p class="note">Both published examples respect the queue. The second button introduces a hypothetical change. For the queue 332 at capacity 5 the Blood test asks for one party aboard and two seats free. The Rattle contract equates the result to a specification that stops at the first refusal.</p>
+    </div>
+    <div class="panel">
+      <span class="over">In order of arrival</span>
+      <div id="boarding" aria-live="polite"></div>
+    </div>
+  </section>
+</main>
+<footer><span>Orleans · Alexy Khrabrov · First Pair Press</span><span>@@STAMP@@ · Offline edition</span></footer>
+<script type="application/json" id="source">@@DATA@@</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("source").textContent);
+const esc = s => String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+const state = {};
+function choose(id, render) {
+  const items = [...$(id).querySelectorAll("button")];
+  state[id] = items.find(b => b.getAttribute("aria-pressed")==="true").dataset.v;
+  for (const b of items) b.onclick=()=>{
+    state[id]=b.dataset.v;
+    for(const item of items) item.setAttribute("aria-pressed",String(item===b));
+    render();
+  };
+}
+function route() {
+  if(location.hash==="#experiments")return;
+  const sections=[...document.querySelectorAll("main section")];
+  const current=sections.find(s=>location.hash==="#"+s.id)||sections[0];
+  for(const section of sections) section.hidden=current!==section;
+  for(const link of document.querySelectorAll("nav a")) {
+    if(link.hash==="#"+current.id) link.setAttribute("aria-current","page");
+    else link.removeAttribute("aria-current");
+  }
+  if(location.hash) window.scrollTo(0,0);
+}
+window.addEventListener("hashchange",route);
+for(const a of document.querySelectorAll("nav a")) a.onclick=e=>{
+  if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+  e.preventDefault();history.pushState({}, "",a.hash);route();
+};
+window.addEventListener("popstate",route);
+function bad(r) {return Number(r.bad_wrong)+Number(r.good_wrong)>0}
+function amount(s) {
+  const [n,u]=s.split(" ");
+  return Number(n)*({min:60,s:1,G:1,T:1000}[u]);
+}
+const names={pluplu:"PluPlu",orleans:"Orleans",aitp:"AITP",blean:"BLean",leanox:"LeanOx"};
+function race() {
+  const by=state.metric;
+  const visible=data.rows.filter(r=>r.mathlib==="accepted"&&(!$("correct").checked||!bad(r)))
+    .sort((a,b)=>amount(a[by])-amount(b[by]));
+  const rank=visible.findIndex(r=>r.checker==="orleans")+1;
+  $("rank").innerHTML='<span class="big">'+rank+' <span style="font-size:.55em">of '+visible.length+'</span></span>'+
+      'Orleans by '+(by==="wall"?"elapsed time":"instructions")+'. '+(by==="wall"?
+      'PluPlu finished 0.05 seconds earlier. AITP finished 0.15 seconds later.':
+      'At six billion instructions a second, 165.1 billion gives a score of 27.5 seconds. The elapsed time was 8.35.');
+  const more=$("more").getAttribute("aria-expanded")==="true";
+  $("places").innerHTML=visible.slice(0,more?visible.length:8).map((r,i)=>
+    '<tr class="'+(r.checker==="orleans"?"highlight":"")+'"><th scope="row">'+(i+1)+'</th>'+
+    '<td>'+esc(names[r.checker]||r.checker)+(bad(r)?" †":"")+'<small>'+esc(r.language)+(r.threads?" · "+esc(r.threads)+" workers":"")+'</small></td>'+
+    ["wall","instructions"].map(k=>'<td class="numeric '+(k===by?"here":"")+'">'+esc(r[k])+'</td>').join("")+'</tr>').join("");
+  $("more").textContent=more?"Show the first eight":"Show all "+visible.length+" finishers";
+  $("others").textContent="Six entries had no accepted Mathlib time in this table. They were "+
+    data.rows.filter(r=>r.mathlib!=="accepted").map(r=>r.checker).join(", ")+".";
+}
+choose("metric",race);
+$("correct").onchange=race;
+$("more").onclick=()=>{$("more").setAttribute("aria-expanded",String($("more").getAttribute("aria-expanded")!=="true"));race()};
+function digit() {
+  const id=state.goal, raw=data.pairs[id], line=raw.trim().split("\n").at(-1);
+  const q=JSON.parse(line).thm, target=q.type;
+  const marked=esc(line).replace('"type":'+target,'"type":<mark>'+target+'</mark>');
+  $("ask").innerHTML='<p class="question">p : P '+id+' ?</p><pre>'+marked+
+    '</pre><p>Expression '+target+' says <i>P '+id+'</i>. Expression 9 is <i>p</i>, which we were given at <i>P a</i>. '+
+    (target===7?"The types agree.":"Nothing in the file lets us replace a with b.")+'</p>';
+  $("chosen").textContent="P "+id;
+  $("whole").textContent=raw;
+  $("download").href="data:application/x-ndjson;charset=utf-8,"+encodeURIComponent(raw);
+  $("download").download=id+".ndjson";
+  $("download").textContent="Save "+id+".ndjson";
+  $("decisions").innerHTML=Object.entries(data.decisions).map(([v,d])=>
+    '<tr class="'+(d.bad_cases_keeps_ih_false==="accept"?"highlight":"")+'"><th scope="row"><code>'+v+
+    '</code></th><td>'+d[id]+'</td><td>'+d.good_cases_keeps_ih+'</td><td>'+d.bad_cases_keeps_ih_false+'</td></tr>').join("");
+}
+choose("goal",digit);
+function word() {
+  const text=$("integer").value.trim(),box=$("conversion");
+  if(!/^\d{1,20}$/.test(text)||BigInt(text)>18446744073709551615n){
+    $("integer").setAttribute("aria-invalid","true");
+    box.innerHTML='<p class="callout warning">Enter a whole number from 0 through 18,446,744,073,709,551,615 using decimal digits.</p>';return;
+  }
+  $("integer").removeAttribute("aria-invalid");
+  const x=BigInt(text),base=1n<<32n,trim=a=>{const z=a.slice();while(z.at(-1)===0n)z.pop();return z};
+  const raw=[x%base,x/base], first=trim(raw), padded=[...first,BigInt(state.pad)], last=trim(padded);
+  const y=last.length>2?null:(last[0]||0n)+base*(last[1]||0n);
+  function row(label,a,added=false) {return '<dt>'+label+'</dt><dd class="digits">'+
+    (a.length?a.map((d,i)=>'<span class="'+(added&&i===a.length-1?"extra":"")+'">'+d+'</span>').join(""):"[ ] Empty")+'</dd>'}
+  box.innerHTML='<h3>'+x.toLocaleString("en-US")+'</h3><dl>'+row("Split at bit 32",raw)+row("Trim the high zeros",first)+
+    row("Append the customer’s digit",padded,true)+row("Trim again",last)+'</dl>'+
+    '<div class="callout '+(x!==y?"warning":"")+'"><b>Decode · '+(y===null?"None":"Some("+y+")")+'</b><br>'+
+    (y===x?"The original word came back.":(y===null?"Three digits remain. The decoder only takes up to two.":
+      "The new digit changed the value. It still fits in two digits."))+'</div>';
+}
+choose("pad",word);$("integer").oninput=word;
+for(const b of $("presets").querySelectorAll("button"))b.onclick=()=>{$("integer").value=b.dataset.v;word()};
+const clock=ms=>new Date(ms).toISOString().slice(11,19);
+function record() {
+  const want=data.trials[Number(state.candidate)],shelf=data.trials[Number(state.shelf)];
+  const proven=want.extracted.library.inputs_sha256, last=shelf.private_rechecks.at(-1);
+  const when=Date.parse(last.at), since=when+Number($("threshold").value)*1000;
+  const matches=want.archive_sha256===shelf.archive_sha256&&proven===last.inputs_sha256;
+  const fresh=when>=since&&last.result==="proved";
+  $("asof").textContent=clock(since);
+  $("threshold").setAttribute("aria-valuetext",clock(since)+" UTC");
+  const part=h=>'<code>'+h.slice(0,12)+'…</code>';
+  function row(name,a,b){return '<tr><th scope="row">'+name+'</th><td>'+part(a)+'</td><td>'+part(b)+'</td></tr>'}
+  $("judgement").innerHTML='<span class="over">orleans_nat · 0.1.1</span><h3>'+
+    (!matches?"Different archives":fresh?"Fresh enough":"Stale")+'</h3>'+
+    '<table><thead><tr><th>Identity</th><th>Customer</th><th>Shelf</th></tr></thead><tbody>'+
+    row("Archive",want.archive_sha256,shelf.archive_sha256)+row("Library",proven,last.inputs_sha256)+'</tbody></table>'+
+    '<p class="detail">The two rechecks on this shelf finished at '+shelf.private_rechecks.map(x=>clock(Date.parse(x.at))).join(" and ")+' UTC.</p>'+
+    '<p class="callout '+(!matches||!fresh?"warning":"")+'">'+
+    (!matches?"The package names and versions agree. The bytes and proof inputs differ. No date can fix that.":
+      fresh?"Both identities match. The last successful observation meets the chosen threshold.":
+      "The proof still exists. Your customer asked for newer evidence.")+'</p>'+
+    '<h3>What did we run?</h3><p class="detail">Either draft, built into the fourth Arena entry, gave the same executable, '+
+    part(data.program)+'. A program digest cannot choose between these proofs.</p>'+
+    '<details><summary>Read the full digests</summary><dl><dt>Selected archive</dt><dd><code>'+want.archive_sha256+'</code></dd>'+
+    '<dt>Selected library inputs</dt><dd><code>'+proven+'</code></dd><dt>Shelf archive</dt><dd><code>'+shelf.archive_sha256+'</code></dd>'+
+    '<dt>Shelf library inputs</dt><dd><code>'+last.inputs_sha256+'</code></dd><dt>Program</dt><dd><code>'+data.program+'</code></dd></dl></details>';
+}
+choose("candidate",record);choose("shelf",record);$("threshold").oninput=record;
+$("latest").onclick=()=>{$("threshold").value=0;record()};$("later").onclick=()=>{$("threshold").value=1;record()};
+function ferry() {
+  const capacity=Number($("seats").value);
+  $("capacity").textContent=capacity;
+  function board(skip) {
+    let free=capacity, ignored=false, count=0;
+    const parties=[3,3,2].map(n=>{
+      if(ignored)return "pending";
+      if(n<=free){free-=n;count++;return "aboard"}
+      ignored=!skip;return skip?"pending skipped":"pending";
+    });
+    return {parties,count,free,answer:"("+count+", "+free+")"};
+  }
+  const trip=board(state.rule==="skip"), right=board(false), same=trip.answer===right.answer;
+  $("boarding").innerHTML='<div class="queue">'+trip.parties.map((s,i)=>'<span aria-label="'+(i===2?2:3)+
+    ' people, '+(s==="aboard"?"aboard":"waiting")+'" class="'+s+'">'+(i===2?2:3)+'</span>').join("")+'</div>'+
+    '<p class="detail">Filled squares went aboard. Outlined squares stayed behind.</p>'+
+    '<h3>'+trip.count+(trip.count===1?" party":" parties")+' aboard · '+trip.free+(trip.free===1?" seat":" seats")+' free</h3>'+
+    '<dl><dt>Result as a pair</dt><dd>'+trip.answer+'</dd><dt>Within the bounds on parties and seats?</dt><dd>'+
+    (trip.count<=3&&trip.free<=capacity?"Yes":"No")+'</dd><dt>Agrees with the manifest for this queue?</dt><dd>'+
+    (same?"Yes":"No. The manifest gives "+right.answer)+
+    '</dd><dt>Would the published test at capacity five catch this rule?</dt><dd>'+
+    (board(state.rule==="skip").count===1?"No. At five this rule gives (1, 2).":"Yes. At five this rule gives (2, 0).")+'</dd></dl>'+
+    '<p class="callout '+(!same?"warning":"")+'">'+(same?"At this capacity the selected result matches the specification. Try both rules at five.":
+    "Both bounds hold, yet the last party has passed the second. Which promise matters to the people on the quay?")+'</p>';
+}
+choose("rule",ferry);$("seats").oninput=ferry;
+$("reset").onclick=()=>{$("seats").value=5;$("rule").querySelector("button").click()};
+race();digit();word();record();ferry();route();
+</script>
+</body>
+</html>

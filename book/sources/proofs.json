@@ -1,0 +1,210 @@
+{
+  "description": "Selected fields of local observations. The dates of admission and the shelf are public. All later rechecks in this file were private.",
+  "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "snapshot": {
+    "serial": 34,
+    "as_of": "2026-12-27T04:58:53Z",
+    "admitted": "2026-12-26T23:17:17Z",
+    "most_recent_recheck_on_shelf": "2026-12-26T22:44:17Z",
+    "history_sha256": "7ade06ca179fcffd7620410842570056dedb594bf60af3ddd3d485baa12be47d",
+    "eligible": 30,
+    "packages_in_history": 23,
+    "rows_in_history": 27,
+    "awaiting_first_recheck": 3
+  },
+  "package": "orleans_nat",
+  "experiments": [
+    {
+      "label": "original",
+      "version": "0.1.0",
+      "archive_sha256": "d5af18c0a1bedcd37f05a9115f4de4e331cf98005cbd247e7088f1278c0771c7",
+      "workspace": {
+        "library": {
+          "inputs_sha256": "e901369943af350b9c7171899cf2cf3857c6eaec50abed542ef886dbccfe15b0",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "a726bac21205ce1455a619d9a7369437605f8c9587869a677c0b54a7b5297ea6",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "including_tests": {
+          "inputs_sha256": "2e0f56bee2235f56ba320a42da1e1d5f695d48e20d4dd5457966ac3176358576",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "with-tests",
+          "source_sha256": "a726bac21205ce1455a619d9a7369437605f8c9587869a677c0b54a7b5297ea6",
+          "target": "x86_64-linux",
+          "result": "failed",
+          "cached": false,
+          "open": "divmod_slow-q2-requires",
+          "function_position": "src/lib.rt:565:5"
+        },
+        "runtime": [
+          "passed",
+          "passed"
+        ]
+      },
+      "extracted": {
+        "library": {
+          "inputs_sha256": "4fe36ce4a5161e43a865600458762d33303485c05d889da46e22c3cee69e1b05",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "6e217a54453643961dbc448138f9abdc75628b4112e99de69c58c75dc1f69ca4",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        }
+      },
+      "private_rechecks": [
+        {
+          "at": "2026-12-27T12:00:14Z",
+          "result": "proved",
+          "inputs_sha256": "4fe36ce4a5161e43a865600458762d33303485c05d889da46e22c3cee69e1b05"
+        }
+      ]
+    },
+    {
+      "label": "length",
+      "version": "0.1.1",
+      "archive_sha256": "719dfb93192decc4bbf7d84f3262b7fad9209a24c9b395622df453a023c1d908",
+      "workspace": {
+        "library": {
+          "inputs_sha256": "b0773eef3a0c60dcdf743e335cc8df658c41a0810214c20e428f620519b9f29b",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "4672722b1c2a4177f364d6f594aa85c99a9c120811a232cab774beb6555b34d5",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "including_tests": {
+          "inputs_sha256": "84cce2a3e5560a3a278ba200e596f0426ef4ca05f97a4bc07c456130128a0f0b",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "with-tests",
+          "source_sha256": "4672722b1c2a4177f364d6f594aa85c99a9c120811a232cab774beb6555b34d5",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "runtime": [
+          "passed",
+          "passed"
+        ]
+      },
+      "extracted": {
+        "library": {
+          "inputs_sha256": "8023f64d879f56717990460836ba17d8066bbe607ceac5b92a637407f2c77e4e",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "bc46057fc3e759517fa416658a690a10f5499db8d8290d5d65d1325977663078",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "including_tests": {
+          "inputs_sha256": "a63552c7fee8028277f3d4a2f91fc4bb3cff220c9d4129b090a578682dc81e01",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "with-tests",
+          "source_sha256": "bc46057fc3e759517fa416658a690a10f5499db8d8290d5d65d1325977663078",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "runtime": [
+          "passed",
+          "passed"
+        ]
+      },
+      "private_rechecks": [
+        {
+          "at": "2026-12-27T13:02:03Z",
+          "result": "proved",
+          "inputs_sha256": "8023f64d879f56717990460836ba17d8066bbe607ceac5b92a637407f2c77e4e"
+        },
+        {
+          "at": "2026-12-27T13:02:26Z",
+          "result": "proved",
+          "inputs_sha256": "8023f64d879f56717990460836ba17d8066bbe607ceac5b92a637407f2c77e4e"
+        }
+      ]
+    },
+    {
+      "label": "digits",
+      "version": "0.1.1",
+      "archive_sha256": "68c2d7fea89352faac2f8558d1cad9109d8ef45534e8155e00181b0580ee2f1c",
+      "workspace": {
+        "library": {
+          "inputs_sha256": "6d1c1882386917e0e1cbd269aa7a42f7620914a5613e28852338a1a8997eb76d",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "d4854d2f4b5aed15848113e663552cd738fc4fd5994c6a3a21d9717f2b5532f2",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "including_tests": {
+          "inputs_sha256": "c5dd00d45d585fedb81ec266bfbaf851c976c15a3b8a03b020cc4509634c28f2",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "with-tests",
+          "source_sha256": "d4854d2f4b5aed15848113e663552cd738fc4fd5994c6a3a21d9717f2b5532f2",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "runtime": [
+          "passed",
+          "passed",
+          "passed"
+        ]
+      },
+      "extracted": {
+        "library": {
+          "inputs_sha256": "d618633e8d6fd7f738c1f6270ea98370978e3c32e9196641f622d4cf51d95384",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "library",
+          "source_sha256": "688547a421099e27b0e2d6350cba6290d00396776eb1cd6d3d3c9c5834207c0a",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "including_tests": {
+          "inputs_sha256": "49065f3397f4cf4041cab01e8161c285dcd7ba93eb01c87763d61765c22f4176",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+          "scope": "with-tests",
+          "source_sha256": "688547a421099e27b0e2d6350cba6290d00396776eb1cd6d3d3c9c5834207c0a",
+          "target": "x86_64-linux",
+          "result": "proved",
+          "cached": false
+        },
+        "runtime": [
+          "passed",
+          "passed",
+          "passed"
+        ]
+      },
+      "private_rechecks": [
+        {
+          "at": "2026-12-27T14:23:58Z",
+          "result": "proved",
+          "inputs_sha256": "d618633e8d6fd7f738c1f6270ea98370978e3c32e9196641f622d4cf51d95384"
+        },
+        {
+          "at": "2026-12-27T14:24:24Z",
+          "result": "proved",
+          "inputs_sha256": "d618633e8d6fd7f738c1f6270ea98370978e3c32e9196641f622d4cf51d95384"
+        }
+      ]
+    }
+  ]
+}

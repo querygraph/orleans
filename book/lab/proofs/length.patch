@@ -1,3 +1,28 @@
+diff --git a/nat/README.md b/nat/README.md
+index 79e5b75b01e43731e0cf9157d892f8469dc5da59..e94d343e8ad103ff53bf7a1378ee62d025ba201a 100644
+--- a/nat/README.md
++++ b/nat/README.md
+@@ -8,13 +8,19 @@ Lean's own kernel uses GMP.
+ ## What is proved, and what isn't
+
+ - **Proved**: no function indexes out of bounds and no arithmetic overflows, for every input that
+-  meets the requirements below.
++  meets the requirements below. Calling `trim` can only shorten the vector or leave its length
++  unchanged. The tests use this guarantee to bound the length of a generated dividend before
++  they call `divmod_slow`.
+ - **Not proved, only tested**: that the results are right. The tests compare `mul` and `mul_school`
+   with the plain product `mul_limbs`, and `divmod` with `divmod_slow`, which divides a bit at a time,
+   on generated numbers with many limbs of all zeros and all ones. On the same numbers they check that
+   sums, differences, shifts and bit operations agree with each other. `gcd` and `from_decimal` are
+   tested on a few examples.
+
++Check the library with `rat prove -p orleans_nat`. Run `rat test --prove -p orleans_nat` to
++check the test code too. A proof that a test meets the preconditions of the functions it calls
++does not establish the result of the arithmetic comparison for every possible input.
++
+ ## What the functions require
+
+ - `bits(a)` and `divmod_slow(a, b)`: `a` has fewer than 2^58 limbs. The proof of whatever calls them
 diff --git a/nat/proofs/Invariants.antt b/nat/proofs/Invariants.antt
 index 02384438b8351314f97f6079540222c218727e5a..a5ffd784b7961604b3fb4d711b25b30722018a75 100644
 --- a/nat/proofs/Invariants.antt

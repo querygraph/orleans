@@ -28,5 +28,8 @@
     "imprint": { "publisher": "First Pair Press", "publisherUrl": "https://firstpair.press" }
   },
   "html": { "splitLevel": 1 },
-  "hooks": { "prepare": "python3 -IB book/tools/assemble.py" }
+  "hooks": {
+    "prepare": ["python3 -IB book/tools/assemble.py", "python3 -IB book/tools/reader.py"],
+    "postBuild": "python3 -IB book/tools/epub.py book/dist/orleans.epub"
+  }
 }

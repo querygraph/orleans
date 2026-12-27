@@ -1,3 +1,53 @@
+diff --git a/nat/README.md b/nat/README.md
+index e94d343e8ad103ff53bf7a1378ee62d025ba201a..29f36e8702ff8070ac658dee5c1a9e009707bf3d 100644
+--- a/nat/README.md
++++ b/nat/README.md
+@@ -5,21 +5,30 @@ shifts, bit operations, the greatest common divisor, and reading decimal digits.
+ [Orleans](https://github.com/querygraph/orleans), a checker for Lean exports, computes with it where
+ Lean's own kernel uses GMP.
+
+-## What is proved, and what isn't
+-
+-- **Proved**: no function indexes out of bounds and no arithmetic overflows, for every input that
+-  meets the requirements below. Calling `trim` can only shorten the vector or leave its length
+-  unchanged. The tests use this guarantee to bound the length of a generated dividend before
+-  they call `divmod_slow`.
+-- **Not proved, only tested**: that the results are right. The tests compare `mul` and `mul_school`
+-  with the plain product `mul_limbs`, and `divmod` with `divmod_slow`, which divides a bit at a time,
+-  on generated numbers with many limbs of all zeros and all ones. On the same numbers they check that
+-  sums, differences, shifts and bit operations agree with each other. `gcd` and `from_decimal` are
+-  tested on a few examples.
+-
+-Check the library with `rat prove -p orleans_nat`. Run `rat test --prove -p orleans_nat` to
+-check the test code too. A proof that a test meets the preconditions of the functions it calls
+-does not establish the result of the arithmetic comparison for every possible input.
++## What the proofs cover
++
++Every function has a proof that indexing stays in bounds and arithmetic stays in range
++when the caller meets its requirements. Three functions also say what their results mean.
++
++- `trim` never increases the length. At every position its result has the same digit as
++  the input, counting missing digits as zero. The result is empty or ends in a nonzero
++  limb. The length bound lets the test generator meet the input limit for `divmod_slow`.
++- `from_u64(x)` returns at most two limbs in this form. The low limb plus the high limb
++  times 2³² equals `x`.
++- `to_u64(a)` returns that value in `Some` when `a` has at most two limbs. It returns
++  `None` for a longer slice, even one ending in zeros. Call `trim` first if needed.
++
++Run `rat prove -p orleans_nat` for the library and `rat test --prove -p orleans_nat`
++to run the tests and check their proofs. In the second scope, the contract on
++`tests::round_trip` checks that `to_u64(&from_u64(x))` returns `Some(x)` for every
++64-bit input. The runtime test also checks the boundary between one and two limbs
++and what happens to redundant zeros.
++
++Numerical correctness of multiplication and division remains open. Tests compare
++`mul` and `mul_school` with the plain product `mul_limbs`, and `divmod` with the
++bit-at-a-time `divmod_slow`. They exercise sums, differences, shifts and bit
++operations on generated numbers with runs of all-zero and all-one limbs.
++There are also examples for `gcd` and `from_decimal`.
+
+ ## What the functions require
+
 diff --git a/nat/proofs/Convert.antt b/nat/proofs/Convert.antt
 new file mode 100644
 index 0000000000000000000000000000000000000000..22b6d4954051d756b63ebc0c61d123c801809153

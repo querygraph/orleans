@@ -63,7 +63,7 @@ There is a worse possibility. We once gave Orleans a file ending in a proof of `
 
 That discovery changed the work. Every time we made a faster way to get an answer, somebody had to find a way to make it give the wrong one. The same habit eventually caught a much quieter error in our account of what we had proved about Orleans itself.
 
-## Who is we?
+## Who is “we”?
 
 I am Alexy Khrabrov. I wanted implementations of Lean in several languages we were developing or using at First Pair. One reason for choosing a proof checker was the quality of the customer. Here was a program that would actually use the arrays, the compiler, the package manager and the registry we wanted to build. And there was another program, written by the people who made Lean, to which we could take a disputed question.
 

@@ -54,6 +54,7 @@ def generate():
                     raise ValueError(f"expected a rejection diagnostic for {v[:7]} {path}")
                 if r.returncode == 0 and r.stdout.strip() != "accepted":
                     raise ValueError(f"unexpected output for {v[:7]} {path}")
+                yield from r.stdout.strip().splitlines()
                 yield f"answer {v[:7]} {path} {r.returncode}"
 
 
@@ -61,7 +62,7 @@ def parse(lines):
     """Each digest introduces a new executable. Require every test exactly once."""
     hashes = {}
     answers = {}
-    current = None
+    current = previous = None
     for line in lines:
         if m := re.fullmatch(r"([a-f0-9]{64})  temp", line):
             if len(hashes) == len(VERSIONS):
@@ -73,7 +74,10 @@ def parse(lines):
             key = version, filename
             if current != version or key in answers or code not in ("0", "1"):
                 raise ValueError(f"unexpected result {line}")
+            if not previous or not (previous == "accepted" if code == "0" else previous.startswith("rejected: ")):
+                raise ValueError(f"exit status disagrees with the diagnostic for {line}")
             answers[key] = int(code)
+        previous = line
     expected = {(v[:7], f"cases/{name}.ndjson"): int(c)
                 for v in VERSIONS
                 for name, c in zip(FILES, "0101" if v.startswith("f19ae0f") else "0110")}

@@ -99,6 +99,8 @@ The three identical programs suggest making a separate record at the other end o
 
 We made a rule for an awkward case. Yesterday's program might still be sitting in the output directory when today's compiler refuses the source. Finding an executable there is no evidence that *this* build made it. There is a result for a refusal and no successful executable attached to it.
 
+To make the first two measurements in the diagram we unpacked the second draft and asked for two proofs. For the third we took the same arithmetic source and built the program by the recipe of the fourth Arena entry.
+
 The comparison against an archive and the named workers we will meet next made their way to Rat's main branch. The full proof addresses and the program record here describe work on review branches. The distinction matters if you try a command in your installed Rat.
 
 We now had names for the thing sent to the registry, the question asked of the prover and the thing timed on the Arena. We had also discovered a very cheap way of improving our figures for how recently we had proved everything.

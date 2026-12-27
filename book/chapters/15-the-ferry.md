@@ -84,12 +84,16 @@ The composition, `full`, should always be true. The proof by induction in the co
 Write the fastest implementation of `compact` you can think of.
 
 ```ocaml
-let compact _ = []
+let compact (_xs : 'a option list) : 'a option list = []
 ```
 
 Every reading left is present. We have lost the whole ship's log.
 
 The companion file has a second proof. A function called `contents` reads off the actual values in order. The contents of the result of compacting must be the contents of the input. Give our fast program a single reading, `Some 7`. The empty list and the list containing 7 are quite sufficient to settle its fate.
+
+We tried all three jobs with Vox 0.8.0. On the original program, both AnTT kernels checked the two claims without axioms. We then had our empty program make only the first promise, that all the remaining readings are present. The proof took one line. Both kernels checked it. Put back the second obligation and the proof stopped at the case of a present reading. Its result was the empty list where the proof needed a list with a head.
+
+There is a small kindness to the reader in the two type annotations in that one-line implementation. Without them the function could throw away a list of anything and return an empty list of quite another kind of thing. Vox first asked us to settle the types. A refusal at that stage would have told us nothing about the fate of the readings.
 
 The resemblance to taking a one off the high end of an integer in Orleans is very close. In each case we needed to say both that the representation was in order and that the information had survived.
 
