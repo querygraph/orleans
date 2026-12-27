@@ -104,8 +104,8 @@ and the VM killed it.
 - `tools/cases.sh check` has the 114 cases with both Leans' verdicts;
   `tools/mutate-kernel.py` breaks a record of a file, `tools/mutate-order.py` moves declarations
   and makes them circular. Both ask Lean about what Orleans accepts.
-- `ORLEANS_K2=1 ORLEANS_K1=2` runs both kernels on everything. Its exit code is always 3, for it is
-  no verdict: read the text ("every declaration passed", "accepted what K0 doesn't: NAME").
+- `ORLEANS_KERNELS=both` runs both kernels on everything (files of format 3.2 only). The verdict is K0's,
+  and the exit code is 4 if K2 accepted a declaration that K0 doesn't; standard error names it.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
   a file from another Lean than the default's is declined in 5 ms, which says nothing.
 - K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the

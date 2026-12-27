@@ -16,7 +16,7 @@
 //! An inductive block that `inductive` can't check yet (a nested one) is taken as the file has
 //! it, and a file that has one among what is replayed is declined.
 
-use crate::check::{Checker, Env, Known, NEVER, find_name, known, name_text, prepare, reject};
+use crate::check::{Checker, Env, Kernels, Known, NEVER, find_name, known, name_text, prepare, reject};
 use std::time::Instant;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1378,6 +1378,17 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
     Some(Plan { units, heavy: first, is_heavy, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses })
 }
 
+/// What a replay found.
+#[derive(Clone, Copy, Drop)]
+pub struct Answer {
+    pub outcome: Outcome,
+    /// How many records were checked. With `Run::only`, the outcome is of those alone.
+    pub checked: usize,
+    /// How many declarations K2 accepted that K0 didn't, when both were asked (`Kernels::Both`).
+    /// Each is a fault of K2's.
+    pub disputed: usize,
+}
+
 /// What one thread found: the first record, by its place, that isn't accepted, and the first
 /// block that was taken as the file gives it.
 #[derive(Clone, Copy, Drop)]
@@ -1387,6 +1398,7 @@ struct Found {
     given: usize,
     /// How many records this thread checked.
     checked: usize,
+    disputed: usize,
 }
 
 /// What a replay is asked for, beside the file.
@@ -1401,15 +1413,10 @@ pub struct Run<'a> {
     /// Not empty: only the declarations of this name are checked, which says nothing of the
     /// file. The caller must not report the outcome as the file's.
     pub only: &'a str,
-    /// Whether a kernel of values sees a declaration before K0: 0 no, 1 yes, and what it accepts
-    /// is accepted, 2 yes, and K0 checks everything too, 3 only what K0 hasn't settled soon. It
-    /// only ever accepts: what it doesn't is K0's to decide.
-    pub k1: u32,
-    /// That kernel is K2, and otherwise K1, an experiment: the caller must not report the
-    /// outcome of a run with K1 as the file's verdict.
-    pub k2: bool,
-    /// Its steps for a declaration, or 0 for its own number.
-    pub k1_fuel: u64,
+    /// K2 has Lean 4.38's rules only: by 4.37's all is K0's, whatever this says.
+    pub kernels: Kernels,
+    /// K2's steps for a declaration, or 0 for its own number.
+    pub budget: u64,
     /// Whether to print what it did.
     pub tell: bool,
 }
@@ -1447,28 +1454,25 @@ struct Pass<'a> {
 /// Checks places of `pass` until none is left. Those that K0 leaves for later go to `later`.
 fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, threads: usize, later: &mut Vec<u32>) -> Found {
     let (slow, only) = (run.slow, run.only);
-    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0, disputed: 0 };
     let mut checker = match Checker::new(store, plan.known) {
         Ok(checker) => checker,
-        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0 },
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0, disputed: 0 },
     };
     checker.has_stack(STACK);
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
-    checker.k1 = run.k1;
-    checker.k1_own_levels.complete = plan.v438;
+    checker.k2.nat_max = run.nat_max;
     checker.k2.heap.levels.complete = plan.v438;
-    checker.k2_on = run.k2;
-    checker.k1_budget = run.k1_fuel;
-    checker.k1_tell = run.slow;
+    checker.budget = run.budget;
+    checker.tally.on = run.tell;
+    checker.tally.names = run.slow;
     checker.rules(plan.v438);
     checker.patience = pass.patience;
-    if pass.patience == u64::MAX && run.k1 != 2 {
-        // What is checked once more is what K2 left to K0.
-        checker.k1 = 0;
-    }
+    // What is checked once more is what K2 left to K0.
+    checker.kernels = if pass.patience == u64::MAX && run.kernels == Kernels::K2First { Kernels::K0 } else { run.kernels };
     let (total, heavy) = (pass.total, pass.heavy.len());
-    let most = if run.k2 { RUN } else { CHUNK };
+    let most = if run.kernels == Kernels::K0 { CHUNK } else { RUN };
     loop {
         // The heavy ones one at a time, and then runs that get shorter towards the end.
         let mut from = next.load(Ordering::Relaxed);
@@ -1494,27 +1498,10 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
             }
         }
         if from >= total {
-            if run.k1 != 0 && run.tell {
-                let mut c = 0;
-                while run.k2 && c < 7 {
-                    checker.k1_why[48 + c] = checker.k2.counts[c];
-                    c += 1;
-                }
-                eprintln!(
-                    "k1: {} of {} values accepted; K1 {} ms on those and {} ms on the others; K0 {} ms on those; {} that K0 doesn't accept",
-                    checker.k1_accepted, checker.k1_tried, checker.k1_won / 1000, checker.k1_lost / 1000, checker.k1_k0 / 1000, checker.k1_wrong
-                );
-                eprintln!("k1 steps: val_type {}, infer {}, whnf_core {}, unfold of a projection {}, unfold {}, same {}, iota {}; steps of evaluation {}",
-                    checker.k1_why[48], checker.k1_why[49], checker.k1_why[50], checker.k1_why[51], checker.k1_why[52], checker.k1_why[53], checker.k1_why[54], checker.k1_why[55]);
-                let mut w = 0;
-                while w < 16 {
-                    if checker.k1_why[w] != 0 {
-                        eprintln!("k1: given up for reason {}: {} values, K1 {} ms, K0 {} ms", w, checker.k1_why[w], checker.k1_why[16 + w] / 1000, checker.k1_why[32 + w] / 1000);
-                    }
-                    w += 1;
-                }
-                eprintln!("k1: on those, {} values in {} steps of evaluation; K0 made {} terms", checker.k1_vals, checker.k1_evals, checker.k1_terms);
+            if run.tell && checker.kernels != Kernels::K0 {
+                checker.tally.report(&checker.k2);
             }
+            found.disputed = checker.tally.disputed();
             return found;
         }
         // They are all of one kind.
@@ -1529,9 +1516,9 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
                 continue;
             }
             checker.limit = place as u32;
-            checker.k2.sound = run.k2 && plan.is_sound(d, place);
+            checker.k2.sound = run.kernels != Kernels::K0 && plan.is_sound(d, place);
             found.checked += 1;
-            let started = Instant::now();
+            let started = if slow { Some(Instant::now()) } else { None };
             checker.missing = false;
             checker.spent = 0;
             let checked = if plan.broken[place] != 0 {
@@ -1563,7 +1550,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
                 Err(Stop::Reject(why)) => Outcome::Rejected(d, why),
                 Err(stop) => Outcome::Declined(d, stop),
             };
-            if slow {
+            if let Some(started) = started {
                 let took = started.elapsed().as_millis() as u64;
                 if took >= 500 {
                     eprintln!("slow: {} ms, {} terms made, {}", took, checker.terms.len() - store.nodes.len(), name_text(store, store.decls[d].name));
@@ -1585,27 +1572,31 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
 
 /// Replays the file on this many threads. A record is checked in the environment of its place
 /// in the replay, whatever the other threads have done, so the answer is that of one thread.
-///
-/// The second result is how many records were checked: with `Run::only`, the outcome is of
-/// those alone.
-pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
+pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, Stop> {
     let threads = if threads == 0 { 1 } else { threads };
+    let run = &Run { kernels: if run.v438 { run.kernels } else { Kernels::K0 }, ..*run };
+    let k2 = run.kernels != Kernels::K0;
     // Where K2 checks, K0 has little to do but the inductive types.
-    let short = prepare(store, threads, !run.k2 || run.k1 == 2, |store| {
-        if run.k2 { plan(store, threads, run.v438, true, true, run.slow) } else { None }
+    let short = prepare(store, threads, run.kernels != Kernels::K2First, |store| {
+        if k2 { plan(store, threads, run.v438, true, true, run.slow) } else { None }
     });
     let store: &Store = store;
+    let mut disputed = 0;
     if let Some(plan) = short {
         let answer = check_all(store, &plan, run, threads);
-        if let Ok((Outcome::Accepted, _)) = answer {
-            return answer;
+        if answer.outcome == Outcome::Accepted {
+            return Ok(answer);
         }
+        disputed = answer.disputed;
         if run.slow {
             eprintln!("phase: not all pass in the file's order");
         }
     }
-    match plan(store, threads, run.v438, run.k2, false, run.slow) {
-        Some(plan) => check_all(store, &plan, run, threads),
+    match plan(store, threads, run.v438, k2, false, run.slow) {
+        Some(plan) => {
+            let answer = check_all(store, &plan, run, threads);
+            Ok(Answer { disputed: disputed + answer.disputed, ..answer })
+        }
         // Only a short plan is ever refused.
         None => Err(Stop::Later),
     }
@@ -1643,7 +1634,7 @@ fn go_over(store: &Store, plan: &Plan, pass: Pass, run: &Run, threads: usize, al
 }
 
 /// Checks every record of the plan.
-fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(Outcome, usize), Stop> {
+fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Answer {
     let trace = run.trace;
     // A thread costs its tables: a small file is done before many have started.
     let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
@@ -1655,8 +1646,8 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(O
         }
     }
     let mut all: Vec<Found> = Vec::new();
-    // Mode 2 compares the kernels, and K0 has to have the time for it.
-    let patience = if run.k1 == 2 { u64::MAX } else { PATIENCE };
+    // To compare the kernels K0 has to have the time for it.
+    let patience = if run.kernels == Kernels::Both { u64::MAX } else { PATIENCE };
     let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience };
     let mut later = go_over(store, plan, pass, run, threads, &mut all);
     if later.len() > 0 {
@@ -1667,8 +1658,8 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(O
         let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX };
         go_over(store, plan, pass, run, threads, &mut all);
     }
-    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0 };
-    let mut checked = 0;
+    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0, disputed: 0 };
+    let (mut checked, mut disputed) = (0, 0);
     let mut given = NONE;
     let mut k = 0;
     while k < all.len() {
@@ -1679,24 +1670,22 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Result<(O
             given = all[k].given;
         }
         checked += all[k].checked;
-
+        disputed += all[k].disputed;
         k += 1;
     }
-    if first.place != NONE {
-        if let Outcome::Rejected(d, why) = first.outcome {
+    let outcome = if first.place != NONE {
+        match first.outcome {
             // With an unchecked block before it, a rejection isn't Lean's yet either; nor is one
             // in a file that names a constant which only Lean's kernel has.
-            if given < first.place || plan.phantom {
-                return Ok((Outcome::Declined(d, Stop::Reject(why)), checked));
-            }
+            Outcome::Rejected(d, why) if given < first.place || plan.phantom => Outcome::Declined(d, Stop::Reject(why)),
+            outcome => outcome,
         }
-        return Ok((first.outcome, checked));
-    }
-    if given != NONE {
-        return Ok((Outcome::Declined(plan.units[given] as usize, Stop::Given), checked));
-    }
-    if plan.orphan != NONE {
-        return Ok((Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH), checked));
-    }
-    Ok((Outcome::Accepted, checked))
+    } else if given != NONE {
+        Outcome::Declined(plan.units[given] as usize, Stop::Given)
+    } else if plan.orphan != NONE {
+        Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH)
+    } else {
+        Outcome::Accepted
+    };
+    Answer { outcome, checked, disputed }
 }

@@ -1,7 +1,9 @@
 # Orleans kernel: design for review
 
-Status: **section 16 (2026-12-26) is proposed and waits for review; nothing in it is built.**
-Sections 1 to 15: revision 2 with experiments (section 13); K0 and an experimental K1 are built. Revised 2026-12-25 after
+Status, 2026-12-27: **K0 and K2 are built. K1 was an experiment and has left the repository.** Sections 7, 15
+and 16 are about K1: they stay as the record of what was proposed, reviewed and learnt, and the last version
+with its code is `6957560`. K2 has the place that section 16 proposes for K1; that section's status says how.
+Sections 1 to 15: revision 2 with experiments (section 13). Revised 2026-12-25 after
 [ASTRA-REVIEW1.md](ASTRA-REVIEW1.md) (on revision 1 at `0e3d763`). Section 12 says what changed
 and section 13 what is still open. The four reviews of other checkers are in `reviews/`.
 
@@ -553,8 +555,8 @@ variables reused, budgets) stays out.
 another kernel, K2 (`kernel/src/k2.rt`, `heap.rt`), which checks values and not terms with
 environments. It has the place that this section proposes for K1, for files of Lean 4.38: its
 acceptance is the verdict, by the user's decision of that afternoon, which goes against review 3's
-"keep K0 responsible for verdicts". K0 decides what K2 gives up on, and alone rejects. K1 stays an
-experiment. What 16.6 asks for, applied to K2:
+"keep K0 responsible for verdicts". K0 decides what K2 gives up on, and alone rejects. K1 stayed an
+experiment until 2026-12-27, when it was taken out. What 16.6 asks for, applied to K2:
 
 - Point 12, done: both kernels on every declaration of the 506 tests, the 97 cases (99 now), the
   oracle, the crafted files (also as format 3.2, without which K2 saw few of them), `init`, `std`,
@@ -571,8 +573,8 @@ experiment. What 16.6 asks for, applied to K2:
 - Point 14, not done: neither of section 7's two conditions is met. The rules of `k2.rt` were read
   against Lean's once by their author, and nothing of K2 is proved.
 
-Sections 7 and 15 stand. K1 was built as section 15 has it, under 4.38's rules only, and it is
-still an experiment: the Arena's entry is K0. This section says what K1 measures today, why it
+Sections 7 and 15 stand. K1 was built as section 15 has it, under 4.38's rules only, and it was
+an experiment when this was written: the Arena's entry was K0. This section says what K1 measured, why it
 isn't yet the faster kernel, and what is proposed. Each numbered point is a question for the
 review; two of them ask to lift a "never" of section 7 and say so.
 

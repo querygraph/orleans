@@ -5,7 +5,7 @@
 
 use orleans_export::{Failure, What, read_file, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
-use orleans_kernel::{Outcome, Run, Stop, replay};
+use orleans_kernel::{Kernels, Outcome, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store};
 use std::env;
 use std::time::Instant;
@@ -136,6 +136,35 @@ fn thread_count(text: &str) -> Option<usize> {
     if n == 0 { None } else { Some(n) }
 }
 
+/// Which kernels to run. For a file of Lean 4.38, K2 sees each declaration first, and K0, the port
+/// of Lean's kernel, whatever K2 doesn't accept: K2 never rejects. K2 has 4.38's rules only, so a
+/// file of 4.37 is K0's alone. `ORLEANS_KERNELS=k0` leaves everything to K0, and with `both` K0
+/// checks everything after K2: the verdict is K0's, and the exit code 4 if K2 accepted what K0
+/// doesn't.
+fn kernels_asked(v438: bool) -> Kernels {
+    let Ok(which) = env::var("ORLEANS_KERNELS") else { return if v438 { Kernels::K2First } else { Kernels::K0 } };
+    if which == "k0" {
+        Kernels::K0
+    } else if which == "both" && v438 {
+        Kernels::Both
+    } else {
+        eprintln!("orleans: ORLEANS_KERNELS is k0, or both for a file of Lean 4.38");
+        std::process::exit(2)
+    }
+}
+
+/// The steps that K2 may take for a declaration, from `ORLEANS_BUDGET` in thousands; 0 for its own
+/// number.
+fn budget_asked() -> u64 {
+    match env::var("ORLEANS_BUDGET") {
+        Ok(text) => match thread_count(&text) {
+            Some(thousands) => thousands as u64 * 1000,
+            None => usage(),
+        },
+        Err(_) => 0,
+    }
+}
+
 /// `LEAN_NAT_MAX_SIZE` as Lean reads it: a count of bytes in decimal, and its default when
 /// the variable is unset. Lean takes its default for what `strtoull` doesn't read whole;
 /// anything but digits is declined here instead, with `None`.
@@ -235,24 +264,24 @@ fn main() {
         Ok((mut store, info)) if command == "only" => {
             // A diagnosis: exit code 3 whatever is found, and never the word of a verdict
             // first on a line.
-            // With ORLEANS_K1 set, K1 runs beside K0 on it; ORLEANS_K1_FUEL as for `check`.
-            let k1 = if env::var("ORLEANS_K1").is_ok() && (info.lean_4_38 || env::var("ORLEANS_K1_ANY").is_ok()) { 2 } else { 0 };
-            let k1_fuel = match env::var("ORLEANS_K1_FUEL") {
-                Ok(text) => match thread_count(&text) {
-                    Some(thousands) => thousands as u64 * 1000,
-                    None => 0,
-                },
-                Err(_) => 0,
+            let run = Run {
+                v438: info.lean_4_38,
+                nat_max,
+                trace: env::var("ORLEANS_TRACE").is_ok(),
+                slow: env::var("ORLEANS_SLOW").is_ok(),
+                only: &only,
+                kernels: kernels_asked(info.lean_4_38),
+                budget: budget_asked(),
+                tell: true,
             };
-            let run = Run { v438: info.lean_4_38, nat_max, trace: env::var("ORLEANS_TRACE").is_ok(), slow: env::var("ORLEANS_SLOW").is_ok(), only: &only, k1, k2: env::var("ORLEANS_K2").is_ok(), k1_fuel, tell: k1 != 0 };
             match replay(&mut store, &run, threads) {
-                Ok((outcome, checked)) => {
-                    let what = match outcome {
+                Ok(answer) => {
+                    let what = match answer.outcome {
                         Outcome::Accepted => String::from("passed"),
                         Outcome::Rejected(decl, why) => format!("declaration {} of the file fails, reason {}", decl, why),
                         Outcome::Declined(decl, _) => format!("declaration {} of the file can't be decided", decl),
                     };
-                    println!("partial: {} declarations named {} checked, the rest of the file not: {}", checked, only, what);
+                    println!("partial: {} declarations named {} checked, the rest of the file not: {}", answer.checked, only, what);
                 }
                 Err(_) => println!("partial: the file's levels are too many or too deep"),
             }
@@ -297,62 +326,25 @@ fn main() {
                 eprintln!("phase: prelude compared at {} ms", start.elapsed().as_millis() as u64);
             }
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            // For a file of Lean 4.38, K2 sees each declaration first, and K0, the port of Lean's
-            // kernel, whatever K2 doesn't accept: K2 never rejects. For one of 4.37 K0 is alone,
-            // and with ORLEANS_K0 set, whatever it is, for all.
-            //
-            // For experiments, whose result is never given as the file's verdict: ORLEANS_K1 is
-            // "1" for K1 in K2's place, "2" for it with K0 after it on everything, and "3" for it
-            // on what K0 hasn't settled within a million terms; with ORLEANS_K2 set too, whatever
-            // it is, that is K2 and not K1. ORLEANS_K1_FUEL is the steps that either takes for a
-            // declaration, in thousands.
-            let asked = match env::var("ORLEANS_K1") {
-                Ok(mode) => {
-                    if mode == "1" {
-                        1
-                    } else if mode == "2" {
-                        2
-                    } else if mode == "3" {
-                        3
-                    } else {
-                        eprintln!("orleans: ORLEANS_K1 is 1, 2 or 3");
-                        std::process::exit(2)
-                    }
-                }
-                Err(_) => 0,
-            };
-            let k1_fuel = match env::var("ORLEANS_K1_FUEL") {
-                Ok(text) => match thread_count(&text) {
-                    Some(thousands) => thousands as u64 * 1000,
-                    None => 0,
-                },
-                Err(_) => 0,
-            };
-            if asked != 0 && !info.lean_4_38 {
-                eprintln!("orleans: K1 is for Lean 4.38's rules only");
-                std::process::exit(2);
-            }
-            let both = asked == 0 && info.lean_4_38 && env::var("ORLEANS_K0").is_err();
+            let kernels = kernels_asked(info.lean_4_38);
             let run = Run {
                 v438: info.lean_4_38,
                 nat_max,
                 trace: env::var("ORLEANS_TRACE").is_ok(),
                 slow,
                 only: "",
-                k1: if both { 1 } else { asked },
-                k2: both || asked != 0 && env::var("ORLEANS_K2").is_ok(),
-                k1_fuel,
-                tell: asked != 0 || slow,
+                kernels,
+                budget: budget_asked(),
+                tell: slow || kernels == Kernels::Both,
             };
-            let outcome = replay(&mut store, &run, threads).map(|r| r.0);
-            if asked != 0 {
-                match outcome {
-                    Ok(Outcome::Accepted) => println!("experiment: with K1 in mode {}, every declaration passed; this is not the file's verdict", asked),
-                    _ => println!("experiment: with K1 in mode {}, not every declaration passed; this is not the file's verdict", asked),
+            let answer = replay(&mut store, &run, threads);
+            if let Ok(answer) = answer {
+                if answer.disputed != 0 {
+                    println!("the kernels differ: K2 accepted {} declarations that K0 doesn't", answer.disputed);
+                    std::process::exit(4);
                 }
-                std::process::exit(3);
             }
-            match outcome {
+            match answer.map(|a| a.outcome) {
                 Ok(Outcome::Accepted) if unknown_prelude != 0xffff_ffff => {
                     println!("declined: {} isn't as in the Leans that Orleans knows (4.34 to 4.38); this file says Lean {}", name_of(&store, unknown_prelude), text(&info.lean));
                     std::process::exit(2);

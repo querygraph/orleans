@@ -51,14 +51,6 @@ const BVARS: usize = 256;
 const LIMIT: usize = 0xffff_ffff;
 
 /// A term, with the fields of the store's node: see `orleans_term::expr::Kind`.
-/// No mask: the term reads a variable of 32 or more, or masks aren't kept.
-pub const MASK_UNKNOWN: u64 = 1 << 32;
-
-/// The mask of a binder's body, seen from outside the binder.
-fn under(m: u64) -> u64 {
-    if m & MASK_UNKNOWN != 0 { MASK_UNKNOWN } else { m >> 1 }
-}
-
 #[derive(Clone, Copy, Drop)]
 pub struct Tm {
     pub kind: u32,
@@ -278,10 +270,6 @@ pub struct Terms {
     made: Vec<Tm>,
     /// For each term made, how many made terms have it as an operand, up to 2.
     parents: Vec<u8>,
-    /// For each term made, which loose variables below 32 it reads, or `MASK_UNKNOWN`: kept
-    /// only while `want_masks`, for K1, which cuts an environment down to what a term reads.
-    masks: Vec<u64>,
-    pub want_masks: bool,
     lists: Vec<u32>,
     /// The limbs of the literals of 2^64 and more: the store's, then the ones made.
     pool: Vec<u32>,
@@ -316,8 +304,6 @@ impl Terms {
             classes: Vec::new(),
             made: Vec::new(),
             parents: Vec::new(),
-            masks: Vec::new(),
-            want_masks: false,
             lists: Vec::new(),
             pool: Vec::new(),
             pool_base: 0,
@@ -364,7 +350,6 @@ impl Terms {
         self.made.truncate(0);
         self.canon.truncate(0);
         self.parents.truncate(0);
-        self.masks.truncate(0);
         self.lists.truncate(0);
         self.pool.truncate(self.pool_base);
         self.fvars = 0;
@@ -546,47 +531,9 @@ impl Terms {
         if kind == LET || kind == PROJ {
             self.parent(c);
         }
-        if self.want_masks {
-            // Set before the first term is made and never after, so `masks` is as long as `made`.
-            let mask = self.mask_made(store, kind, a, b, c);
-            self.masks.push(mask);
-        }
         self.made.push(Tm { kind, a, b, c, bits, loose, hash });
         self.parents.push(0);
         Ok((self.len() - 1) as u32)
-    }
-
-    /// Which loose variables `id` reads: bit `i` for variable `i`, exactly, or `MASK_UNKNOWN`
-    /// when one of 32 or more is read somewhere in it.
-    pub fn mask_of(&self, store: &Store, id: u32) -> u64 {
-        let at = id as usize;
-        if at >= self.base {
-            return if self.want_masks { self.masks[at - self.base] } else { MASK_UNKNOWN };
-        }
-        let node = store.nodes[at];
-        if node.mask_is_exact() { node.mask as u64 } else { MASK_UNKNOWN }
-    }
-
-    fn mask_made(&self, store: &Store, kind: u32, a: u32, b: u32, c: u32) -> u64 {
-        if kind == BVAR {
-            return if a < 32 { 1u64 << a } else { MASK_UNKNOWN };
-        }
-        if kind == APP {
-            return self.mask_of(store, a) | self.mask_of(store, b);
-        }
-        if kind == LAM || kind == PI {
-            return self.mask_of(store, a) | under(self.mask_of(store, b));
-        }
-        if kind == LET {
-            return self.mask_of(store, a) | self.mask_of(store, b) | under(self.mask_of(store, c));
-        }
-        if kind == MDATA {
-            return self.mask_of(store, a);
-        }
-        if kind == PROJ {
-            return self.mask_of(store, c);
-        }
-        0
     }
 
     fn parent(&mut self, of: u32) {

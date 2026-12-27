@@ -4,7 +4,7 @@
 //! decides from fresh state: only K0 rejects. So a rule here has to be one of Lean's, or to
 //! follow from them, and may give up wherever that isn't plain.
 //!
-//! What differs from K1, and whose idea it is:
+//! What makes it fast, and whose idea it is:
 //! - Checking goes over values, not over terms in environments (AITP). A value that was checked
 //!   is found by its number, and stays checked for the session: its level parameters stand for
 //!   every declaration's, and its variables carry their types. A session may go back in the
@@ -57,13 +57,15 @@ const OP_SUCC: u32 = 15;
 const OP_SIZE: u32 = 16;
 const OP_GET: u32 = 17;
 
-/// `counts`: K1's, in its order, so that one report does for both.
+/// What `counts` counts: types found for values, values checked, reductions at the head,
+/// definitions unfolded, comparisons, recursors that met a constructor, and arguments evaluated.
 const TYPE: usize = 0;
 const INFER: usize = 1;
 const CORE: usize = 2;
-const UNFOLD: usize = 4;
-const SAME: usize = 5;
-const IOTA: usize = 6;
+const UNFOLD: usize = 3;
+const SAME: usize = 4;
+const IOTA: usize = 5;
+const EVAL: usize = 6;
 
 /// A recursor.
 #[derive(Clone, Copy, Drop)]
@@ -95,7 +97,11 @@ pub struct K2 {
     known: Known,
     pub nat_max: u64,
     fuel: u64,
-    /// Why it gave the last declaration up, by K1's numbers.
+    /// Why it gave the last declaration up: 1 out of steps, 2 no sort where one is needed, 3 no
+    /// function type where one is needed, 4 nothing to unfold where there should be, 5 a constant
+    /// that isn't safe, 7 `eagerReduce`, 8 a type that isn't found to be the wanted one, 9 a
+    /// constant that isn't before it, or a term that no file should have, 10 out of evaluations or
+    /// of variables, 11 a projection, 12 a theorem whose type isn't a proposition.
     pub reason: u32,
     /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
     eager: bool,
@@ -111,7 +117,7 @@ pub struct K2 {
     infos: Vec<u32>,
     proofs: Vec<u32>,
     units: Memo,
-    pub counts: Vec<u64>,
+    counts: [u64; 7],
     /// Whether every constant that the next declaration names is before it (`Plan::sound`).
     pub sound: bool,
     /// Whether this is a declaration's second try, in which comparisons look for a `short_way`.
@@ -255,7 +261,7 @@ impl K2 {
             infos,
             proofs,
             units: Memo::new(),
-            counts: Vec::zeroed(16),
+            counts: [0; 7],
             sound: false,
             second: false,
             given: 0,
@@ -328,7 +334,9 @@ impl K2 {
         self.pairs.start(self.fuel);
         self.eager = false;
         self.heap.next_declaration(s, env, place, evals(self.fuel));
-        match self.decl_core(s, env, d) {
+        let r = self.decl_core(s, env, d);
+        self.counts[EVAL] += self.heap.evaluated();
+        match r {
             Ok(()) => true,
             Err(_) => {
                 self.heap.leave(0);
@@ -365,7 +373,15 @@ impl K2 {
         self.check_against(s, env, value, ty, 0)
     }
 
-    /// Why K2 gives a declaration up: the first reason is kept, for the experiment's counts.
+    /// What it has done so far, for `Tally`.
+    pub fn report(&self) {
+        eprintln!(
+            "K2: {} types found, {} values checked, {} comparisons, {} reductions, {} recursors, {} definitions unfolded, {} arguments evaluated",
+            self.counts[TYPE], self.counts[INFER], self.counts[SAME], self.counts[CORE], self.counts[IOTA], self.counts[UNFOLD], self.counts[EVAL]
+        );
+    }
+
+    /// Why K2 gives a declaration up: the first reason is kept.
     fn fail(&mut self, why: u32) -> Stop {
         if self.reason == 0 {
             self.reason = why;

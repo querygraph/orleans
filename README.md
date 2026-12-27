@@ -29,7 +29,9 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
 - Lean refuses some numerals only because they are too large for it. Orleans's limit isn't
   exactly Lean's, so it accepts a few true equations between very large numbers that Lean
   refuses.
-- `ORLEANS_K0=1` leaves everything to K0, as for files of Lean 4.37.
+- `ORLEANS_KERNELS=k0` leaves everything to K0, as for files of Lean 4.37, and
+  `ORLEANS_KERNELS=both` has both kernels check every declaration and says whether K2 accepts
+  what K0 doesn't.
 - Declarations are checked in parallel. The number of threads can change which of the two
   kernels accepts a declaration.
 - Recursors must be those that Lean generates.
@@ -40,9 +42,6 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
   cryptographic hash.
 - `nat/` is the big-number arithmetic. Rattle proves that it has no overflow and
   no index out of bounds; the rest of the program is not proved yet.
-
-`kernel/src/k1.rt`, a kernel over closures, is an experiment. It is off unless asked
-for and never gives a verdict.
 
 ## Building
 

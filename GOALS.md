@@ -1424,6 +1424,12 @@ the whole file and keep their types and normal forms with them, 10.7 GB. It take
 EPYC 9R14, half an instruction a cycle. So its way saves instructions and not time, as every larger table
 did here.
 
+**K1 is taken out, 2026-12-27.** The closure kernel (`k1.rt`, `value.rt`, 2,900 lines) was an experiment
+that lost to K2 and gave no verdict. The last version with it is `6957560`; what it taught is above, and in
+sections 7, 15 and 16 of DESIGN.md. One switch says now which kernels run: `ORLEANS_KERNELS=k0` or `both`,
+and with `both` the exit code is 4 if K2 accepts what K0 doesn't. Before, that mode always ended with 3,
+which looked like a result and was none.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is
@@ -1445,8 +1451,8 @@ did here.
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
-6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast; and DESIGN.md
-   section 16, which proposed K1 for the place that K2 has now, written again.
+6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast; and a section on K2 in
+   DESIGN.md, which has only the proposal for K1.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.

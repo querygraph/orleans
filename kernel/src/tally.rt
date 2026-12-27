@@ -1,0 +1,94 @@
+//! What K2 did on one thread, for whoever asks for it (`Run::tell`): how many declarations it
+//! accepted, and why it gave the others up. A verdict never rests on any of it.
+
+use crate::k2::K2;
+use std::time::Instant;
+
+/// `K2::reason` is below this.
+const REASONS: usize = 16;
+
+/// What K2 gave up for one reason: how many, its microseconds on them and K0's.
+#[derive(Clone, Copy, Drop)]
+struct GivenUp {
+    count: u64,
+    k2: u64,
+    k0: u64,
+}
+
+#[derive(Drop)]
+pub struct Tally {
+    /// Whether anybody asks. Otherwise no clock is read.
+    pub on: bool,
+    /// Whether to name each declaration that K2 gives up.
+    pub names: bool,
+    accepted: u64,
+    /// Of those how many K0 was asked about too and didn't accept.
+    disputed: usize,
+    /// K2's microseconds on what it accepted, and K0's on the same.
+    k2: u64,
+    k0: u64,
+    given_up: Vec<GivenUp>,
+}
+
+impl Tally {
+    pub fn new() -> Tally {
+        let mut given_up = Vec::new();
+        given_up.resize(REASONS, GivenUp { count: 0, k2: 0, k0: 0 });
+        Tally { on: false, names: false, accepted: 0, disputed: 0, k2: 0, k0: 0, given_up }
+    }
+
+    pub fn start(&self) -> Option<Instant> {
+        if self.on { Some(Instant::now()) } else { None }
+    }
+
+    /// The microseconds since a `start`, or 0.
+    pub fn since(&self, start: Option<Instant>) -> u64 {
+        match start {
+            Some(start) => start.elapsed().as_micros() as u64,
+            None => 0,
+        }
+    }
+
+    /// K2 accepted a declaration, and whether K0 did, if it was asked.
+    pub fn accept(&mut self, k2: u64, k0: u64, also_k0: bool) {
+        self.accepted += 1;
+        self.disputed += !also_k0 as usize;
+        self.k2 += k2;
+        self.k0 += k0;
+    }
+
+    pub fn disputed(&self) -> usize {
+        self.disputed
+    }
+
+    pub fn give_up(&mut self, reason: u32, k2: u64, k0: u64) {
+        let r = &mut self.given_up[reason as usize % REASONS];
+        r.count += 1;
+        r.k2 += k2;
+        r.k0 += k0;
+    }
+
+    pub fn report(&self, kernel: &K2) {
+        let mut others = 0;
+        for r in &self.given_up {
+            others += r.count;
+        }
+        eprintln!(
+            "K2: {} of {} declarations accepted in {} ms, where K0 took {} ms; {} of them K0 doesn't accept",
+            self.accepted,
+            self.accepted + others,
+            self.k2 / 1000,
+            self.k0 / 1000,
+            self.disputed
+        );
+        let mut k = 0;
+        while k < REASONS {
+            let r = self.given_up[k];
+            if r.count != 0 {
+                eprintln!("K2: {} given up for reason {}, in {} ms, where K0 took {} ms", r.count, k, r.k2 / 1000, r.k0 / 1000);
+            }
+            k += 1;
+        }
+        kernel.report();
+    }
+}

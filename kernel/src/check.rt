@@ -1,5 +1,5 @@
 //! The type checker, function by function after `src/kernel/type_checker.cpp` and the plain
-//! declarations of `environment.cpp` of Lean 4.37.0.
+//! declarations of `environment.cpp` of Lean 4.37.0, and of 4.38 where `rules` says so.
 //!
 //! This is K0 (DESIGN.md, section 6): it does what Lean does in the order Lean does it, with
 //! Lean's five tables and two sets, which live for one declaration. It isn't meant to be fast.
@@ -7,12 +7,12 @@
 //! Not built yet, and answered with `Stop::Later`, a decline: unsafe and partial definitions.
 //!
 //! Inductive types, constructors and recursors are read from the store as the file gives them.
-//! Lean makes them itself from the types and compares (`inductive.cpp`), which isn't built, so
-//! `replay` doesn't call a file with an inductive type accepted yet.
+//! `inductive.rt` compares them with what Lean makes itself of the types.
 
+use crate::k2::K2;
 use crate::level::{Levels, Stop};
+use crate::tally::Tally;
 use orleans_nat as nat;
-use crate::value::Values;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::store::Parents;
@@ -627,6 +627,17 @@ impl Open {
     }
 }
 
+/// Which kernels see a definition, a theorem or an opaque constant. All else is K0's.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kernels {
+    /// K0, the port of Lean's.
+    K0,
+    /// K2, and K0 for what that doesn't accept: K2 never rejects.
+    K2First,
+    /// K2 and then K0 for each, whose answer is the one given: does K2 accept what K0 doesn't?
+    Both,
+}
+
 #[derive(Drop)]
 pub struct Checker {
     pub levels: Levels,
@@ -638,74 +649,21 @@ pub struct Checker {
     /// `m_success`, `m_failure`.
     pairs: Vec<Table>,
     pair_hashes: Vec<Vec<u32>>,
-    /// K1 (`k1.rt`), experimental: its values for one declaration; what it inferred for a term
-    /// in an environment, without checks and with; each value's type and weak-head forms; the
-    /// pairs it found equal and the pairs it didn't; the steps it may still take.
-    pub values: Values,
-    pub k1_types: Vec<Memo>,
-    pub k1_vtypes: crate::value::Side,
-    pub k1_cores: crate::value::Side,
-    /// K1: what a value unfolded to.
-    pub k1_unfolded: crate::value::Side,
-    /// K1: a definition's body as a value by the constant's term, and a recursor's rule by
-    /// the rule and the recursor's levels; for one declaration.
-    pub k1_bodies: crate::term::Memo,
     /// Pairs of closed terms of the file found equal, kept across declarations (`KEEP_EQUAL`).
-    kept_equal: crate::term::Memo,
-    pub k1_rules: crate::term::Memo,
+    kept_equal: Memo,
     /// For a definition by its number: 1 if it isn't a `casesOn` by its value, 2 if it is.
-    pub k1_cases: crate::value::Side,
+    cases: Memo,
     /// Lookups in `whnf_core`'s table since the declaration began, and those answered.
     core_asked: u64,
     /// How many comparisons of `Nat`'s arithmetic by its arguments are open (`NAT_WAITS`).
     nat_wait: u32,
-    /// Mode 3 of K1: how many terms K0 may make on a declaration before K1 tries it, 0 for
-    /// any number, and whether that stopped it.
-    soft: usize,
-    soft_hit: bool,
     core_found: u64,
-    pub k1_full: crate::value::Side,
-    pub k1_equal: Memo,
-    pub k1_unequal: Memo,
-    pub k1_fuel: u64,
-    /// The steps K1 may take on a declaration, if not its own number.
-    pub k1_budget: u64,
-    /// How many binders K1 has open: the next one's variable is this deep.
-    pub k1_open: Vec<u32>,
-    /// K1's own terms and levels, which live as long as its session: in the places of `terms`
-    /// and `levels` while it runs.
-    pub k1_own_terms: Terms,
-    pub k1_own_levels: Levels,
-    /// K1: the types of closed terms that name no level parameter, checked in this session.
-    pub k1_checked: Memo,
-    /// The place of the last declaration K1 had.
-    pub k1_place: u32,
-    /// K2 (`k2.rt`), experimental too, and whether it runs in K1's place.
-    pub k2: crate::k2::K2,
-    pub k2_on: bool,
-    /// Why K1 gave the last declaration up, and for each reason how many and K1's and K0's microseconds.
-    pub k1_reason: u32,
-    /// K1's microseconds on the last value.
-    pub k1_last: u64,
-    /// Whether to name the declarations K1 was long on and gave up.
-    pub k1_tell: bool,
-    pub k1_why: Vec<u64>,
-    /// 0: K0 alone. 1: K1 first, and K0 for what K1 doesn't accept. 2: both for every
-    /// declaration, and K0's answer is the one given.
-    pub k1: u32,
-    /// How many values K1 tried and accepted; its microseconds on those it accepted and on
-    /// the others; K0's microseconds on those K1 accepted (mode 2); and how many of those K0
-    /// didn't accept.
-    pub k1_tried: u64,
-    pub k1_accepted: u64,
-    pub k1_won: u64,
-    pub k1_lost: u64,
-    pub k1_k0: u64,
-    pub k1_wrong: u64,
-    /// Counts for the experiment: values K1 made and steps of evaluation on what it accepted, and terms K0 made on the same.
-    pub k1_vals: u64,
-    pub k1_evals: u64,
-    pub k1_terms: u64,
+    /// K2, which sees a definition, a theorem or an opaque constant first where `kernels` says so,
+    /// and the steps that it may take for one, if not its own number.
+    pub k2: K2,
+    pub kernels: Kernels,
+    pub budget: u64,
+    pub tally: Tally,
     pub locals: Vec<Local>,
     /// Inside `add_inductive`: what it has declared so far of the block being added.
     pub extra: Extra,
@@ -741,13 +699,6 @@ pub struct Checker {
     pub patience: u64,
 }
 
-fn two_memos() -> Vec<Memo> {
-    let mut v = Vec::new();
-    v.push(Memo::new());
-    v.push(Memo::new());
-    v
-}
-
 /// How many lookups in `whnf_core`'s table a declaration makes before the table is for shared
 /// terms only, if fewer than one in sixteen were answered.
 const CORE_TABLE_UNTIL: u64 = 1 << 20;
@@ -761,9 +712,6 @@ const NAT_WAIT_DEPTH: u32 = 4;
 const NAT_ADD_OP: u32 = 0;
 /// How many unfoldings `unfold_alike` tries.
 const PROJ_APP_STEPS: u32 = 8;
-/// Mode 3: the terms K0 may make before K1 tries, and the steps K1 may take then.
-const K0_SHARE: usize = 1 << 20;
-const K1_LONG: u64 = 4_000_000;
 /// Whether equal pairs of the file's closed terms are remembered from one declaration to the next.
 const KEEP_EQUAL: bool = true;
 const KEPT_EQUAL_MOST: usize = 1 << 20;
@@ -784,9 +732,6 @@ impl Checker {
     pub fn new(store: &Store, known: Known) -> Result<Checker, Stop> {
         let levels = Levels::new(store)?;
         let terms = Terms::new(store, &levels);
-        let k1_own_levels = Levels::new(store)?;
-        let mut k1_own_terms = Terms::new(store, &k1_own_levels);
-        k1_own_terms.want_masks = true;
         let mut maps = Vec::new();
         let mut map_hashes = Vec::new();
         let mut k = 0;
@@ -805,7 +750,7 @@ impl Checker {
         }
         let mut nat_ops = Vec::new();
         nat_ops.extend_from_slice(&known.nat_ops);
-        let k2 = crate::k2::K2::new(store, Levels::new(store)?, known, &nat_ops);
+        let k2 = K2::new(store, Levels::new(store)?, known, &nat_ops);
         Ok(Checker {
             levels,
             terms,
@@ -813,46 +758,15 @@ impl Checker {
             map_hashes,
             pairs,
             pair_hashes,
-            values: Values::new(),
-            k1_types: two_memos(),
-            k1_vtypes: crate::value::Side::new(),
-            k1_cores: crate::value::Side::new(),
-            k1_unfolded: crate::value::Side::new(),
-            k1_bodies: crate::term::Memo::new(),
-            kept_equal: crate::term::Memo::new(),
-            k1_rules: crate::term::Memo::new(),
-            k1_cases: crate::value::Side::new(),
+            kept_equal: Memo::new(),
+            cases: Memo::new(),
             core_asked: 0,
             nat_wait: 0,
-            soft: 0,
-            soft_hit: false,
             core_found: 0,
-            k1_full: crate::value::Side::new(),
-            k1_equal: Memo::new(),
-            k1_unequal: Memo::new(),
-            k1_fuel: 0,
-            k1_budget: 0,
-            k1_open: Vec::new(),
-            k1_own_terms,
-            k1_own_levels,
-            k1_checked: Memo::new(),
-            k1_place: 0,
             k2,
-            k2_on: false,
-            k1_reason: 0,
-            k1_last: 0,
-            k1_tell: false,
-            k1_why: Vec::zeroed(64),
-            k1: 0,
-            k1_tried: 0,
-            k1_accepted: 0,
-            k1_won: 0,
-            k1_lost: 0,
-            k1_k0: 0,
-            k1_wrong: 0,
-            k1_vals: 0,
-            k1_evals: 0,
-            k1_terms: 0,
+            kernels: Kernels::K0,
+            budget: 0,
+            tally: Tally::new(),
             locals: Vec::new(),
             extra: Extra { decls: Vec::new(), words: Vec::new(), names: 0, of: Memo::new() },
             occ: Memo::new(),
@@ -1088,11 +1002,6 @@ impl Checker {
 
     fn down(&mut self) -> Result<(), Stop> {
         self.depth += 1;
-        if self.soft != 0 && self.terms.made_count() > self.soft {
-            // Mode 3: K0 has made its share of terms on this declaration; K1 is to try.
-            self.soft_hit = true;
-            return Err(Stop::Later);
-        }
         if self.depth > DEPTH { Err(Stop::TooDeep) } else { self.room() }
     }
 
@@ -2477,6 +2386,109 @@ impl Checker {
         }
     }
 
+    /// Whether the definition `d` is a `casesOn` by its value, whatever its name: functions
+    /// of the parameters, a motive, the indices, the premise and a minor premise for each
+    /// constructor, over the recursor at the same parameters, indices and premise, with
+    /// each minor premise passed as it is or under the binders of the constructor's fields
+    /// and of the results for them, applied to the fields alone. Then the recursor's rule
+    /// gives the minor premise at the fields, and nothing else of the definition is read.
+    fn is_cases(&mut self, s: &Store, env: &Env, d: usize) -> bool {
+        let mut t = self.decl(s, d).value;
+        let mut n = 0_usize;
+        while self.look(s, t).kind == LAM {
+            t = self.look(s, t).b;
+            n += 1;
+        }
+        let mut args: Vec<u32> = Vec::new();
+        let head = self.look(s, self.args_of(s, t, &mut args));
+        if head.kind != CONST {
+            return false;
+        }
+        let Some(rd) = self.find(s, env, head.a) else { return false };
+        let rec = self.decl(s, rd);
+        if rec.kind != DeclKind::Rec || rec.flags & K != 0 {
+            return false;
+        }
+        let more = rec.more as usize;
+        let p = self.word(s, more) as usize;
+        let x = self.word(s, more + 1) as usize;
+        let m = self.word(s, more + 3) as usize;
+        if self.word(s, more + 2) != 1 || n != p + 2 + x + m || args.len() != n {
+            return false;
+        }
+        let rules = more + 5 + self.word(s, more + 4) as usize;
+        if self.word(s, rules) as usize != m {
+            return false;
+        }
+        // The variable of the definition's binder `j`, seen from under `under` more binders.
+        let mut j = 0;
+        while j < p {
+            let a = self.look(s, args[j]);
+            if a.kind != BVAR || a.a as usize != n - 1 - j {
+                return false;
+            }
+            j += 1;
+        }
+        let mut i = 0;
+        while i < m {
+            let fields = self.word(s, rules + 1 + 3 * i + 1) as usize;
+            let mut a = args[p + 1 + i];
+            let mut under = 0_usize;
+            while self.look(s, a).kind == LAM {
+                a = self.look(s, a).b;
+                under += 1;
+            }
+            let mut inner: Vec<u32> = Vec::new();
+            let f = self.look(s, self.args_of(s, a, &mut inner));
+            if f.kind != BVAR || f.a as usize != m - 1 - i + under {
+                return false;
+            }
+            // What the recursor's rule gives the minor premise: the fields, then the result for
+            // each recursive one. All of it has to be bound here and the results dropped, or
+            // they would be missing from what `cases_direct` gives. `recOn` passes the premise
+            // as it is; and with binders for the fields alone, or only some of the results, the
+            // rest is given to the premise too. Neither is a `casesOn`, and taking the second
+            // for one was a way to prove `False`.
+            let mut rhs = self.word(s, rules + 1 + 3 * i + 2);
+            while self.look(s, rhs).kind == LAM {
+                rhs = self.look(s, rhs).b;
+            }
+            let mut given: Vec<u32> = Vec::new();
+            let g = self.look(s, self.args_of(s, rhs, &mut given));
+            if g.kind != BVAR || given.len() < fields {
+                return false;
+            }
+            if under == 0 {
+                if inner.len() != 0 || given.len() != fields {
+                    return false;
+                }
+            } else {
+                if under != given.len() || inner.len() != fields {
+                    return false;
+                }
+                let mut k = 0;
+                while k < fields {
+                    let b = self.look(s, inner[k]);
+                    if b.kind != BVAR || b.a as usize != under - 1 - k {
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        j = 0;
+        while j <= x {
+            // The indices, then the premise: binders `p + 1 + j` of the definition.
+            let a = self.look(s, args[p + 1 + m + j]);
+            if a.kind != BVAR || a.a as usize != n - 1 - (p + 1 + j) {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
     /// A `casesOn` at a constructor's application, in `whnf`: the minor premise at the fields,
     /// which is what unfolding it, the recursor's rule and the betas after them come to, with
     /// none of the terms between made. Only for a type with no proofs, where Lean reads
@@ -2491,11 +2503,11 @@ impl Checker {
         if self.decl(s, d).kind != DeclKind::Def {
             return Ok(None);
         }
-        let shape = match self.k1_cases.get(d as u32) {
+        let shape = match self.cases.get(d as u64) {
             Some(known) => known,
             None => {
-                let is = if self.k1_cases_shape(s, env, d) { 2 } else { 1 };
-                self.k1_cases.put(d as u32, is);
+                let is = if self.is_cases(s, env, d) { 2 } else { 1 };
+                self.cases.put(d as u64, is);
                 is
             }
         };
@@ -3036,11 +3048,6 @@ impl Checker {
     fn lazy_delta_reduction_step(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
         let d_t = self.is_delta(s, env, *t_n);
         let d_u = self.is_delta(s, env, *u_n);
-        if self.trace && self.k1 != 0 {
-            let nt = match d_t { Some(d) => name_text(s, s.decls[d].name), None => String::from("-") };
-            let nu = match d_u { Some(d) => name_text(s, s.decls[d].name), None => String::from("-") };
-            eprintln!("k0 same: {} and {}", nt, nu);
-        }
         match (d_t, d_u) {
             (None, None) => return Ok(UNKNOWN),
             (Some(_), None) => match self.try_unfold_proj_app(s, env, *u_n)? {
@@ -3380,83 +3387,30 @@ impl Checker {
             // An unsafe definition may name itself, and a partial one comes in `add_mutual`.
             return Err(Stop::Later);
         }
-        if self.k1 == 3 && self.v438 {
-            // K0 up to `K0_SHARE` terms; past that K1 with `K1_LONG` steps, where it is from
-            // tens to hundreds of times faster on Mathlib's slowest proofs and slower or lost
-            // on others; then K0 with no bound.
-            self.soft = K0_SHARE;
-            self.soft_hit = false;
-            let r = self.check_plain_k0(s, env, d);
-            self.soft = 0;
-            if !self.soft_hit {
-                return r;
-            }
-            self.soft_hit = false;
-            let asked = self.k1_budget;
-            if asked == 0 {
-                self.k1_budget = K1_LONG;
-            }
-            let started = std::time::Instant::now();
-            let yes = self.k1_decl(s, env, d);
-            let took = started.elapsed().as_micros() as u64;
-            self.k1_budget = asked;
-            self.k1_tried += 1;
-            if yes {
-                self.k1_accepted += 1;
-                self.k1_won += took;
-                return Ok(());
-            }
-            self.k1_lost += took;
-            let w = (self.k1_reason & 15) as usize;
-            self.k1_why[w] += 1;
-            self.k1_why[16 + w] += took;
-            let started = std::time::Instant::now();
-            let r = self.check_plain_k0(s, env, d);
-            self.k1_why[32 + w] += started.elapsed().as_micros() as u64;
-            return r;
+        if self.kernels == Kernels::K0 {
+            return self.check_plain_k0(s, env, d);
         }
-        let mut k1_yes = false;
-        if self.k1 != 0 && self.v438 {
-            // K1 on the type and the value; then K0 on all of it from nothing, unless K1's
-            // answer is to be taken.
-            let started = std::time::Instant::now();
-            k1_yes = self.k1_decl(s, env, d);
-            let took = started.elapsed().as_micros() as u64;
-            self.k1_tried += 1;
-            self.k1_last = took;
-            let (steps, made) = if self.k2_on { (self.k2.heap.evaluated(), self.k2.heap.made()) } else { (self.values.steps, self.values.made()) };
-            self.k1_why[55] += steps;
-            if k1_yes {
-                self.k1_accepted += 1;
-                self.k1_won += took;
-                self.k1_vals += made as u64;
-                self.k1_evals += steps;
-                if self.k1 == 1 {
-                    return Ok(());
-                }
-            } else {
-                self.k1_lost += took;
-                let w = (self.k1_reason & 15) as usize;
-                self.k1_why[w] += 1;
-                self.k1_why[16 + w] += took;
-            }
+        let start = self.tally.start();
+        let yes = self.k2.decl(s, env, d, self.limit, self.budget);
+        let took = self.tally.since(start);
+        if yes && self.kernels == Kernels::K2First {
+            self.tally.accept(took, 0, true);
+            return Ok(());
         }
-        let started = std::time::Instant::now();
+        let start = self.tally.start();
         let r = self.check_plain_k0(s, env, d);
-        if self.k1 != 0 && !k1_yes {
-            let w = (self.k1_reason & 15) as usize;
-            let k0_took = started.elapsed().as_micros() as u64;
-            self.k1_why[32 + w] += k0_took;
-            if self.k1_tell {
-                eprintln!("k1 gave up, reason {}: K1 {} ms, K0 {} ms, {}", w, self.k1_last / 1000, k0_took / 1000, name_text(s, decl.name));
+        let k0_took = self.tally.since(start);
+        if yes {
+            // Once another declaration has failed, K0 stops wherever it is.
+            let agreed = r.is_ok() || env.is_moot(self.limit);
+            self.tally.accept(took, k0_took, agreed);
+            if !agreed {
+                eprintln!("K2 accepted what K0 doesn't: {}", name_text(s, decl.name));
             }
-        }
-        if k1_yes {
-            self.k1_k0 += started.elapsed().as_micros() as u64;
-            self.k1_terms += self.terms.made_count() as u64;
-            if r.is_err() {
-                self.k1_wrong += 1;
-                eprintln!("k1: accepted what K0 doesn't: {}", name_text(s, decl.name));
+        } else {
+            self.tally.give_up(self.k2.reason, took, k0_took);
+            if self.tally.names {
+                eprintln!("K2 gave up, reason {}: K2 {} ms, K0 {} ms, {}", self.k2.reason, took / 1000, k0_took / 1000, name_text(s, decl.name));
             }
         }
         r

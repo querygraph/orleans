@@ -5,8 +5,8 @@
 //! and gives the one number that stands for the result. An application of a function is a value
 //! like any other, and is reduced when somebody asks for its weak-head form. So an evaluation
 //! costs no more than its term is large, an argument is always a value, and nothing is delayed:
-//! K1's delayed arguments were known by where they were written, and one instance reached by
-//! two ways was two.
+//! a delayed argument would be known by where it is written, and one instance reached by two
+//! ways would be two.
 //!
 //! - A value is one record of eight words: what it is, in four, and what was found of it, in
 //!   four. One miss of the cache brings both.
@@ -612,11 +612,6 @@ impl Heap {
     /// How many arguments were evaluated for this declaration.
     pub fn evaluated(&self) -> u64 {
         (self.given - self.left) as u64
-    }
-
-    /// How many values this declaration made.
-    pub fn made(&self) -> usize {
-        self.vals.len() - self.began
     }
 
     pub fn look(&self, v: u32) -> Value {

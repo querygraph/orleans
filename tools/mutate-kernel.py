@@ -98,12 +98,12 @@ def one(job):
         p = subprocess.run([BIN, "check", f, "1", "--lean=format"], env=dict(os.environ, **e), capture_output=True, timeout=30)
         return p.returncode, (p.stdout + p.stderr).decode(errors="replace").strip()[:200]
     try:
-        code, said = ask(ORLEANS_K1_FUEL="500")
+        code, said = ask(ORLEANS_BUDGET="500")
         kind = {0: "pass", 1: "fail", 2: "decline"}.get(code, "CRASH%d" % code)
         if code == 1 and "of the format" in said: kind = "refused"
         note = ""
         if code == 0:
-            other, said = ask(ORLEANS_K0="1")
+            other, said = ask(ORLEANS_KERNELS="k0")
             if other != 0: kind = "BAD"; note = said + " <- " + m[1][:200]
         if not note and kind in ("pass", "fail") and (code == 0 or seed % 10 == 0):
             p = subprocess.run([LEAN, "--from-export", f], capture_output=True, timeout=60)

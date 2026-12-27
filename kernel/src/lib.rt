@@ -15,13 +15,13 @@ mod eight;
 pub mod heap;
 pub mod inductive;
 mod kept;
-pub mod k1;
 pub mod k2;
 pub mod level;
 pub mod pins;
 pub mod replay;
+mod tally;
 pub mod term;
-pub mod value;
 
+pub use check::Kernels;
 pub use level::{Levels, Stop};
-pub use replay::{Outcome, Run, replay};
+pub use replay::{Answer, Outcome, Run, replay};

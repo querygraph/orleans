@@ -157,7 +157,7 @@ def one(job):
         return q.returncode, (q.stdout + q.stderr).decode(errors="replace").strip()[:200]
     note = ''
     try:
-        a, said = ask("1"); b, said4 = ask("4"); c, said0 = ask("1", ORLEANS_K0="1")
+        a, said = ask("1"); b, said4 = ask("4"); c, said0 = ask("1", ORLEANS_KERNELS="k0")
         q = subprocess.run([LEAN, "--from-export", p], capture_output=True, timeout=10)
         lean = q.returncode; text = (q.stdout + q.stderr).decode(errors="replace").replace("\n", " ")[:260]
         what = 'takes' if a == 0 else 'refuses' if a == 1 else 'declines'

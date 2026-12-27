@@ -9,7 +9,7 @@ if [[ $# != 4 && $# != 2 ]]; then
 fi
 input=/work/big/mathlib.ndjson
 export AITP_THREADS=8
-unset ORLEANS_SLOW ORLEANS_TRACE ORLEANS_K0 ORLEANS_K1
+unset ORLEANS_SLOW ORLEANS_TRACE ORLEANS_KERNELS ORLEANS_BUDGET
 run_checker() {
     local label=$1
     shift
