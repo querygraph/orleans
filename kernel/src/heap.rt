@@ -113,8 +113,9 @@ const ROOM: u32 = 256;
 const FAR: usize = 1 << 12;
 /// Two-power of how many values are copied for the price of an argument evaluated.
 const COPIED: u32 = 1;
-/// The arrays of a session that grew them past so many values are given back.
-const KEPT: usize = 1 << 19;
+/// The arrays of a session that grew them past so many values are given back: one large
+/// declaration made them, and one of sixteen threads'.
+const KEPT: usize = 1 << 21;
 
 /// How many levels are kept from one session to the next, beside the store's.
 const LEVELS: usize = 1 << 16;
@@ -509,8 +510,6 @@ impl Heap {
     /// Forgets everything.
     pub fn reset(&mut self) {
         if self.room_for > KEPT {
-            // One large declaration made it: its memory is spread over more than the caches
-            // hold, and it is one of sixteen threads'.
             self.vals = Pages::with_room(VALUES);
             self.vals.push(NOTHING);
             self.args = stack();

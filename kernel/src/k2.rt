@@ -18,7 +18,8 @@
 //!   values made for the domains and the last bodies only (slean).
 //!
 //! What it may do and Lean may not, it doesn't: a recursor whose major premise is a proof stays
-//! as it is unless it has rule K, and so does one whose type has no large elimination.
+//! as it is unless it has rule K or the premise's type has eta, and so does one whose type has no
+//! large elimination.
 
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
@@ -41,10 +42,12 @@ const EVALS: u64 = 32;
 const PROBE: u64 = 256;
 /// How deep K2's functions call themselves.
 const DEPTH: u32 = 20_000;
-/// How many values a session may hold when a declaration starts. On Mathlib, with 8 threads, twice
-/// as many save half a percent of the instructions and take 2% longer, being more than a CPU's
-/// cache, and half as many need 3% more of them.
-const SESSION: usize = 1 << 17;
+/// How many values a session may hold when a declaration starts. With what is allowed a
+/// declaration of its own their numbers stay below 2^23. On Mathlib, with 8 threads, an eighth as
+/// many need 5% more instructions and take as long, and twice as many need 2% fewer and take 3%
+/// longer: a value is looked for next to the newest of its parts, so a CPU's cache needs to hold
+/// the new ones only.
+const SESSION: usize = 1 << 20;
 
 /// The operations on literals: one more than their place among `Heap`'s names. The first
 /// fourteen are `check::NAT_OPS`.
@@ -404,8 +407,13 @@ impl K2 {
             if name >= s.decl_of.len() || s.decl_of[name] == 0 {
                 return false;
             }
-            let info = self.info(s, s.decl_of[name] - 1);
-            return (info >> 2) & 3 == 1 && (info >> 8) & 0xffff == n && n < 0xffff;
+            let d = s.decl_of[name] - 1;
+            let info = self.info(s, d);
+            if (info >> 8) & 0xffff != n || n == 0xffff {
+                return false;
+            }
+            let said = (info >> 2) & 3;
+            return said == 1 || said == 0 && self.is_at_zero(s, d, head.b as usize);
         }
         if head.head & 15 != BVAR || head.a < inner || (head.a - inner) as usize >= outer.len() {
             return false;
@@ -418,6 +426,29 @@ impl K2 {
             binders += 1;
         }
         kind_of(s, of) == SORT && binders == n && self.zero_or_not(s, s.nodes[of as usize].a) == 1
+    }
+
+    /// Whether the type of `d` ends in a sort whose level is a parameter, and that is zero among
+    /// the levels at `at`, after their count: `outParam p` is a proposition if `p` is one.
+    fn is_at_zero(&self, s: &Store, d: u32, at: usize) -> bool {
+        let decl = s.decls[d as usize];
+        let mut end = past_mdata(s, decl.ty);
+        while kind_of(s, end) == PI {
+            end = past_mdata(s, s.nodes[end as usize].b);
+        }
+        let params = decl.params as usize;
+        let n = s.lists[params] as usize;
+        if kind_of(s, end) != SORT || n == 0 || s.lists[at] as usize != n {
+            return false;
+        }
+        let mut k = 0;
+        while k < n {
+            if self.heap.levels.is_param(s, s.nodes[end as usize].a, s.lists[params + 1 + k]) {
+                return self.zero_or_not(s, s.lists[at + 1 + k]) == 1;
+            }
+            k += 1;
+        }
+        false
     }
 
     /// 1 if a level of the store is zero, 2 if it is above zero whatever its parameters are.
@@ -1336,9 +1367,10 @@ impl K2 {
         Ok(v)
     }
 
-    /// A recursor on a constructor, `inductive_reduce_rec` by Lean 4.38's rules, or 0. For a
-    /// major premise that is a proof Lean has rule K and no reduction of the premise; here the
-    /// recursor stays.
+    /// A recursor on a constructor, `inductive_reduce_rec` by Lean 4.38's rules, or 0. A major
+    /// premise that is a proof Lean doesn't reduce. If its type has eta it is the constructor at its
+    /// projections for Lean all the same, or at its arguments. If not, Lean goes on where it is
+    /// written as a constructor's application, which a value doesn't say: here the recursor stays.
     fn iota(&mut self, s: &Store, env: &Env, w: Value, depth: u32) -> Result<u32, Stop> {
         let rec = self.rec(s, env, w.a);
         if rec.flags & R_REDUCES == 0 || w.c <= rec.major {
@@ -1371,10 +1403,12 @@ impl K2 {
             }
         }
         if rule == NONE {
-            if rec.flags & R_DATA == 0 && self.is_proof(s, env, major, depth + 1)? {
+            let mut m = major;
+            if rec.flags & R_DATA != 0 || !self.is_proof(s, env, major, depth + 1)? {
+                m = self.whnf(s, env, major, depth + 1)?;
+            } else if rec.flags & R_ETA == 0 {
                 return Ok(0);
             }
-            let mut m = self.whnf(s, env, major, depth + 1)?;
             if self.is_number(m) {
                 m = self.unary(s, env, m)?;
             }
@@ -2003,7 +2037,8 @@ impl K2 {
     }
 
     /// `try_eta_struct_core` where the constructor has all its arguments: `u` is a structure's
-    /// constructor at its fields, `t` has its type, and each projection of `t` is the field.
+    /// constructor at its fields, `t` has its type, and each projection of `t` is the field. Of
+    /// fields that are proofs that needs no look (`proofs_of`).
     fn eta_structure(&mut self, s: &Store, env: &Env, t: u32, u: u32, depth: u32) -> Result<bool, Stop> {
         let uv = self.heap.look(u);
         let applied = uv.tag() == T_APP;
@@ -2028,8 +2063,13 @@ impl K2 {
         if !self.same(s, env, tt, ut, depth + 1)? {
             return Ok(false);
         }
+        let proofs = self.proofs_of(s, h.a);
         let mut k = 0;
         while k < fields {
+            if params + k < 31 && (proofs >> (params + k)) & 1 != 0 {
+                k += 1;
+                continue;
+            }
             let p = self.heap.projection(name, k, t);
             let field = self.heap.args[(uv.b + params + k) as usize];
             if !self.same(s, env, p, field, depth + 1)? {
