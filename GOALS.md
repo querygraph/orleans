@@ -1354,6 +1354,13 @@ Lean 4.38 and Mathlib. The separate guarded 16-thread Mathlib 4.37 run
 accepted. This branch adds the new harness to the candidate without changing
 the checker sources.
 
+**Arena submission, 2026-12-26.** [PR 614](https://github.com/leanprover/lean-kernel-arena/pull/614)
+now pins `2a9cb40` from `main` as version `2026-12-26.5`. The [Arena checker
+job](https://github.com/leanprover/lean-kernel-arena/actions/runs/52062235598/job/160978219544)
+at head `59ed22d` produced 505 results. Of these 491 were correct, 10 allowed
+either verdict and four were declined. None timed out. The nested case
+rejected `Box` in 15.9 ms. Large Mathlib timings above are local.
+
 ### Next
 
 1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our
