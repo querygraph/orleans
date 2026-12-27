@@ -1,0 +1,190 @@
+//! Up to eight words at once: the values that a term reads of a frame are brought together with a
+//! look at a table, and kept, compared and hashed as two vectors.
+//!
+//! Most of what is evaluated reads variables that are neighbours: of the applications of Mathlib
+//! that read any, nearly all read them among eight in a row.
+
+use std::mem;
+use std::simd::prelude::*;
+
+type Half = Simd<u8, 16>;
+
+/// Up to eight words, the first first, and zeros after them.
+#[derive(Clone, Copy, Drop)]
+pub struct Eight {
+    lo: Half,
+    hi: Half,
+}
+
+/// A place that no byte of a half has, which gives a zero.
+const NONE: u8 = 0xff;
+
+/// For the first four of eight words and the set of those wanted, bit 3 for the first: the places
+/// of their bytes, with nothing between them.
+static FIRST: [[u8; 16]; 16] = first();
+/// For the last four words and the set of those wanted of all eight, bit 7 for the first: the
+/// same, after as many words as are wanted of the first four. The second half follows the first.
+static LAST: [[u8; 32]; 256] = last();
+/// Ones in the first words, as many as the index says.
+static ONLY: [[u8; 32]; 9] = only();
+
+const fn first() -> [[u8; 16]; 16] {
+    let mut all = [[NONE; 16]; 16];
+    let mut set = 0;
+    while set < 16 {
+        let mut n = 0;
+        let mut word = 0;
+        while word < 4 {
+            if (set >> (3 - word)) & 1 != 0 {
+                let mut k = 0;
+                while k < 4 {
+                    all[set][4 * n + k] = (4 * word + k) as u8;
+                    k += 1;
+                }
+                n += 1;
+            }
+            word += 1;
+        }
+        set += 1;
+    }
+    all
+}
+
+const fn last() -> [[u8; 32]; 256] {
+    let mut all = [[NONE; 32]; 256];
+    let mut set = 0;
+    while set < 256 {
+        let mut n = 0;
+        let mut word = 0;
+        while word < 8 {
+            if (set >> (7 - word)) & 1 != 0 {
+                if word >= 4 {
+                    let mut k = 0;
+                    while k < 4 {
+                        all[set][4 * n + k] = (4 * (word - 4) + k) as u8;
+                        k += 1;
+                    }
+                }
+                n += 1;
+            }
+            word += 1;
+        }
+        set += 1;
+    }
+    all
+}
+
+const fn only() -> [[u8; 32]; 9] {
+    let mut all = [[0; 32]; 9];
+    let mut n = 0;
+    while n < 9 {
+        let mut k = 0;
+        while k < 4 * n {
+            all[n][k] = 0xff;
+            k += 1;
+        }
+        n += 1;
+    }
+    all
+}
+
+/// The four words at `at`.
+#[inline(always)]
+unsafe fn half(at: *const u32) -> Half {
+    (at as *const Half).read_unaligned()
+}
+
+impl Eight {
+    pub fn none() -> Eight {
+        Eight { lo: Simd::splat(0), hi: Simd::splat(0) }
+    }
+
+    /// Those of the eight words at `at` that `set` has, below 256; bit 0 is the last of them.
+    #[inline(always)]
+    pub unsafe fn among(at: *const u32, set: usize) -> Eight {
+        let places = LAST.as_ptr().add(set) as *const u32;
+        let first = half(FIRST.as_ptr().add(set >> 4) as *const u32);
+        let last = half(at.add(4));
+        Eight { lo: half(at).swizzle_dyn(first) | last.swizzle_dyn(half(places)), hi: last.swizzle_dyn(half(places.add(4))) }
+    }
+
+    /// The first `n` of the eight words at `at`, eight at most.
+    #[inline(always)]
+    pub unsafe fn start(at: *const u32, n: usize) -> Eight {
+        let only = ONLY.as_ptr().add(n) as *const u32;
+        Eight { lo: half(at) & half(only), hi: half(at.add(4)) & half(only.add(4)) }
+    }
+
+    /// Writes all eight.
+    #[inline(always)]
+    pub unsafe fn write(self, at: *mut u32) {
+        (at as *mut Half).write_unaligned(self.lo);
+        (at.add(4) as *mut Half).write_unaligned(self.hi);
+    }
+
+    #[inline(always)]
+    pub fn is(&self, other: &Eight) -> bool {
+        (self.lo.simd_eq(other.lo) & self.hi.simd_eq(other.hi)).to_bitmask() == 0xffff
+    }
+
+    /// Two numbers that depend on every word. Words are below 2^23, so the second half's are moved
+    /// up by as many bits as they have to spare: a word that comes twice doesn't cancel.
+    #[inline(always)]
+    pub fn folded(self) -> [u64; 2] {
+        unsafe {
+            let hi: Simd<u32, 4> = mem::transmute(self.hi);
+            let lo: Simd<u32, 4> = mem::transmute(self.lo);
+            mem::transmute(lo ^ (hi << Simd::splat(9)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(e: Eight) -> [u32; 8] {
+        let mut out = [7; 8];
+        unsafe { e.write(out.as_mut_ptr()) };
+        out
+    }
+
+    #[test]
+    fn those_wanted_come_first() {
+        let eight = [11u32, 0x7f_ffff, 13, 0x12_3456, 15, 16, 0x40_0000, 18];
+        let mut set = 0;
+        while set < 256 {
+            let mut want = [0u32; 8];
+            let mut n = 0;
+            for k in 0..8 {
+                if (set >> (7 - k)) & 1 != 0 {
+                    want[n] = eight[k];
+                    n += 1;
+                }
+            }
+            let got = unsafe { Eight::among(eight.as_ptr(), set) };
+            assert!(words(got) == want, "{}", set);
+            assert!(got.is(&unsafe { Eight::start(want.as_ptr(), n) }));
+            assert!(got.is(&unsafe { Eight::start(want.as_ptr(), 8) }));
+            set += 1;
+        }
+    }
+
+    #[test]
+    fn one_word_more_or_less_is_seen() {
+        let eight = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        for n in 0..9 {
+            let some = unsafe { Eight::start(eight.as_ptr(), n) };
+            for m in 0..9 {
+                assert!(some.is(&unsafe { Eight::start(eight.as_ptr(), m) }) == (n == m));
+            }
+            for k in 0..n {
+                let mut other = eight;
+                other[k] ^= 1 << 22;
+                let other = unsafe { Eight::start(other.as_ptr(), n) };
+                assert!(!some.is(&other));
+                assert!(some.folded() != other.folded());
+            }
+        }
+    }
+}

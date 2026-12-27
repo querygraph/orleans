@@ -11,6 +11,7 @@
 //! nested and the quotient (`inductive`), driven by `replay`.
 
 pub mod check;
+mod eight;
 pub mod heap;
 pub mod inductive;
 pub mod k1;
