@@ -9,7 +9,13 @@ use std::simd::prelude::*;
 
 type Half = Simd<u8, 16>;
 
-/// Up to eight words, the first first, and zeros after them.
+/// Up to four words, the first first, and zeros after them.
+#[derive(Clone, Copy, Drop)]
+pub struct Four {
+    words: Half,
+}
+
+/// Up to eight.
 #[derive(Clone, Copy, Drop)]
 pub struct Eight {
     lo: Half,
@@ -19,51 +25,26 @@ pub struct Eight {
 /// A place that no byte of a half has, which gives a zero.
 const NONE: u8 = 0xff;
 
-/// For the first four of eight words and the set of those wanted, bit 3 for the first: the places
-/// of their bytes, with nothing between them.
-static FIRST: [[u8; 16]; 16] = first();
-/// For the last four words and the set of those wanted of all eight, bit 7 for the first: the
-/// same, after as many words as are wanted of the first four. The second half follows the first.
-static LAST: [[u8; 32]; 256] = last();
+/// For each set of eight words, bit 7 for the first, how to bring those of it together. The second
+/// four words are moved by the first and the second row, the first four by the third: what is
+/// wanted of the first four comes first, and goes past the first half never.
+static PLACES: [[u8; 64]; 256] = places();
 /// Ones in the first words, as many as the index says.
 static ONLY: [[u8; 32]; 9] = only();
 
-const fn first() -> [[u8; 16]; 16] {
-    let mut all = [[NONE; 16]; 16];
-    let mut set = 0;
-    while set < 16 {
-        let mut n = 0;
-        let mut word = 0;
-        while word < 4 {
-            if (set >> (3 - word)) & 1 != 0 {
-                let mut k = 0;
-                while k < 4 {
-                    all[set][4 * n + k] = (4 * word + k) as u8;
-                    k += 1;
-                }
-                n += 1;
-            }
-            word += 1;
-        }
-        set += 1;
-    }
-    all
-}
-
-const fn last() -> [[u8; 32]; 256] {
-    let mut all = [[NONE; 32]; 256];
+const fn places() -> [[u8; 64]; 256] {
+    let mut all = [[NONE; 64]; 256];
     let mut set = 0;
     while set < 256 {
         let mut n = 0;
         let mut word = 0;
         while word < 8 {
             if (set >> (7 - word)) & 1 != 0 {
-                if word >= 4 {
-                    let mut k = 0;
-                    while k < 4 {
-                        all[set][4 * n + k] = (4 * (word - 4) + k) as u8;
-                        k += 1;
-                    }
+                let row = if word < 4 { 32 } else { 0 };
+                let mut k = 0;
+                while k < 4 {
+                    all[set][row + 4 * n + k] = (4 * (word % 4) + k) as u8;
+                    k += 1;
                 }
                 n += 1;
             }
@@ -94,18 +75,41 @@ unsafe fn half(at: *const u32) -> Half {
     (at as *const Half).read_unaligned()
 }
 
+impl Four {
+    pub fn none() -> Four {
+        Four { words: Simd::splat(0) }
+    }
+
+    /// Those of the four words before `end` that `set` has, below 16; bit 0 is the last of them.
+    #[inline(always)]
+    pub unsafe fn among(end: *const u32, set: usize) -> Four {
+        Four { words: half(end.sub(4)).swizzle_dyn(half(PLACES.as_ptr().add(set) as *const u32)) }
+    }
+
+    #[inline(always)]
+    pub fn is(&self, other: &Four) -> bool {
+        self.words.simd_eq(other.words).to_bitmask() == 0xffff
+    }
+
+    /// The first two words as a number, and the others.
+    #[inline(always)]
+    pub fn numbers(self) -> [u64; 2] {
+        unsafe { mem::transmute(self.words) }
+    }
+}
+
 impl Eight {
     pub fn none() -> Eight {
         Eight { lo: Simd::splat(0), hi: Simd::splat(0) }
     }
 
-    /// Those of the eight words at `at` that `set` has, below 256; bit 0 is the last of them.
+    /// Those of the eight words before `end` that `set` has, below 256; bit 0 is the last of them.
     #[inline(always)]
-    pub unsafe fn among(at: *const u32, set: usize) -> Eight {
-        let places = LAST.as_ptr().add(set) as *const u32;
-        let first = half(FIRST.as_ptr().add(set >> 4) as *const u32);
-        let last = half(at.add(4));
-        Eight { lo: half(at).swizzle_dyn(first) | last.swizzle_dyn(half(places)), hi: last.swizzle_dyn(half(places.add(4))) }
+    pub unsafe fn among(end: *const u32, set: usize) -> Eight {
+        let places = PLACES.as_ptr().add(set) as *const u32;
+        let first = half(end.sub(8)).swizzle_dyn(half(places.add(8)));
+        let last = half(end.sub(4));
+        Eight { lo: first | last.swizzle_dyn(half(places)), hi: last.swizzle_dyn(half(places.add(4))) }
     }
 
     /// The first `n` of the eight words at `at`, eight at most.
@@ -162,11 +166,26 @@ mod tests {
                     n += 1;
                 }
             }
-            let got = unsafe { Eight::among(eight.as_ptr(), set) };
+            let got = unsafe { Eight::among(eight.as_ptr().add(8), set) };
             assert!(words(got) == want, "{}", set);
             assert!(got.is(&unsafe { Eight::start(want.as_ptr(), n) }));
             assert!(got.is(&unsafe { Eight::start(want.as_ptr(), 8) }));
             set += 1;
+        }
+    }
+
+    #[test]
+    fn four_are_the_last_of_eight() {
+        let eight = [1u32, 2, 3, 4, 0x7f_ffff, 0x12_3456, 15, 1 << 31];
+        for set in 0..16 {
+            let whole = unsafe { Eight::among(eight.as_ptr().add(8), set) };
+            let four = unsafe { Four::among(eight.as_ptr().add(8), set) };
+            let words = words(whole);
+            assert!(words[4..] == [0; 4]);
+            assert!(four.numbers() == [words[0] as u64 | (words[1] as u64) << 32, words[2] as u64 | (words[3] as u64) << 32]);
+            for other in 0..16 {
+                assert!(four.is(&unsafe { Four::among(eight.as_ptr().add(8), other) }) == (set == other));
+            }
         }
     }
 

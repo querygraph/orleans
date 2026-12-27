@@ -21,7 +21,7 @@
 //! as it is unless it has rule K, and so does one whose type has no large elimination.
 
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
-use crate::heap::{Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, NO, OK, OP_SHIFT, PROOF};
+use crate::heap::{larger, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
@@ -34,8 +34,8 @@ const NONE: u32 = 0xffff_ffff;
 /// How many steps K2 takes on one declaration before it leaves it to K0. On Mathlib 53
 /// declarations need more than 100,000, and 5 more than this; K0 took longer on the 48 than K2.
 const FUEL: u64 = 500_000;
-/// How many steps of evaluation for each of those.
-const EVALS: u64 = 8;
+/// How many arguments may be evaluated for each of those.
+const EVALS: u64 = 32;
 /// How many it takes on the arguments of an abbreviation before it unfolds both sides.
 const PROBE: u64 = 256;
 /// How deep K2's functions call themselves.
@@ -156,8 +156,9 @@ fn head_of(s: &Store, term: u32) -> (u32, u32) {
     (t, n)
 }
 
-fn larger(a: u32, b: u32) -> u32 {
-    if a < b { b } else { a }
+/// How many arguments may be evaluated for so many steps.
+fn evals(steps: u64) -> i64 {
+    if steps >> 56 == 0 { (steps * EVALS) as i64 } else { i64::MAX }
 }
 
 /// `check::Checker::compare_hints` on declarations of the store.
@@ -246,7 +247,7 @@ impl K2 {
         }
         self.fuel = if budget != 0 { budget } else { FUEL };
         self.eager = false;
-        self.heap.next_declaration(s, env, place, self.fuel * EVALS);
+        self.heap.next_declaration(s, env, place, evals(self.fuel));
         match self.decl_core(s, env, d) {
             Ok(()) => true,
             Err(_) => {
@@ -1695,21 +1696,25 @@ impl K2 {
         if before <= most {
             return self.same_args(s, env, x, y, depth);
         }
-        let limit = self.heap.limit;
+        let left = self.heap.left;
         let mark = self.heap.mark();
         let scope = self.heap.scope();
-        let evals = self.heap.steps + most * EVALS;
+        let evals = evals(most);
+        let own = evals < left;
         self.fuel = most;
-        self.heap.limit = if evals < limit { evals } else { limit };
+        self.heap.left = if own { evals } else { left };
         let r = self.same_args(s, env, x, y, depth);
         let used = most - self.fuel;
         self.fuel = before - used;
-        self.heap.limit = limit;
+        let ran_out = own && self.heap.left < 0;
+        if own {
+            self.heap.left += left - evals;
+        }
         match r {
             Ok(yes) => Ok(yes),
             Err(stop) => {
                 // Only the probe's own limits are forgiven: steps of either kind.
-                let out = self.reason == 1 && used == most || self.reason == 0 && self.heap.steps > evals;
+                let out = self.reason == 1 && used == most || self.reason == 0 && ran_out;
                 if !out {
                     return Err(stop);
                 }
