@@ -1687,6 +1687,20 @@ impl K2 {
         Ok(r)
     }
 
+    /// `reduce_nat` in `whnf`, for a value with variables in it whose arguments are numbers all
+    /// the same, or 0. A comparison doesn't look for that (`lazy_delta_reduction`), and `unfold`
+    /// has the values without variables, for both.
+    #[inline(always)]
+    fn computed(&mut self, s: &Store, env: &Env, w: u32, depth: u32) -> Result<u32, Stop> {
+        let val = self.heap.look(w);
+        if val.tag() != T_APP || val.top() == 0 || self.eager {
+            return Ok(0);
+        }
+        let hv = self.heap.look(val.a);
+        let op = hv.core >> OP_SHIFT;
+        if hv.tag() != T_CONST || op == 0 { Ok(0) } else { self.operate(s, env, op, Run { at: val.b, n: val.c }, depth) }
+    }
+
     /// `whnf` on a value: `core` and unfolding by turns.
     fn whnf(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
         let val = self.heap.look(v);
@@ -1710,6 +1724,11 @@ impl K2 {
         let mut w = v;
         loop {
             w = self.core(s, env, w, depth + 1)?;
+            let number = self.computed(s, env, w, depth + 1)?;
+            if number != 0 {
+                w = number;
+                break;
+            }
             let next = self.unfold(s, env, w, depth + 1)?;
             if next == NO {
                 break;
