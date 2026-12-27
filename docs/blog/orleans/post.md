@@ -2,22 +2,23 @@
 
 ![On the New Orleans waterfront at sunset, a robot, Alexy and a green alien watch a brown pelican fly past a huge golden sun. A red paddlewheel steamboat passes St. Louis Cathedral.](assets/orleans-headboard-waterfront.png)
 
-*December 26, 2026 · by Alexy Khrabrov*
+*December 26, 2026, with the results of December 27 · by Alexy Khrabrov*
 
 Orleans checks Lean proofs. It is written in [Rattle](https://rattle.fast/), and it began as a rewrite of [slean](https://github.com/vjeux/slean), which is all of Lean 4 in Rust. Its goals have said from the first day that it has to beat slean.
 
-Now it does. The [Lean Kernel Arena](https://arena.lean-lang.org/) compares programs that check Lean proofs, in public and on the same files. The largest of those files is the whole of Mathlib. Orleans gets through it in **10.71 seconds**, and slean in 10.80.
+Now it does. The [Lean Kernel Arena](https://arena.lean-lang.org/) compares programs that check Lean proofs, in public and on the same files. The largest of those files is the whole of Mathlib. In the table of December 27, Orleans gets through it in **8.35 seconds**, and slean in 10.80. No checker written in Rust is faster there.
 
-That is less than a tenth of a second, from one run each, so on another day slean could be in front again. More telling is how quickly Orleans got there. Its first commit is from 1:27 pm on Christmas Day. Its first entry was merged the next morning and took 60.7 seconds. The second was merged that same afternoon, and it is the one on the board.
+These are single runs. The next Rust checker, AITP, is only 0.15 seconds behind, so on another day it could be in front. More telling is how quickly Orleans got there. Its first commit is from 1:27 pm on Christmas Day. Its first entry was merged the next morning and took 60.7 seconds. The one on the board is its fourth, merged on the morning of December 27.
 
 ## How long does it take?
 
-Mathlib is a file of 6.7 GB there, with 838,926 declarations. Of the 35 checkers on the board, 30 get through it. These are the first twelve to finish, and then Lean's own kernel.
+Mathlib is a file of 6.7 GB there, with 838,926 declarations. Of the 37 checkers on the board, 31 get through it. These are the first twelve to finish, and then Lean's own kernel.
 
 | Checker | Written in | Mathlib | Instructions, billions | Right verdicts, of 502 |
 | --- | --- | ---: | ---: | ---: |
+| pluplu | C++ | 8.30 s | 197 | 502 |
+| **Orleans** | **Rattle** | **8.35 s** | **165** | **500** |
 | AITP | Rust | 8.50 s | 238 | 502 |
-| **Orleans** | **Rattle** | **10.71 s** | **568** | **500** |
 | slean | Rust | 10.80 s | 326 | 495 |
 | rpylean | RPython | 10.90 s | 371 | 469 |
 | BLean | Blood | 11.06 s | 468 | 502 |
@@ -27,16 +28,17 @@ Mathlib is a file of 6.7 GB there, with 838,926 declarations. Of the 35 checkers
 | soulgem | Lean | 19.51 s | 368 | 502 |
 | LeanOx | OxCaml | 21.63 s | 1,051 | 502 |
 | leap-kernel | Rust | 21.86 s | 481 | 493 |
-| kefir | Rust | 29.06 s | 559 | 502 |
 | Lean's own kernel | C++ | 649.23 s | 7,245 | 470 |
 
-These are the Arena's own measurements, one run each, as its board showed them on the evening of December 26, 2026. Each program uses as many threads as its author chose. Orleans and slean use eight, Sieve and Gruszka four. A checker with fewer than 502 right may have declined a file and not judged it wrongly. Orleans declined two of the 502 and got none wrong.
+These are the Arena's own measurements, one run each, as its board showed them on the morning of December 27, 2026. Each program uses as many threads as its author chose. The first four use eight, Sieve and Gruszka four. A checker with fewer than 502 right may have declined a file and not judged it wrongly. Orleans declined two of the 502 and got none wrong.
 
-**Thirteen of the checkers on the board are written in Rust, and Orleans finishes ahead of twelve of them.** Only AITP is faster.
+**Thirteen checkers written in Rust get through Mathlib, and Orleans finishes ahead of all thirteen.** Only [pluplu](https://github.com/firstpair/pluplu) is faster, by a twentieth of a second. It is ours too, in C++.
 
-It also finishes ahead of [BLean](https://github.com/querygraph/blean), its sibling in Blood, by a third of a second. BLean still has the better score: all 502 right, with fewer instructions.
+This order won't last. The Arena may soon [run every parallel checker with eight workers](https://github.com/leanprover/lean-kernel-arena/pull/620), and those that use four today would gain from it. slean is about to change more. The version in the table accepts one of the Arena's false proofs. Its authors have [proposed a new one](https://github.com/leanprover/lean-kernel-arena/pull/618) that gets it right and takes the same steps as Lean's own kernel, in the same order. By their measurements it takes 58 seconds.
 
-And instructions are what the Arena ranks by, not seconds. There Orleans is only **16th**. It needs 568 billion for Mathlib, and slean 326 billion. Ours take less processor time, 66 seconds against slean's 81, but there are too many of them.
+Orleans also finishes ahead of [BLean](https://github.com/querygraph/blean), its sibling in Blood, by 2.7 seconds. BLean still has the better verdicts: all 502 right.
+
+But instructions are what the Arena ranks by, not seconds. There Orleans is **6th**, up from 16th the day before. It needs 165 billion for Mathlib, about half of slean's 326 billion. Two of the five ahead of it are in Rust, lean-meat and bee-lean. They need fewer than half of our instructions, on one thread, and take 55 and 65 seconds.
 
 ## The language can prove its programs
 
@@ -60,25 +62,25 @@ The other four packages aren't proved yet. The Arena runs a build made without p
 
 Rattle follows Rust in its syntax, its types and its library. So Rust programs were the natural ones to learn from.
 
-Orleans' reader and its store of terms follow slean's. Its careful kernel follows Lean's own, in C++, function by function. Its fast kernel takes ideas from slean, [Gruszka](https://github.com/jasisz/gruszka) and [AITP](https://github.com/wogikaze/AITP), and from two that aren't in Rust: [lojok](https://github.com/pmatos/lojok), in Mojo, and our own [LeanOx](https://github.com/querygraph/leanox), in OxCaml. [A table](https://github.com/querygraph/orleans/blob/main/PORTS.md) says which file each module follows. Two of those teachers, slean and Gruszka, are among the twelve.
+Orleans' reader and its store of terms follow slean's. Its careful kernel follows Lean's own, in C++, function by function. Its fast kernel takes ideas from slean, [Gruszka](https://github.com/jasisz/gruszka) and [AITP](https://github.com/wogikaze/AITP), and from two that aren't in Rust: [lojok](https://github.com/pmatos/lojok), in Mojo, and our own [LeanOx](https://github.com/querygraph/leanox), in OxCaml. [A table](https://github.com/querygraph/orleans/blob/main/PORTS.md) says which file each module follows. Three of those teachers, slean, Gruszka and AITP, are among the thirteen.
 
 ## Only the careful kernel may say no
 
-A checker must never say yes to something false. Orleans' fast kernel can accept a declaration or give it up, and what it gives up goes to the careful one. Of Mathlib's 812,805 definitions and theorems, that was 703. We also had the careful kernel check the other 812,102, and it accepted every one.
+A checker must never say yes to something false. Orleans' fast kernel can accept a declaration or give it up, and what it gives up goes to the careful one. Of Mathlib's 812,805 definitions and theorems, that was 552. We also had the careful kernel check the other 812,253, and it accepted every one.
 
 ## A workshop around rattle.fast
 
 Rattle came without a package registry. We built one, and the tools to go with it, around [rattle.fast](https://rattle.fast/), our independent guide to the language. The guide comes with thirteen books, all free to read.
 
 - **[rat](https://github.com/querygraph/rat)** is the package manager. It builds, tests and proves, on a Mac too.
-- **[The den](https://den.rattle.fast/)** is the registry. It proves each Rattle package itself before letting it in, and proves them all again every night. There are 25 today.
+- **[The den](https://den.rattle.fast/)** is the registry. It proves each Rattle package itself before letting it in, and proves them all again every night. There are 26 today.
 - **[Rox](https://github.com/querygraph/rox)** checks Rust with Rattle's prover, and changes Rust crates so that Rattle can read more of them. The den has 290 Rust crates, 192 of them proved.
 
-**rat and the den are now multilingual.** Since today they take packages for [Blood](https://blood.fast/) too, and the first one is in. One signature covers both languages, and a change in either has to pass the checks of the whole den. As far as we know, it is the first registry that proves packages in more than one language.
+**rat and the den are now multilingual.** Since December 26 they take packages for [Blood](https://blood.fast/) too, and the first one is in. One signature covers both languages, and a change in either has to pass the checks of the whole den. As far as we know, it is the first registry that proves packages in more than one language.
 
-Tools need a demanding customer, and Orleans is ours. It is 22,000 lines of Rattle in five packages, built and tested with rat. Its big-number package is now in the den as [orleans_nat](https://den.rattle.fast/p/orleans_nat.html). Run `rat add orleans_nat`, and your own Rattle program has it.
+Tools need a demanding customer, and Orleans is ours. It is 28,000 lines of Rattle in five packages, built and tested with rat. Its big-number package is now in the den as [orleans_nat](https://den.rattle.fast/p/orleans_nat.html). Run `rat add orleans_nat`, and your own Rattle program has it.
 
-Orleans also finds what is missing. slean does its big numbers with a Rust crate, num-bigint. The den has a copy that Rox changed, but Rattle can't compile it yet, so we wrote our own. And `rat run` can't hand a file to a program, which is awkward for one whose whole job is to read a file. Both gaps are still open. They are on [our list](https://github.com/querygraph/orleans/blob/main/UPSTREAM.md), and since rat, Rox and the den are ours too, that is where we fix them.
+Orleans also finds what is missing. `rat run` couldn't hand a file to a program, which is awkward for one whose whole job is to read a file. A day later it can: `rat run --with FILE`. Another gap is still open. slean does its big numbers with a Rust crate, num-bigint. The den has a copy that Rox changed, but Rattle can't compile it yet, so we wrote our own. Such gaps go on [our list](https://github.com/querygraph/orleans/blob/main/UPSTREAM.md), and since rat, Rox and the den are ours too, that is where we fix them.
 
 ## What the tests caught
 
@@ -88,9 +90,11 @@ One of its shortcuts passed all 505 of the Arena's tests that we run at home, an
 
 The repaired shortcut still had a hole: it accepted a proof of `False`. We closed it before that version was merged into the Arena. The embarrassing part is that we already had a test file for just this mistake. Orleans had turned the file away for something else, a gap in its numbering, so the kernel never saw it, and we had counted that as a pass. Now every bad file has to be shown to reach the kernel.
 
+Other people's tests find what ours don't. lojok publishes 3,336 small files with their verdicts. The version on the board crashes on five of them, and all five are correct. It also takes 85 that Lean refuses: 31 equations that are true but too large for Lean, and 54 files with mistakes in their JSON. None of them proves anything false. The next version doesn't crash on any, and it takes none that Lean refuses.
+
 ## What it is not
 
-Orleans has no proof of its own correctness, and it is a day old. Use it as a second opinion, and keep Lean's own check.
+Orleans has no proof of its own correctness, and it is two days old. Use it as a second opinion, and keep Lean's own check.
 
 The cover says "Lean 4 implemented in Rattle". That is where we're going, not where we are. Orleans checks proofs that Lean has already exported. Reading Lean itself is still to come.
 
@@ -110,7 +114,9 @@ The build downloads the Rattle compiler, 158 MB. `Init` is the first part of Lea
 
 ## What we'll work on
 
-Instructions come first. The leanest checker, lojok, needs 54 billion for Mathlib. We're testing a new version tonight. On our machine it needs 311 billion, where the one on the board needs 590. It hasn't been through all of our checks yet, so it isn't in the Arena either.
+Instructions come first, because the Arena ranks by them. lojok gets through Mathlib with 52 billion, and we need 165. Our reader spends almost three times as many on a line of the file, and so does our kernel on each value that it computes.
+
+Then the clock. In the Arena, our eight threads spend almost a third of their time waiting, as far as we can tell for the file to come off the disk. In the next version they check proofs while they wait. On our own machine, with the disk slowed down to match, that takes a run from 12.3 seconds to 10.2.
 
 Then come the proofs, one package after another, until `rat prove` accepts all five.
 
