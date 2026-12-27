@@ -1,0 +1,39 @@
+orleans 0.1.0: no tests to run
+orleans_export 0.1.0
+  ✓ tests::reads_a_small_export
+  ✓ tests::resolves_what_the_kernel_never_reads
+  ✓ tests::says_when_a_mask_is_not_exact
+  ✓ tests::keeps_metadata_and_drops_zeros
+  ✓ tests::refuses_what_is_not_sound_to_store
+  ✓ tests::reads_each_kind_of_record_by_its_own_keys
+  ✓ tests::refuses_a_file_that_names_no_version
+  ✓ tests::application_runs_check_each_row
+  ✓ tests::reads_ahead_as_it_reads_in_order
+  ✓ tests::copies_are_the_same_but_for_numbers
+  ✓ tests::says_whether_constants_come_first
+  ✓ ahead::tests::deferred_applications_resume_at_the_right_row
+  ✓ copies::tests::both_masks_at_once
+  ✓ usual::tests::endings_are_the_lines_own
+  ✓ usual::tests::a_carry_gives_the_next_numbers_ending
+  ✓ usual::tests::numbers_end_where_their_digits_do
+orleans_kernel 0.1.0
+  ✓ level::tests::makes_max_and_imax_as_lean_does
+  ✓ level::tests::orders_parameters_by_name_and_not_by_id
+  ✓ level::tests::normalizes_compares_and_instantiates
+  ✓ level::tests::keeps_a_level_that_gets_its_own_objects_back
+  ✓ pins::tests::a_nat_that_is_an_axiom_is_not_leans
+  ✓ term::tests::substitutes_lifts_and_abstracts_as_lean_does
+  ✓ value::tests::evaluates_to_what_substitution_gives
+orleans_nat 0.1.0
+  ✓ tests::multiplies_and_divides_as_the_slow_ways_do
+  ✓ tests::computes_as_arithmetic_does
+orleans_term 0.1.0
+  ✓ expr::tests::spine_summary_never_truncates
+26 passed, 0 failed, in 28.6 s
+no verdict: corner-cases/level-index-out-of-order (decline, the Arena expects unknown)
+no verdict: corner-cases/sparse-name-index (decline, the Arena expects unknown)
+no verdict: perf/discarded-argument-chain (decline, the Arena expects unknown)
+no verdict: renovation/169_byteArrayNotString (decline, the Arena expects unknown)
+505 tests: 0 wrong, 4 without a verdict
+# a988d5737a82a0aa /work/ordeal395/aitp2/candidate
+Orleans says what both Leans say on 114 cases.

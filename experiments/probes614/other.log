@@ -1,0 +1,9 @@
+RUN shard 04:38:09 6.51 6.08 5.99
+accepted
+TIME shard 18.66 127.13 11.53 3787840
+RUN epoch 04:38:27 6.87 6.18 6.03
+accepted
+TIME epoch 18.05 124.00 11.22 3775716
+RUN swap 04:38:45 6.63 6.19 6.03
+accepted
+TIME swap 18.03 119.63 12.63 4542228

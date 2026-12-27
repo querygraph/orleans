@@ -1332,6 +1332,18 @@ that proves itself would have shown the same 0 as one that is refused. And both
 kernels on the four files of format 3.1 ended at once in "declined" or
 "refused by the reader", under a heading that read like a result.
 
+**After PR 614, 2026-12-26.** In [isolated eight-thread trials](experiments/probes614/)
+the reader packed both variable masks in one lookup and filled the ready
+prefix of an application run before handling deferred rows. Four Mathlib
+runs each, with the order reversed, averaged 18.11 s for `d373a44` and
+18.31 s for the Arena build of AITP. Two controls of the queued `97d5430`
+averaged 18.12 s. The difference is small relative to the spread.
+The new code reduced whole-checker instructions from 272.33 G to 266.55 G
+on our counter at a cost of 486 MiB of peak RSS. Smaller tables cost the
+evaluator much of what they saved the reader. All 26 unit tests and 114
+regression cases passed, 505 Arena cases gave the same four declines and
+no wrong verdicts, and the slow check agreed on 43,302,023 copies.
+
 ### Next
 
 1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our

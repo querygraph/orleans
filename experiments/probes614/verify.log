@@ -1,0 +1,30 @@
+RUN leaf-v 04:36:39 7.54 6.18 6.02
+Lean 4.38.0-rc1, lean4export format 3.2.0
+names 4762517, levels 52445, expressions 113031998, declarations 838926 (blocks 820355)
+axioms 4, definitions 235623, theorems 573487, opaques 3695, quotient 4, inductives 7575, constructors 10822, recursors 7716
+closed 4887023, loose bound over 32: 8115759, over 64: 1623106, largest 456, masks not exact 8997288
+applications 96148416, whole spines 31414343, of at most 4 arguments 18008196, at most 8: 29387706, longest 321
+read 6744548877 bytes, 118667316 records on 8 threads in 4330 ms (decode 1227 ms, resolve 2985 ms)
+digest 16333191881967143535
+copies 43302023 own 69729519 variables 456 later 1465140 BAD 0
+TIME leaf-v 15.50 36.24 6.19 4542020
+RUN epoch-v 04:36:54 6.57 6.04 5.97
+Lean 4.38.0-rc1, lean4export format 3.2.0
+names 4762517, levels 52445, expressions 113031998, declarations 838926 (blocks 820355)
+axioms 4, definitions 235623, theorems 573487, opaques 3695, quotient 4, inductives 7575, constructors 10822, recursors 7716
+closed 4887023, loose bound over 32: 8115759, over 64: 1623106, largest 456, masks not exact 8997288
+applications 96148416, whole spines 31414343, of at most 4 arguments 18008196, at most 8: 29387706, longest 321
+read 6744548877 bytes, 118667316 records on 8 threads in 3326 ms (decode 1227 ms, resolve 2088 ms)
+digest 16333191881967143535
+copies 21323229 own 91708313 variables 456 later 1053924 BAD 0
+TIME epoch-v 10.13 26.28 4.69 3444432
+RUN shard-v 04:37:04 6.15 5.97 5.95
+Lean 4.38.0-rc1, lean4export format 3.2.0
+names 4762517, levels 52445, expressions 113031998, declarations 838926 (blocks 820355)
+axioms 4, definitions 235623, theorems 573487, opaques 3695, quotient 4, inductives 7575, constructors 10822, recursors 7716
+closed 4887023, loose bound over 32: 8115759, over 64: 1623106, largest 456, masks not exact 8997288
+applications 96148416, whole spines 31414343, of at most 4 arguments 18008196, at most 8: 29387706, longest 321
+read 6744548877 bytes, 118667316 records on 8 threads in 2594 ms (decode 1159 ms, resolve 1424 ms)
+digest 16333191881967143535
+copies 13902727 own 99128815 variables 456 later 105134 BAD 0
+TIME shard-v 8.16 18.62 5.32 3414392

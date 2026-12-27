@@ -1,0 +1,18 @@
+RUN base 04:32:42 0.72 2.11 4.83
+accepted
+TIME base 27.80 179.12 18.26 4045528
+RUN leaf 04:33:10 5.34 3.11 5.09
+accepted
+TIME leaf 33.88 209.34 22.22 4538468
+RUN aitp 04:33:44 11.70 4.97 5.64
+checked 820355 declaration(s)
+TIME aitp 24.75 158.17 22.34 846060
+RUN aitp 04:34:09 11.66 5.53 5.81
+checked 820355 declaration(s)
+TIME aitp 20.04 132.00 18.99 839132
+RUN leaf 04:34:29 10.53 5.66 5.85
+accepted
+TIME leaf 18.14 120.20 12.58 4542652
+RUN base 04:34:47 10.00 5.86 5.91
+accepted
+TIME base 18.08 121.71 12.49 4042160
