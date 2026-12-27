@@ -1,0 +1,60 @@
+1 threads, 16 ms, rc=1, rejected: Box (declaration 2 of the file), reason 21
+8 threads, 19 ms, rc=1, rejected: Box (declaration 2 of the file), reason 21
+before 1 threads 7 ms rejected: Box (declaration 2050 of the file), reason 21
+before 8 threads 25 ms rejected: Box (declaration 2050 of the file), reason 21
+between 1 threads 8 ms rejected: Box (declaration 2 of the file), reason 21
+between 8 threads 27 ms rejected: Box (declaration 2 of the file), reason 21
+after 1 threads 7 ms rejected: Box (declaration 2 of the file), reason 21
+after 8 threads 28 ms rejected: Box (declaration 2 of the file), reason 21
+control 1 threads 7 ms accepted
+control 8 threads 24 ms accepted
+note: this build checks no proof, so no theorem covers it
+Built /work/ordeal395/aitp2/x2a9cb405-again
+dba49538e980b760846c46d0912609a9e92e1fdd29673495397123e3fb80678f  /work/ordeal395/aitp2/x2a9cb405
+orleans 0.1.0: no tests to run
+orleans_export 0.1.0
+  ✓ tests::reads_a_small_export
+  ✓ tests::resolves_what_the_kernel_never_reads
+  ✓ tests::says_when_a_mask_is_not_exact
+  ✓ tests::keeps_metadata_and_drops_zeros
+  ✓ tests::refuses_what_is_not_sound_to_store
+  ✓ tests::reads_each_kind_of_record_by_its_own_keys
+  ✓ tests::refuses_a_file_that_names_no_version
+  ✓ tests::application_runs_check_each_row
+  ✓ tests::reads_ahead_as_it_reads_in_order
+  ✓ tests::copies_are_the_same_but_for_numbers
+  ✓ tests::says_whether_constants_come_first
+  ✓ ahead::tests::deferred_applications_resume_at_the_right_row
+  ✓ copies::tests::both_masks_at_once
+  ✓ usual::tests::endings_are_the_lines_own
+  ✓ usual::tests::a_carry_gives_the_next_numbers_ending
+  ✓ usual::tests::numbers_end_where_their_digits_do
+orleans_kernel 0.1.0
+  ✓ eight::tests::those_wanted_come_first
+  ✓ eight::tests::one_word_more_or_less_is_seen
+  ✓ level::tests::makes_max_and_imax_as_lean_does
+  ✓ level::tests::orders_parameters_by_name_and_not_by_id
+  ✓ level::tests::normalizes_compares_and_instantiates
+  ✓ level::tests::keeps_a_level_that_gets_its_own_objects_back
+  ✓ level::tests::cuts_entries_as_lean_does
+  ✓ pins::tests::a_nat_that_is_an_axiom_is_not_leans
+  ✓ term::tests::substitutes_lifts_and_abstracts_as_lean_does
+  ✓ value::tests::evaluates_to_what_substitution_gives
+orleans_nat 0.1.0
+  ✓ tests::multiplies_and_divides_as_the_slow_ways_do
+  ✓ tests::computes_as_arithmetic_does
+orleans_term 0.1.0
+  ✓ expr::tests::spine_summary_never_truncates
+29 passed, 0 failed, in 29.8 s
+# dba49538e980b760 /work/ordeal395/aitp2/x2a9cb405
+Orleans says what both Leans say on 114 cases.
+no verdict: corner-cases/level-index-out-of-order (decline, the Arena expects unknown)
+no verdict: corner-cases/sparse-name-index (decline, the Arena expects unknown)
+no verdict: perf/discarded-argument-chain (decline, the Arena expects unknown)
+SLOW: perf/ite-taken-branch-bad took 7611 ms
+SLOW: perf/magma-list-deep-n36 took 21092 ms
+SLOW: perf/magma-list-pair-n21 took 8565 ms
+SLOW: perf/short-circuit-and-bad took 8710 ms
+no verdict: renovation/169_byteArrayNotString (decline, the Arena expects unknown)
+505 tests: 0 wrong, 4 without a verdict, 4 of 5 s or more
+Sat Dec 26 21:06:01 PST 2026

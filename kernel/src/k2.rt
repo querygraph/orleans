@@ -1330,8 +1330,7 @@ impl K2 {
                     parts.push(self.heap.projection(name, k, m));
                     k += 1;
                 }
-                fields = Run { at: self.heap.args.len() as u32, n };
-                self.heap.args.extend_from_slice(&parts);
+                fields = self.heap.run_of(&parts);
                 rule = 0;
             } else {
                 return Ok(0);

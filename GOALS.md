@@ -1343,6 +1343,17 @@ Leans. [Larger versions of the nested case](experiments/replay614/) put
 2,048 more declarations at three different places to exercise parallel replay.
 They and the valid control agreed with Lean 4.38.0-rc2.
 
+**Combined candidate for PR 614, 2026-12-26.** [The two rounds](experiments/replay614/2a9cb40/)
+of eight-thread Mathlib put `2a9cb40` at 18.04 s on average, the initial
+pin `97d5430` at 18.97 s (18.72 s excluding its busy control), and the Arena
+build of AITP at 18.74 s. Peak RSS was 4.33 GiB, up from 3.86 GiB.
+The new evaluator and level simplifier passed 29 unit tests, 114 regression
+cases against both Leans and the 505 Arena cases with the usual four declines
+and no timeouts. K0 agreed with all 1,098,289 K2 acceptances across Init,
+Lean 4.38 and Mathlib. The separate guarded 16-thread Mathlib 4.37 run
+accepted. This branch adds the new harness to the candidate without changing
+the checker sources.
+
 ### Next
 
 1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our

@@ -54,7 +54,9 @@ pub const LOOSE_SHIFT: u32 = 8;
 const LOOSE: u32 = 0xffff_ffff << LOOSE_SHIFT;
 pub const MAX_LOOSE: u32 = (1 << 24) - 1;
 
+/// `head` and `a` lie together, and the evaluator reads both at once.
 #[derive(Clone, Copy, Drop)]
+#[repr(C)]
 pub struct Node {
     pub head: u32,
     pub a: u32,
