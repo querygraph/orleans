@@ -1452,6 +1452,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
         Ok(checker) => checker,
         Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0 },
     };
+    checker.has_stack(STACK);
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
     checker.k1 = run.k1;

@@ -1608,6 +1608,10 @@ impl K2 {
         if run.n != want {
             return Ok(0);
         }
+        if depth > DEPTH {
+            // Where the arguments' `core` is known already, nothing else on the way down counts.
+            return Err(self.fail(1));
+        }
         let x = self.whnf(s, env, self.heap.args[run.at as usize], depth + 1)?;
         if op == OP_SIZE || op == OP_GET {
             let bytes = self.heap.look(x);
