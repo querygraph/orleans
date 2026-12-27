@@ -1547,6 +1547,10 @@ compute; the build in the Arena takes them all. A rule for each would have been 
 and shift without variables that it makes, computes those before it accepts, and leaves the declaration to K0 if one is too large (`K2::measure`, DESIGN.md 17.8). That
 closes nine of the eleven, and costs nothing that shows on `mathlib` (166.4 G on 3 threads before and after).
 
+Astra's review of the whole then found a claim of the design that didn't hold: a function without variables kept the type that it was wanted to have, though
+that type could name a variable of a scope that had ended. No wrong acceptance came of it. Now it keeps such a type only if that has no variables, for 1.1 G
+instructions more (163.6 G on one thread), and a test goes over the types that are kept. Astra's files also showed one form more of a true equation past Lean's limit (17.8).
+
 *Waiting, once more.* A profile of a run from the disk had 4 to 5 s of the system's time in `sched_yield`: chunks arrive together, eight threads decode them
 together, and then seven wait for their turn. Now a thread's chunk waits on its desk while the thread checks declarations (18.2). Between the last chunk and the first
 check of the plan lie 133 ms on 4 threads (67 for the plan, 27 for names given twice, 13 for the prelude), and 28 ms at the end: 1.8% of the run, in which K2 could go on.
