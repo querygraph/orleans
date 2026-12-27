@@ -4,7 +4,7 @@ Start at the root of the Orleans checkout. The paths below assume Python 3.12 or
 
 ## The offline edition
 
-Run `python3 -IB book/tools/reader.py` in the checkout and open `book/build/orleans-lab.html`. This single file includes the five interactive experiments, their data and the riverfront panorama. Once built, it works on its own in a modern browser. The Arena and Lean views read recorded observations. The arithmetic and ferry use small models. The two dates exercise compares stored digests and times. The experiments below take you back to the actual programs.
+For the hosted edition, [open the six experiments](https://firstpair.org/learn/orleans/). For the offline copy, run `python3 -IB book/tools/reader.py` in the checkout and open `book/build/orleans-lab.html`. This single file includes the six interactive experiments, their data and the riverfront panorama. Once built, it works on its own in a modern browser. The Arena and Lean views read recorded observations. The arithmetic and ferry use small models. The two dates exercise compares stored digests and times. The Den exercise lets you step through a day of proofs, damage an update and choose between two dependency selections. The experiments below take you back to the actual programs.
 
 ## Ten minutes with the records
 
@@ -68,6 +68,30 @@ python3 -IB book/tools/lifts.py "$work/lifts" --lean
 
 Without `--lean` the script only writes the files. The [original twelve exports](lifts.tar.xz) came from Opus. Each copy marked `moved` has just the four quotient records moved to the end. The two columns in [the transcript](../sources/lifts.tsv) record which names worked in both positions. Here `unknown` means Lean rejected the file with the specific diagnostic `unknown constant 'Quot.lift'`. An unrelated failure stops the script.
 
+## Same file, two ways to choose a kernel
+
+The [option transcript](../sources/options.tsv) records the exact arguments, file and program digests, exit code and output for two checkers. The name exercise accounts for 96 of the rows. Look at the other four before running the following.
+
+```sh
+python3 -IB book/tools/options.py
+```
+
+To reproduce the answers, build each historical version on x86-64 Linux. This uses the same dependencies and compiler as the four-program experiment above. Run with a complete clone.
+
+```sh
+work=$(mktemp -d)
+for v in 6957560 cdbd67e
+do
+  mkdir "$work/$v"
+  git archive "$v" term/src export/src cli kernel/src nat/src tools/arena-build.sh |
+    tar xf - -C "$work/$v"
+  sh "$work/$v/tools/arena-build.sh" "$work/$v/orleans" &&
+    python3 -IB book/tools/options.py --orleans "$work/$v/orleans"
+done
+```
+
+The two numbers beside `bad_slower_power.ndjson` in the later build agree. The first refusals name different things. Where did the check by format stop?
+
 ## Give the arithmetic to a caller
 
 The three candidates begin with `nat` from `756a4fb`. Rat packs the README. The two patches therefore include the changes to that file as well as to the code and proofs. [The record](../sources/proofs.json) has the full archive hashes, the exact questions and the times on the private shelves. Each of the two drafts of 0.1.1 had its **own** shelf. Only 0.1.0 was a public release in this experiment.
@@ -118,6 +142,33 @@ git_dir=$(git rev-parse --absolute-git-dir)
 ```
 
 The first script should distinguish `Some(4294967296)` from `None`. The second should report identical executables. Compare with [the three recorded program digests](../sources/programs.sha256). The digest tells you which program ran. It says nothing about the promises made to the caller.
+
+Try the same three builds through Rat. Use its review version `ff19df5` with the same Rattle revision as above. The script tells Rat to read the profile the shell script used and checks the executable against the recorded program. It builds from a full Orleans checkout with the historical commits.
+
+```sh
+work=$(mktemp -d)
+python3 -IB book/tools/builds.py "$work/programs" --rat "$RAT"
+```
+
+Read the input and output digests in [the three reports](../sources/builds.json). Find the `orleans_nat` source in each list of units. Locate it in the project proof, then follow the packed edition into [the two customer reports](../sources/callers.json). What was the customer able to prove when the executable stayed the same?
+
+## How far did the registry get?
+
+Start with [the original history](../sources/history-before.json), the [three groups of results](../sources/shelf.json) and [the separate replay](../sources/replay.json). The Den comparison used development revision `75b11d1`. Use the following independent reconstruction from this checkout with Python alone.
+
+```sh
+python3 -IB book/tools/shelf.py
+```
+
+Count the distinct pairs of package and version seen after each group, including the old history. Now count the observations made during each group. When do the totals agree? As a separate exercise, use the proof record for `s3_requests` 0.1.0. Compare its source, its dependencies, its proof inputs and the observation time under the two selections. The replay happened later.
+
+The script tries four damaged histories and a changed choice of dependencies. It checks the record supplied with the book. It neither fetches the original archives nor repeats the prover's work. The live public history can change independently of all these files.
+
+## Compare the ferry and Rust reports
+
+Under [languages](../sources/languages/) the files `rattle.json` and `blood.json` are Rat's answers for the ferry. Compare the last Blood count with [the actual compiler report](../sources/languages/blood-report.json). Check `tests.native` and `tests.vm`. Compare the number of clauses with the number of safety checks. Find the clause on `load` that sets the bounds. Would it rule out a ferry that lets the third party in?
+
+For the Rust example, `rox.json` gives the two copies of `percent-encoding`. In `functions.json`, count the answers to each of the two questions in `asked`. Then search for `percent_encode_byte` and read the explanation on line 96 of the source as recorded by Rox. The Rust counts come from the second revised copy.
 
 ## Separate two claims in OCaml
 

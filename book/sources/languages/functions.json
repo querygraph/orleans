@@ -1,0 +1,578 @@
+{
+  "format": "verdicts-1",
+  "tool": "rox",
+  "unit": "percent-encoding 2.3.2 (revision 2), roxified",
+  "functions": [
+    {
+      "file": "src/lib.rs",
+      "function": "percent_encode_byte",
+      "line": 73,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "`..` may meet an `..`",
+          "message": "`unwrap` may meet an `Err`",
+          "file": "src/lib.rs",
+          "line": 96
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "percent_encode",
+      "line": 117,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "utf8_percent_encode",
+      "line": 136,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentEncode::next",
+      "line": 150,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the addition may overflow",
+          "message": "the addition may overflow",
+          "file": "src/lib.rs",
+          "line": 161
+        },
+        {
+          "cause": "`..` may panic, as far as Rox can tell",
+          "message": "`split_at` may panic, as far as Rox can tell",
+          "file": "src/lib.rs",
+          "line": 161
+        },
+        {
+          "cause": "`..` may meet an `..`",
+          "message": "`unwrap` may meet an `Err`",
+          "file": "src/lib.rs",
+          "line": 163
+        },
+        {
+          "cause": "`..` may meet an `..`",
+          "message": "`unwrap` may meet an `Err`",
+          "file": "src/lib.rs",
+          "line": 168
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentEncode::size_hint",
+      "line": 175,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentEncode::fmt",
+      "line": 185,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "calls `..`, which may panic",
+          "message": "calls `PercentEncode::next`, which may panic",
+          "file": "src/lib.rs",
+          "line": 186
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "Cow::from",
+      "line": 195,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "calls `..`, which may panic",
+          "message": "calls `PercentEncode::next`, which may panic",
+          "file": "src/lib.rs",
+          "line": 196
+        },
+        {
+          "cause": "calls `..`, which may panic",
+          "message": "calls `PercentEncode::next`, which may panic",
+          "file": "src/lib.rs",
+          "line": 198
+        },
+        {
+          "cause": "`..` may panic, as far as Rox can tell",
+          "message": "`extend` may panic, as far as Rox can tell",
+          "file": "src/lib.rs",
+          "line": 203
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "percent_decode_str",
+      "line": 217,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "percent_decode",
+      "line": 240,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "after_percent_sign",
+      "line": 252,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentDecode::next",
+      "line": 263,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentDecode::size_hint",
+      "line": 273,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the addition may overflow",
+          "message": "the addition may overflow",
+          "file": "src/lib.rs",
+          "line": 275
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "Cow::from#2",
+      "line": 281,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "`..` may panic, as far as Rox can tell",
+          "message": "`if_any` may panic, as far as Rox can tell",
+          "file": "src/lib.rs",
+          "line": 282
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentDecode::if_any",
+      "line": 292,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the subtraction may go below zero",
+          "message": "the subtraction may go below zero",
+          "file": "src/lib.rs",
+          "line": 297
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentDecode::decode_utf8",
+      "line": 312,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "`..` may panic, as far as Rox can tell",
+          "message": "`into` may panic, as far as Rox can tell",
+          "file": "src/lib.rs",
+          "line": 313
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "PercentDecode::decode_utf8_lossy",
+      "line": 330,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "`..` may panic, as far as Rox can tell",
+          "message": "`into` may panic, as far as Rox can tell",
+          "file": "src/lib.rs",
+          "line": 331
+        }
+      ]
+    },
+    {
+      "file": "src/lib.rs",
+      "function": "decode_utf8_lossy",
+      "line": 339,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::contains",
+      "line": 46,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the index may be out of bounds",
+          "message": "the index may be out of bounds",
+          "file": "src/ascii_set.rs",
+          "line": 47
+        }
+      ]
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::should_percent_encode",
+      "line": 52,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "calls `..`, which may panic",
+          "message": "calls `AsciiSet::contains`, which may panic",
+          "file": "src/ascii_set.rs",
+          "line": 53
+        }
+      ]
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::add",
+      "line": 56,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the index may be out of bounds",
+          "message": "the index may be out of bounds",
+          "file": "src/ascii_set.rs",
+          "line": 58
+        }
+      ]
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::remove",
+      "line": 62,
+      "verdict": "partial",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "open"
+        }
+      ],
+      "why": [
+        {
+          "cause": "the index may be out of bounds",
+          "message": "the index may be out of bounds",
+          "file": "src/ascii_set.rs",
+          "line": 64
+        }
+      ]
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::union",
+      "line": 69,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::complement",
+      "line": 80,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::add#2",
+      "line": 89,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    },
+    {
+      "file": "src/ascii_set.rs",
+      "function": "AsciiSet::not",
+      "line": 97,
+      "verdict": "proved",
+      "given": [],
+      "asked": [
+        {
+          "text": "safe",
+          "verdict": "proved"
+        },
+        {
+          "text": "never panics",
+          "verdict": "proved"
+        }
+      ],
+      "why": []
+    }
+  ]
+}

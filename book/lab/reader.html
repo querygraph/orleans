@@ -93,8 +93,30 @@ dd {font-weight:640;overflow-wrap:anywhere}
 .skip:focus {left:0}
 [hidden] {display:none!important}
 nav a .short { display:none }
+#groups {display:grid;grid-template-columns:repeat(4,1fr);gap:.5em}
+#groups button {padding:.55em .3em;font-variant-numeric:tabular-nums}
+#squares {display:grid;grid-template-columns:repeat(10,1fr);gap:.33rem;margin:1.12rem 0 .8rem}
+#squares span {display:grid;place-items:center;aspect-ratio:1;font-size:.83rem;font-weight:680;
+  color:var(--muted);background:white;outline:1px dashed var(--muted);outline-offset:-1px}
+#squares .old {outline:none;background:#ffebcd;color:#77340d}
+#squares .new {outline:none;background:var(--teal);color:white}
+#ledger th,#ledger td,#dependency th,#dependency td {overflow-wrap:anywhere}
+#register .panel {padding-bottom:1.45rem}
+#damage {width:100%;font-size:.92rem}
+#ledger tbody th {font-family:Menlo,monospace;font-size:.87em;font-weight:500}
+#ledger td:last-child {width:30%}
+@media(max-width:960px) and (min-width:651px) {
+  nav a {font-size:.85rem}
+  nav a .number {display:none}
+}
 @media(max-width:840px) {
   .columns {grid-template-columns:1fr;gap:1.7em}
+  #register > div:first-child {display:contents}
+  #register {row-gap:0}
+  #register .panel {margin:1.2em 0 0}
+  #register .note {order:1}
+  #dependency {order:2}
+  #register .lede {margin-top:0}
   .title {padding:1.25em}
   .title p {font-size:1rem}
   nav div {gap:0 .5em}
@@ -123,12 +145,15 @@ nav a .short { display:none }
   .digits span {font-size:.79rem;padding:.58em .43em}
   main {padding-top:1.5em}
 }
-@media(max-width:445px) {
-  nav div {justify-content:space-between;gap:0}
-  nav a {padding:.8em .28em .56em;min-height:44px;display:inline-grid;place-items:center}
+@media(max-width:540px) {
+  nav div {display:grid;grid-template-columns:repeat(6,1fr)}
+  nav a {font-size:clamp(.72rem,3.65vw,.86rem);padding:.6em .12em;display:grid;min-height:44px;place-items:center}
   nav a .short {display:inline}
   nav a .full {display:none}
 }
+@media(max-width:360px) { #squares {gap:.18rem} #squares span {font-size:.75rem} }
+
+
 @media print {header,nav,footer,.controls {display:none} section[hidden]{display:block!important} section{break-before:page} .columns{display:block}}
 </style>
 </head>
@@ -146,6 +171,7 @@ nav a .short { display:none }
   <a href="#word"><span class="number">03</span><span class="full">Two limbs</span><span class="short">Limbs</span></a>
   <a href="#record"><span class="number">04</span><span class="full">Two dates</span><span class="short">Dates</span></a>
   <a href="#ferry"><span class="number">05</span><span class="full">The ferry</span><span class="short">Ferry</span></a>
+  <a href="#register"><span class="number">06</span><span class="full">The Den</span><span class="short">Den</span></a>
 </div></nav>
 <main id="experiments" tabindex="-1">
   <noscript>This offline companion uses JavaScript. The printed experiments are in the book’s notes.</noscript>
@@ -257,6 +283,52 @@ nav a .short { display:none }
       <div id="boarding" aria-live="polite"></div>
     </div>
   </section>
+  <section id="register" hidden class="columns" aria-labelledby="register-heading">
+    <div>
+      <span class="over">Chapters 14 and 16 · A private copy of the Den</span>
+      <h2 id="register-heading">Are we done yet?</h2>
+      <p class="lede">We had thirty releases to check and a history with twenty-seven rows. Move through the day ten proofs at a time. When does the history first cover every release?</p>
+      <fieldset><legend>Fresh observations received</legend>
+        <div id="groups">
+          <button data-v="0" aria-pressed="false">0</button>
+          <button data-v="1" aria-pressed="false">10</button>
+          <button data-v="2" aria-pressed="true">20</button>
+          <button data-v="3" aria-pressed="false">30</button>
+        </div>
+      </fieldset>
+      <label class="label" for="damage">Try changing the proposed update</label>
+      <select id="damage">
+        <option value="clean">Keep every record</option>
+        <option value="omit">Lose the latest Rattle result</option>
+        <option value="blood">Erase the Blood count for the ferry</option>
+      </select>
+      <p class="note">The figures come from three actual runs on a copy of signed list 34. The two mistakes are simulations. This page never contacts the Den.</p>
+      <div id="dependency">
+        <h3>Which dependencies?</h3>
+        <p class="detail">One release, <code>s3_requests</code> 0.1.0. Which proof tells you about a new installation on this shelf?</p>
+        <fieldset><legend>Select a check</legend>
+          <div class="controls small" id="selection">
+            <button data-v="old" aria-pressed="true">Replay admission</button>
+            <button data-v="new" aria-pressed="false">Resolve again</button>
+          </div>
+        </fieldset>
+        <div id="resolve" aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <span class="over">Rattle · 30 eligible releases</span>
+      <div id="tally" aria-live="polite"></div>
+      <div id="squares" aria-hidden="true"></div>
+      <p class="detail" id="key"></p>
+      <div id="allow" aria-live="polite"></div>
+      <details><summary>Inspect all thirty releases</summary>
+        <table id="ledger">
+          <thead><tr><th>Package</th><th>Version</th><th>Last check</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </details>
+    </div>
+  </section>
 </main>
 <footer><span>Orleans · Alexy Khrabrov · First Pair Press</span><span>@@STAMP@@ · Offline edition</span></footer>
 <script type="application/json" id="source">@@DATA@@</script>
@@ -359,6 +431,7 @@ for(const b of $("presets").querySelectorAll("button"))b.onclick=()=>{$("integer
 const clock=ms=>new Date(ms).toISOString().slice(11,19);
 function record() {
   const want=data.trials[Number(state.candidate)],shelf=data.trials[Number(state.shelf)];
+  const caller=data.clients[want.label], build=data.builds[want.label].packages[0];
   const proven=want.extracted.library.inputs_sha256, last=shelf.private_rechecks.at(-1);
   const when=Date.parse(last.at), since=when+Number($("threshold").value)*1000;
   const matches=want.archive_sha256===shelf.archive_sha256&&proven===last.inputs_sha256;
@@ -376,11 +449,19 @@ function record() {
     (!matches?"The package names and versions agree. The bytes and proof inputs differ. No date can fix that.":
       fresh?"Both identities match. The last successful observation meets the chosen threshold.":
       "The proof still exists. Your customer asked for newer evidence.")+'</p>'+
-    '<h3>What did we run?</h3><p class="detail">Either draft, built into the fourth Arena entry, gave the same executable, '+
-    part(data.program)+'. A program digest cannot choose between these proofs.</p>'+
+    '<h3>Could the customer prove the round trip?</h3><p id="customer-answer" class="detail">'+
+    (caller.caller_result==="proved"?"Yes. The second draft promises to preserve the digits. Both customer proofs passed.":
+      "No. The first draft passed its own proof. It made too few promises for the customer to recover the original word.")+
+    ' Try changing just the customer’s choice of draft.</p>'+
+    '<h3>What did we run?</h3><p class="detail">The inputs to the release build begin '+
+    part(build.inputs_sha256)+'. Either draft gave the same executable, '+
+    part(build.executable_sha256)+'. A program digest cannot choose between these proofs.</p>'+
     '<details><summary>Read the full digests</summary><dl><dt>Selected archive</dt><dd><code>'+want.archive_sha256+'</code></dd>'+
     '<dt>Selected library inputs</dt><dd><code>'+proven+'</code></dd><dt>Shelf archive</dt><dd><code>'+shelf.archive_sha256+'</code></dd>'+
-    '<dt>Shelf library inputs</dt><dd><code>'+last.inputs_sha256+'</code></dd><dt>Program</dt><dd><code>'+data.program+'</code></dd></dl></details>';
+    '<dt>Shelf library inputs</dt><dd><code>'+last.inputs_sha256+'</code></dd>'+
+    '<dt>Customer source</dt><dd><code>'+caller.caller_source_sha256+'</code></dd>'+
+    '<dt>Customer proof inputs</dt><dd><code>'+caller.caller_inputs_sha256+'</code></dd>'+
+    '<dt>Build inputs</dt><dd><code>'+build.inputs_sha256+'</code></dd><dt>Program</dt><dd><code>'+data.program+'</code></dd></dl></details>';
 }
 choose("candidate",record);choose("shelf",record);$("threshold").oninput=record;
 $("latest").onclick=()=>{$("threshold").value=0;record()};$("later").onclick=()=>{$("threshold").value=1;record()};
@@ -411,7 +492,56 @@ function ferry() {
 }
 choose("rule",ferry);$("seats").oninput=ferry;
 $("reset").onclick=()=>{$("seats").value=5;$("rule").querySelector("button").click()};
-race();digit();word();record();ferry();route();
+function register(){
+  const before=data.earlier, run=data.rechecks, ids=run.selected;
+  const batch=run.groups.slice(0,Number(state.groups)).flatMap(g=>g.observations);
+  const past=Object.values(before.packages).flat().length;
+  $("damage").querySelector('option[value="omit"]').disabled=!batch.length;
+  if (!batch.length&&$("damage").value==="omit") $("damage").value="clean";
+  const lose=$("damage").value==="omit"&&batch.length;
+  const lost=lose?batch.pop():null;
+  const proposed={...before.counts};
+  if ($("damage").value==="blood") delete proposed.brattle_ferry;
+  const intact=JSON.stringify(proposed)===JSON.stringify(before.counts);
+  const old=([n,v])=>(before.packages[n]||[]).some(r=>r.version===v);
+  const fresh=([n,v])=>batch.find(r=>r.name===n&&r.check.version===v);
+  const kinds=ids.map(id=>fresh(id)?"new":old(id)?"old":"none");
+  const count=k=>kinds.filter(x=>x===k).length;
+  const n=count("new"), m=count("old"), end=ids.length, missing=end-n;
+  const done=n===end&&batch.length===end&&intact;
+  $("tally").innerHTML='<h3>'+n+' of '+end+' checked this run</h3>'+
+    '<table><tbody><tr><th scope="row">Rows in Rattle history</th><td>'+(past+batch.length)+'</td></tr>'+
+    '<tr><th scope="row">Releases ever checked</th><td>'+(n+m)+'</td></tr>'+
+    '<tr><th scope="row">Still owed a fresh check</th><td>'+missing+'</td></tr></tbody></table>';
+  $("squares").innerHTML=kinds.map((k,i)=>'<span class="'+k+'" title="'+esc(ids[i].join(" "))+'">'+
+    (k==="new"?"✓":k==="old"?"–":"?")+'</span>').join("");
+  $("key").textContent=n+" fresh ✓  ·  "+m+" older only –  ·  "+count("none")+" never checked ?";
+  const why=!intact?"The proposed update loses a Blood compiler report for brattle_ferry. It would alter another language’s history.":
+     lost?"The result for "+lost.name+" "+lost.check.version+" went missing. Every release needs its own answer.":
+     done?"Each release has one new proof. The older Rattle observations and the Blood count are still there.":
+     n+m===end?"Every release appears in the history. We still owe "+missing+" checks in this run.":
+     "Some releases still have no recheck. A proof at admission belongs to a different record.";
+  $("allow").innerHTML='<p class="callout '+(done?"":"warning")+'"><strong>'+
+    (done?"Complete. ":"Hold the update. ")+'</strong>'+esc(why)+'</p>';
+  $("ledger").tBodies[0].innerHTML=ids.map(([name,v],i)=>'<tr><th scope="row">'+esc(name)+'</th><td>'+esc(v)+
+      '</td><td>'+(kinds[i]==="new"?esc(fresh([name,v]).check.result)+" now":kinds[i]==="old"?"Older only":"None")+'</td></tr>').join("");
+}
+function dependency(){
+  const pinned=state.selection==="old", first=data.replay;
+  const chosen=data.rechecks.groups.flatMap(g=>g.observations).find(r=>r.name===first.name&&r.check.version===first.version).check;
+  const current=pinned?first.packages.find(p=>p.name===first.name):chosen;
+  const deps=pinned?first.admission.with:chosen.with;
+  const time=new Date(1000*(pinned?first.ended:chosen.last)).toISOString().slice(11,19);
+  $("resolve").innerHTML='<table><tbody>'+Object.entries(deps).map(([k,v])=>
+    '<tr><th scope="row"><code>'+esc(k)+'</code></th><td>'+esc(v)+'</td></tr>').join("")+
+    '<tr><th scope="row">Proof inputs</th><td><code>'+esc(current.inputs.inputs_sha256.slice(0,12))+'…</code></td></tr>'+
+    '<tr><th scope="row">Observed</th><td>'+time+' UTC</td></tr></tbody></table>'+
+    '<p class="detail"><strong>'+esc(current.result==="proved"?"Proved":current.result)+'.</strong> '+
+      (pinned?"We did this replay last. It used the older selection.":"This earlier check used the versions a new installation would get on our copy.")+'</p>';
+}
+choose("groups",register);$("damage").onchange=register;
+choose("selection",dependency);
+race();digit();word();record();ferry();register();dependency();route();
 </script>
 </body>
 </html>

@@ -30,6 +30,6 @@
   "html": { "splitLevel": 1 },
   "hooks": {
     "prepare": ["python3 -IB book/tools/assemble.py", "python3 -IB book/tools/reader.py"],
-    "postBuild": "python3 -IB book/tools/epub.py book/dist/orleans.epub"
+    "postBuild": ["python3 -IB book/tools/epub.py book/dist/orleans.epub", "python3 -IB book/tools/html_book.py"]
   }
 }

@@ -1,0 +1,145 @@
+{
+  "description": "The fourth entry built by Rat with three sets of arithmetic contracts. The historical profile is named in the manifest. Each record is the complete build output in JSON.",
+  "orleans": "6957560aa5e6b66da2a521fc944f6dd0d5f791cb",
+  "rat": "ff19df52a2ac194b29b5001a29f1320476913634",
+  "answers": {
+    "original": {
+      "format": "rat-build-1",
+      "packages": [
+        {
+          "executable_sha256": "fe19c6a72524d98d60384cc771f4802ec01e5d44e0a3cc98728b56062cc4e268",
+          "inputs_sha256": "662100c5c58b608a248c1f4f211193406e912c7dbbb1a92c7b899bcb96861faf",
+          "kind": "program",
+          "library_sha256": "e17fda3441fbd1a087330aa6a5d0eae61b73abf5a476659d11529193c93e4e1b",
+          "name": "orleans",
+          "profile_sha256": "1e1eae9abd53fa5c83fc5299496a50445cd1f1a93cd540a7939071bfe0f87033",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "release": true,
+          "result": "built",
+          "target": "x86_64-linux",
+          "units": [
+            {
+              "name": "orleans_term",
+              "source_sha256": "5bb563344c757dced7aaf252bf429abd7c4bdc883a575e6d352f28a60eb0e907",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_export",
+              "source_sha256": "a2a73656294fabefbe6d61ad03a408932cc58a8c960db57e3fc7fe9c395f441b",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_nat",
+              "source_sha256": "a726bac21205ce1455a619d9a7369437605f8c9587869a677c0b54a7b5297ea6",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_kernel",
+              "source_sha256": "596516ca4a708cb0cbccf9cc475bda91b586171647091662e9a4416b01eabb0d",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans",
+              "source_sha256": "1ff3a631c2b2f9c8be4fec1a2600b7e1cc327221780701cf03babbc3f19b7d81",
+              "version": "0.1.0"
+            }
+          ],
+          "version": "0.1.0"
+        }
+      ],
+      "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+    },
+    "length": {
+      "format": "rat-build-1",
+      "packages": [
+        {
+          "executable_sha256": "fe19c6a72524d98d60384cc771f4802ec01e5d44e0a3cc98728b56062cc4e268",
+          "inputs_sha256": "a38c79c3f6e4bece0951a0d0e93be9597fb726e88fe960258b1d49d32cc7bd39",
+          "kind": "program",
+          "library_sha256": "e17fda3441fbd1a087330aa6a5d0eae61b73abf5a476659d11529193c93e4e1b",
+          "name": "orleans",
+          "profile_sha256": "1e1eae9abd53fa5c83fc5299496a50445cd1f1a93cd540a7939071bfe0f87033",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "release": true,
+          "result": "built",
+          "target": "x86_64-linux",
+          "units": [
+            {
+              "name": "orleans_term",
+              "source_sha256": "5bb563344c757dced7aaf252bf429abd7c4bdc883a575e6d352f28a60eb0e907",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_export",
+              "source_sha256": "a2a73656294fabefbe6d61ad03a408932cc58a8c960db57e3fc7fe9c395f441b",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_nat",
+              "source_sha256": "4672722b1c2a4177f364d6f594aa85c99a9c120811a232cab774beb6555b34d5",
+              "version": "0.1.1"
+            },
+            {
+              "name": "orleans_kernel",
+              "source_sha256": "596516ca4a708cb0cbccf9cc475bda91b586171647091662e9a4416b01eabb0d",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans",
+              "source_sha256": "1ff3a631c2b2f9c8be4fec1a2600b7e1cc327221780701cf03babbc3f19b7d81",
+              "version": "0.1.0"
+            }
+          ],
+          "version": "0.1.0"
+        }
+      ],
+      "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+    },
+    "digits": {
+      "format": "rat-build-1",
+      "packages": [
+        {
+          "executable_sha256": "fe19c6a72524d98d60384cc771f4802ec01e5d44e0a3cc98728b56062cc4e268",
+          "inputs_sha256": "c3600af2e4a829f7a8edce3380fc08e403477e7ce6cda11a4fea68aed7cb53f9",
+          "kind": "program",
+          "library_sha256": "e17fda3441fbd1a087330aa6a5d0eae61b73abf5a476659d11529193c93e4e1b",
+          "name": "orleans",
+          "profile_sha256": "1e1eae9abd53fa5c83fc5299496a50445cd1f1a93cd540a7939071bfe0f87033",
+          "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+          "release": true,
+          "result": "built",
+          "target": "x86_64-linux",
+          "units": [
+            {
+              "name": "orleans_term",
+              "source_sha256": "5bb563344c757dced7aaf252bf429abd7c4bdc883a575e6d352f28a60eb0e907",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_export",
+              "source_sha256": "a2a73656294fabefbe6d61ad03a408932cc58a8c960db57e3fc7fe9c395f441b",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans_nat",
+              "source_sha256": "d4854d2f4b5aed15848113e663552cd738fc4fd5994c6a3a21d9717f2b5532f2",
+              "version": "0.1.1"
+            },
+            {
+              "name": "orleans_kernel",
+              "source_sha256": "596516ca4a708cb0cbccf9cc475bda91b586171647091662e9a4416b01eabb0d",
+              "version": "0.1.0"
+            },
+            {
+              "name": "orleans",
+              "source_sha256": "1ff3a631c2b2f9c8be4fec1a2600b7e1cc327221780701cf03babbc3f19b7d81",
+              "version": "0.1.0"
+            }
+          ],
+          "version": "0.1.0"
+        }
+      ],
+      "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+    }
+  }
+}

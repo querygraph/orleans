@@ -65,7 +65,25 @@ On each new observation, keep the question, who answered, the time, the tool rev
 
 Here is the larger service we want. Given a change to a dependency, find the packages **above** it that relied on the old result. Put the most urgent questions first. If the proof of the arithmetic disappears, it matters very much to the few callers actually relying on it. An application that happens to have the package in a directory of examples can probably wait. Start with package dependencies. Earn the right to leave work out by learning about the dependencies of individual claims.
 
-Give the customers two ways to ask what happened. First replay the exact selection of packages that was used for admission. Then resolve the requirements again and test the selection a new customer gets. When the first works and the second fails we know to look at what changed in the selection. Our Rat experiment can do the pinned replay without writing on the shelf. Keeping up with all the affected applications is work ahead.
+## The same customer on two mornings
+
+Is there a difference between proving an old package again and finding out what will happen to someone who installs it today? We went looking for an example among the thirty releases on our copy of the Den.
+
+Try `s3_requests` 0.1.0. It needs two other packages. We had already asked Rat to make the choice again on our copy of the shelf. Now we asked for a *replay*. Go back to the entry for admission, get precisely the versions named there and do the proofs again. Keep the same prover for both experiments.
+
+| What Rat used | At admission | Chosen afresh |
+| --- | --- | --- |
+| `s3_requests` | 0.1.0 | 0.1.0 |
+| `curl_config` | 0.1.0 | 0.1.0 |
+| `aws_sigv4` | 0.1.0 | **0.1.1** |
+| Proof inputs for the customer | `7ae3cadb21d2` | `564e754451eb` |
+| Answer | Proved | Proved |
+
+Three packages and one change in the last digit of a version. We compared the source digest for our customer. It was the same. So were the prover and the recipe. The question had changed underneath the customer.
+
+We did the replay *last*. The more recent proof was the one that could tell us **less** about what a new installation would get. A date without a record of the choice of packages would have sent us confidently in the wrong direction.
+
+If the first column succeeds and the second fails we have a good place to begin our investigation. Rat can now do this replay in our experiment without changing the history on the shelf. Finding and notifying every application that needs the second column remains work for the service.
 
 The same arrangement gives us a way to cope with a bad prover. Index the observations by the actual tool that made them. When a defect is found, mark the results in question for review and keep them available for diagnosis. Run the fixed tool against the old inputs first. If we change the project, its dependencies and the prover all at once, we may never learn which proofs the defect affected.
 

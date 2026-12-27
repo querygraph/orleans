@@ -20,6 +20,16 @@ The second draft traces the kernel ideas to AITP, slean and LeanOx, names both s
 
 Chapter 3 includes the quotient example from the review. Chapter 8 answers the opening puzzle and supplies a missing baseline. Chapter 9 introduces the two attempts before the slow example and states the amended rule for a stored type. Chapter 10 identifies the code shared by both kernels. Chapters 13 and 14 use names to distinguish the two drafts. The detailed proof inputs remain available in the notes and laboratory.
 
+## The second reading
+
+On 27 December Opus checked each change against the first draft, read those passages in context and inspected the diagrams of rank, kernels, reading and the packed word. The copy was 154,732 bytes with SHA-256 `a7f2b931ee3dd609c70ff0378e694e72a44d30d79e9a7958f55cc7a8d2b8e8e9`. Opus confirmed the corrections and the new measurements. The last comments led to these changes.
+
+- In chapter 3 Astra asked about `Quot.lift` without a reference to `Quot`. Opus supplied the example and gave the theorem twelve names.
+- Give the answers of Orleans too. On the two sets of twelve files, builds `6957560` and `cdbd67e` agreed with Lean 4.37.0 under both `--lean=4.37` and `--lean=format`.
+- Name the build that accepted `bad_slower_power`. Repeating this comparison revealed a second qualification. The change in answer is visible with `--lean=4.38`. With `--lean=format` both checkers refuse this reduced file at the prelude. The [transcript](sources/options.tsv) keeps the diagnostic beside each exit code.
+
+After the review, Astra added the results of rebuilding all three programs through Rat, checking the independent customer again, rechecking the thirty eligible releases from list 34 and replaying the dependency choice of one of them. The sixth exercise uses these private observations. The [laboratory](lab/README.md) includes the records and their checks.
+
 ## Extent of the review
 
 Opus checked the account against the saved Arena results, commit history, design, port notes, performance notebook, upstream notes and arithmetic source. The review confirmed the ordering on Mathlib and the limits of the proof claims. Opus read the Ordeal and registry experiments for sense. Their separate evidence is in [the laboratory](lab/README.md).

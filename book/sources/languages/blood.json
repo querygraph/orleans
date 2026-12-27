@@ -1,0 +1,47 @@
+{
+  "format": "rat-info-blood-1",
+  "name": "brattle_ferry",
+  "versions": [
+    {
+      "caps": [],
+      "commit": "a37b367c87c32fe6dfbd423ab3e6a9c3f0bf550f",
+      "counts": [
+        {
+          "checks": 5,
+          "compiler": "blood 0.0.24",
+          "ensures": 3,
+          "first": 1798328890,
+          "last": 1798328890,
+          "open": [],
+          "proved": 5,
+          "report": "f6e3bb2dd8b36540822b6a25008099c1fd5d22e7e9034b15c30c7b29b60e5c77",
+          "requires": 1,
+          "skipped_functions": 0,
+          "tests": 6
+        },
+        {
+          "checks": 5,
+          "compiler": "blood 0.0.24",
+          "ensures": 3,
+          "first": 1798340038,
+          "last": 1798340038,
+          "open": [],
+          "proved": 5,
+          "report": "793d72cc1bbaa2245b1c1a06899a500c7ce8e3a24a8b3e4bc20522149c8c5759",
+          "requires": 1,
+          "skipped_functions": 0,
+          "tests": 6
+        }
+      ],
+      "description": "Six worked examples from Blood and Rattle, Side by Side.",
+      "ffi": false,
+      "hash": "blake3:bcbadd8d82e0eb64a6e86010e224519fb939b73a569171ad202f13d1c7a107f8",
+      "published": 1798328890,
+      "report": "f6e3bb2dd8b36540822b6a25008099c1fd5d22e7e9034b15c30c7b29b60e5c77",
+      "repository": "https://github.com/firstpair/brattle.git",
+      "source": "356f2ab2db1cccfebadd8855115e85b9bbce4c04",
+      "version": "0.1.0",
+      "yanked": null
+    }
+  ]
+}

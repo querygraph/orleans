@@ -1,0 +1,76 @@
+{
+  "admission": {
+    "by": "den",
+    "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "with": {
+      "aws_sigv4": "0.1.0",
+      "curl_config": "0.1.0"
+    }
+  },
+  "archive_sha256": "238b05f52be02072d11186a56431f2468d9f1caae2b769d6ecc0c2caf6c9fb9e",
+  "ended": 1798413088,
+  "format": "rat-replay-1",
+  "name": "s3_requests",
+  "packages": [
+    {
+      "cached": false,
+      "covers_code": true,
+      "inputs": {
+        "inputs_sha256": "a40c3a32f8b0ce69a1102803ebecf74682045e1536c9b00317dfad9437a07bbc",
+        "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+        "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+        "scope": "library",
+        "source_sha256": "c9a2aa6f7d951e1ae22d6adc09791f6e9153e563be37003a92d5be734d84a15f",
+        "target": "x86_64-linux"
+      },
+      "log": "",
+      "name": "aws_sigv4",
+      "places": [],
+      "proved": true,
+      "result": "proved",
+      "version": "0.1.0"
+    },
+    {
+      "cached": false,
+      "covers_code": true,
+      "inputs": {
+        "inputs_sha256": "47ac5966302e37cafc8c3d58ee59226b850f8c2618a69566ac9207d9baf179a7",
+        "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+        "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+        "scope": "library",
+        "source_sha256": "010527e40f6f587b1d3281344db42f8ab12d4642566bae047bf7546196c1429e",
+        "target": "x86_64-linux"
+      },
+      "log": "",
+      "name": "curl_config",
+      "places": [],
+      "proved": true,
+      "result": "proved",
+      "version": "0.1.0"
+    },
+    {
+      "cached": false,
+      "covers_code": true,
+      "inputs": {
+        "inputs_sha256": "7ae3cadb21d20a465d95a5f8fc57f3befd808549972e3b7bd7a0db9e83252f7e",
+        "prover_sha256": "61271a2f4dd96f98f664ed7c5f99656b859fc3d1ad75fe636ee6a3796291854f",
+        "recipe_sha256": "a98f97d653d39220490fbf802a60d90c940dc87f883783f6a2b2193d5b9d2d58",
+        "scope": "library",
+        "source_sha256": "cd3fe61a97baa71cca6f9da9b01ab208490690a95815d6d0004098bc70cdbc97",
+        "target": "x86_64-linux"
+      },
+      "log": "",
+      "name": "s3_requests",
+      "places": [],
+      "proved": true,
+      "result": "proved",
+      "version": "0.1.0"
+    }
+  ],
+  "published": 1798266604,
+  "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "started": 1798413050,
+  "timeout": 1800,
+  "version": "0.1.0",
+  "yanked": null
+}

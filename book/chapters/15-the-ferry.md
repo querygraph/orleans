@@ -10,7 +10,7 @@ The answer is two. It is quite astonishing how little of the software for this j
 
 ## Read the two tickets
 
-On our copy of the Den we asked Rat two questions.
+Here is the name that turned up in the first ten rechecks. On our copy of the Den we asked Rat two questions.
 
 ```sh
 rat info brattle_ferry

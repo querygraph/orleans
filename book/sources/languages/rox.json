@@ -1,0 +1,174 @@
+{
+  "copies": [
+    {
+      "changes": [
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 96,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 163,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 168,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 359,
+          "why": "it had an unchecked operation"
+        }
+      ],
+      "dependencies": {},
+      "description": "Percent encoding and decoding",
+      "edition": "2018",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "format": "roxified-1",
+      "has_build_script": false,
+      "license": "MIT OR Apache-2.0",
+      "name": "percent-encoding",
+      "original": {
+        "checksum": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+        "name": "percent-encoding",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "2.3.2"
+      },
+      "proof": null,
+      "prover": "b7665f92a83a8442",
+      "published": 1798019917,
+      "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "records": [
+        {
+          "functions": 26,
+          "never_panics": 11,
+          "report": "a7122b547d34fa661eb0296f7c958fd19f6442c7f15928904203fa299c26d210",
+          "safe": 0,
+          "safe_if": 24
+        }
+      ],
+      "root": "src/lib.rs",
+      "rox": "0.1.0",
+      "sha256": "417ebe73f5c2b60a524849c8e80698ab4bb2ade2c7629e541900da9d638cc3a5",
+      "target": "x86_64-unknown-linux-gnu",
+      "unfit": "this has no size, so it has to be behind a reference, or in a type such as `Box`",
+      "unsafe_code": true,
+      "version": "2.3.2",
+      "yanked": null
+    },
+    {
+      "changes": [
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 96,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 163,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 168,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": null,
+          "kind": "checked",
+          "line": 359,
+          "why": "it had an unchecked operation"
+        },
+        {
+          "file": "src/lib.rs",
+          "item": "decode_utf8_lossy",
+          "kind": "changed",
+          "line": 318,
+          "why": "Rattle cannot compare the raw pointers that it used"
+        },
+        {
+          "file": "src/ascii_set.rs",
+          "item": "static_assert!",
+          "kind": "changed",
+          "line": 119,
+          "why": "Rattle cannot read a pointer to `transmute`"
+        }
+      ],
+      "dependencies": {},
+      "description": "Percent encoding and decoding",
+      "edition": "2018",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "format": "roxified-1",
+      "has_build_script": false,
+      "license": "MIT OR Apache-2.0",
+      "name": "percent-encoding",
+      "original": {
+        "checksum": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+        "name": "percent-encoding",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "2.3.2"
+      },
+      "proof": {
+        "by": "publisher",
+        "covers_code": true,
+        "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+        "with": {}
+      },
+      "prover": "b7665f92a83a8442",
+      "published": 1798073154,
+      "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "records": [
+        {
+          "features": [
+            "alloc",
+            "default",
+            "std"
+          ],
+          "functions": 25,
+          "never_panics": 12,
+          "program": "aaf4a060fc6b2b2eb882a9606006e5d4a65a78290fb4aca391483cd3e577259d",
+          "report": "1b9087c2406af6649349877e00f77c155dd452adba7c72c2e3d872a5fffe7fef",
+          "safe": 25,
+          "safe_if": 0
+        }
+      ],
+      "revised": "Two functions no longer compare raw pointers or transmute, so every function has an answer.",
+      "revision": 2,
+      "root": "src/lib.rs",
+      "rox": "0.1.0",
+      "sha256": "8fab819a6d23aed333d523c880985744a345ca73b5335d033037d07a0fb87a74",
+      "target": "x86_64-unknown-linux-gnu",
+      "unsafe_code": true,
+      "version": "2.3.2",
+      "yanked": null
+    }
+  ],
+  "format": "rat-info-rox-1",
+  "name": "percent-encoding"
+}

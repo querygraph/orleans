@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Recompute the book's tables on any host. No compiler, network or registry."""
 import csv
+import hashlib
+from collections import Counter
 import json
 import re
 import statistics
@@ -12,10 +14,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assemble
+import builds
 import count_export
 import history
 import lifts
 import make_pair
+import options
+import shelf
 import scope
 import vox
 
@@ -184,6 +189,76 @@ def proofs(doc):
     require(len(archives) == 3 and len(questions) == 11 and len(tools) == 1, "distinct proof inputs")
 
 
+def builds_and_callers(proof, records, clients):
+    trials = {t["label"]: t for t in proof["experiments"]}
+    require(records["orleans"] == builds.RELEASE and records["rat"] == clients["rat"], "tools")
+    answers = records["answers"]
+    require(answers.keys() == trials.keys(), "three builds")
+    reference = read("programs.sha256").split()[0]
+    profile = "1e1eae9abd53fa5c83fc5299496a50445cd1f1a93cd540a7939071bfe0f87033"
+    inputs = set()
+    for key, a in answers.items():
+        require(a["rattle"] == proof["rattle"], "build compiler")
+        inputs.add(builds.check(a, profile, trials[key], reference))
+    require(len(inputs) == 3, "different build inputs")
+
+    rows = clients["trials"]
+    require(clients["caller"] == "orleans_nat_client" and
+            sorted(r["candidate"] for r in rows) == ["digits", "length"], "same client")
+    require(len({r["caller_source_sha256"] for r in rows}) == 1 and
+            len({r["caller_inputs_sha256"] for r in rows}) == 2, "same source, different proof inputs")
+    for r in rows:
+        key = r["candidate"]
+        trial = trials[key]
+        require(r["archive_sha256"] == trial["archive_sha256"] and
+                r["library_inputs_sha256"] == trial["extracted"]["library"]["inputs_sha256"] and
+                r["library_result"] == "proved" and not r["caller_cached"] and not r["library_cached"],
+                "unpacked customer dependency")
+        require(r["caller_result"] == ("proved" if key == "digits" else "failed"), "client proof")
+
+
+def languages(older, record, functions):
+    def data(name):
+        return json.loads(read(f"languages/{name}.json"))
+
+    rattle, blood = data("rattle"), data("blood")
+    ferry = "brattle_ferry"
+    rv, = rattle["versions"]
+    bv, = blood["versions"]
+    require(rattle["name"] == blood["name"] == ferry and rv["version"] == bv["version"] == "0.1.0",
+            "two ferries")
+    require(rv["proof"]["by"] == "den" and not rattle["checks"] and ferry not in older["packages"],
+            "admission without a Rattle recheck")
+    prior, = older["counts"][ferry]
+    require(prior["report"] == bv["counts"][-1]["report"] ==
+            hashlib.sha256((DATA / "languages/blood-report.json").read_bytes()).hexdigest(),
+            "match the compiler report to the Blood count")
+    require(record["hash"] == bv["hash"] and record["commit"] == bv["commit"], "Blood input")
+    for engine in ("vm", "native"):
+        t = record["tests"][engine]
+        require(t["passed"] == t["cases"] == t["picked"] == 6 and not t["cached"], engine)
+    require(record["safety"]["proved"] == record["safety"]["total"] == 5 and
+            sum(t["requires"] for t in record["contracts"]) == 1 and
+            sum(t["ensures"] for t in record["contracts"]) == 3, "ferry contracts")
+
+    old, new = data("rox")["copies"]
+    summary, = new["records"]
+    require(old["version"] == new["version"] == "2.3.2" and new["revision"] == 2 and
+            new["unsafe_code"] and new["target"] == "x86_64-unknown-linux-gnu" and
+            new["features"] == summary["features"] == ["alloc", "default", "std"], "Rox inputs")
+    rows = functions["functions"]
+    require(functions["unit"] == "percent-encoding 2.3.2 (revision 2), roxified" and
+            functions["tool"] == "rox" and len(rows) == summary["functions"] == summary["safe"] == 25 and
+            Counter(f["verdict"] for f in rows) == {"proved": 12, "partial": 13}, "Rox counts")
+    for f in rows:
+        claims = {q["text"]: q["verdict"] for q in f["asked"]}
+        require(claims == {"safe": "proved", "never panics": "proved" if f["verdict"] == "proved" else "open"},
+                f["function"])
+    target, = (f for f in rows if f["function"] == "percent_encode_byte")
+    require(target["verdict"] == "partial" and target["why"][0]["line"] == 96 and
+            "unwrap" in target["why"][0]["message"], "the open panic question")
+
+
 def ocaml(text):
     version, *split = re.split(r"^(original|empty|preserve) exit (\d+)\n", text, flags=re.M)
     require(version.strip() == "vox 0.8.0" and tuple(split[::3]) == vox.TRIALS, "Vox trials")
@@ -207,7 +282,14 @@ def main():
     for (name, _, _), row in zip(lifts.cases(), checks, strict=True):
         expect = "accept" if name in lifts.ACCEPTED else "unknown"
         require(row["name"] == name and row["as_exported"] == row["quotient_last"] == expect, "quotients")
-    print("Quotient •  12 names in 2 orders, the same 3 accepted each time")
+    records = tsv("options.tsv")
+    changed = deepcopy(records)
+    # The same exit status can hide a different reason for refusing a file.
+    explicit, = [r for r in changed if r["lean"] == "4.38" and r["revision"] == "cdbd67e"]
+    explicit["answer"] = options.NATIVE
+    expect_failure(options.check, changed)
+    options.check(records)
+    print("Quotient •  12 names in 2 orders, 96 agreements with Lean and 4 power checks")
     medians(tsv("ordeal.tsv"))
     pair()
     require(sum(row[0] == "accept" for _, _, row in scope.exhibits()) == 17, "scope cases")
@@ -224,9 +306,35 @@ def main():
     a["private_rechecks"], b["private_rechecks"] = b["private_rechecks"], a["private_rechecks"]
     expect_failure(proofs, changed)
     proofs(doc)
+    programs_doc = json.loads(read("builds.json"))
+    clients = json.loads(read("callers.json"))
+    changed = deepcopy(programs_doc)
+    changed["answers"]["digits"] = changed["answers"]["length"]
+    expect_failure(builds_and_callers, doc, changed, clients)
+    changed = deepcopy(clients)
+    changed["trials"][0]["caller_result"] = "proved"
+    expect_failure(builds_and_callers, doc, programs_doc, changed)
+    builds_and_callers(doc, programs_doc, clients)
+    print("Rat      •  3 builds, one executable, 2 checks of the same independent caller")
+    old = json.loads(read("history-before.json"))
+    blood = json.loads(read("languages/blood-report.json"))
+    rust = json.loads(read("languages/functions.json"))
+    changed = deepcopy(rust)
+    next(f for f in changed["functions"] if f["verdict"] == "partial")["verdict"] = "proved"
+    expect_failure(languages, old, blood, changed)
+    changed = deepcopy(old)
+    changed["counts"]["brattle_ferry"][0]["report"] = "0" * 64
+    expect_failure(languages, changed, blood, rust)
+    languages(old, blood, rust)
+    print("Den      •  both ferries, 25 Rust functions and 13 open panic claims")
     expect_failure(ocaml, read("vox.txt").replace("V302", "V000"))
     ocaml(read("vox.txt"))
     print("Proofs   •  3 archives, 11 distinct questions, 5 private rechecks, 3 Vox trials")
+    accepted = shelf.check()
+    require(len(accepted) == 30 and all(r["check"]["result"] == "proved" for r in accepted), "day's results")
+    for label, rows, distinct, new in [("Before we began", 27, 27, 0), ("First lot", 37, 28, 10),
+                                      ("Second lot", 47, 30, 20), ("Last lot", 57, 30, 30)]:
+        require(f"| {label} | {rows} | {distinct} | {new} |" in chapter(14), "history table")
     print("Checked the records and their negative controls. No new builds or proofs.")
 
 

@@ -1575,20 +1575,12 @@ the 58% that later declarations find again.
 By function (`9c51276`, one thread, 162.5 G): the reader 29 G; K2's evaluation 70 G, 30.5 of it `eval_app` in 114 M calls; its checking and comparing 45 G; K0 10 G,
 nine of them for inductive types. No single place is left that could give 5%.
 
-**Orleans, the book, 2026-12-27.** The first manuscript on the book branch has
-sixteen chapters and [notes on the experiments](book/chapters/17-notes-and-experiments.md).
-The Arena result in it is for `6957560` at 18:50:19 UTC, second by elapsed time
-and sixth by instructions. Proof work on two private candidates for `orleans_nat`
-is kept separate from the public release. Opus read the complete first manuscript.
-[Review notes](book/REVIEW.md) record the corrections. The second draft adds
-the twelve names for one theorem from that review, run here with the Lean 4.37.0 release for x86-64
-macOS. Three accepted and nine refused in each order.
-The [laboratory](book/lab/README.md) rebuilds the four historical checkers and
-reconstructs 41 review files. All sixteen earlier answers and all 123 answers on
-the scope and limit files matched in a fresh x86-64 Linux guest. The three
-arithmetic packages repacked to the original digests. With the Arena recipe
-all three gave the same program. The offline reader has five experiments.
-[Build instructions](FIRSTPAIR.md). No public release of the book.
+**[Orleans, the book](https://firstpair.org/books/orleans/), 2026-12-27.** The full edition on `astra/orleans-book` has sixteen chapters and
+[notes on the experiments](book/chapters/17-notes-and-experiments.md). Formal Verification is its primary shelf on First Pair, with Programming and QueryGraph. The Arena result is for `6957560` on December 27 at 18:50:19 UTC, second by elapsed time and sixth by instructions. [Both readings by Opus](book/REVIEW.md) and the corrections are recorded.
+
+The [laboratory](book/lab/README.md) rebuilds four historical checkers and reconstructs 41 review files. All sixteen historical answers and all 123 answers on the scope and limit files matched in a fresh x86-64 Linux guest. Two checkers gave the same 96 answers as Lean 4.37 on the twelve names in two orders and two modes. The file `bad_slower_power` tells the builds apart with `--lean=4.38`. Both reject it earlier by format.
+
+Rat built the very same Arena executable with all three arithmetic packages. Only the second of the two private drafts of `orleans_nat` 0.1.1 supplied enough promises for the independent customer. We checked all 30 eligible releases on a copy of the Den at list 34. They passed. The history has 57 Rattle rows. We also replayed the older dependencies of `s3_requests` 0.1.0 and checked a lost Blood count. No registry publication. [Six exercises](https://firstpair.org/learn/orleans/) and [build and release instructions](FIRSTPAIR.md).
 
 ### Next
 

@@ -1,0 +1,32 @@
+{
+  "description": "The same independent customer and two private, packed candidates. Selected fields of the prove reports. Each candidate was compared with its own retained archive before proving.",
+  "rat": "ff19df52a2ac194b29b5001a29f1320476913634",
+  "orleans": "c2e649d0df16cdd4720eeed1c8ac5c3c1386be56",
+  "caller": "orleans_nat_client",
+  "trials": [
+    {
+      "candidate": "length",
+      "archive_sha256": "719dfb93192decc4bbf7d84f3262b7fad9209a24c9b395622df453a023c1d908",
+      "library_inputs_sha256": "8023f64d879f56717990460836ba17d8066bbe607ceac5b92a637407f2c77e4e",
+      "library_result": "proved",
+      "caller_inputs_sha256": "7825c36fe2f534145f4febbcec0ae34124f4b3c1a58b9fa7da219a53eca2f521",
+      "caller_result": "failed",
+      "caller_cached": false,
+      "library_cached": false,
+      "caller_source_sha256": "74bf831f218a01a3a58f45237d5b9dd9634e5f50cc254cbcb7419cd7de79ca79",
+      "checked": "2026-12-27T23:01:07Z"
+    },
+    {
+      "candidate": "digits",
+      "archive_sha256": "68c2d7fea89352faac2f8558d1cad9109d8ef45534e8155e00181b0580ee2f1c",
+      "library_inputs_sha256": "d618633e8d6fd7f738c1f6270ea98370978e3c32e9196641f622d4cf51d95384",
+      "library_result": "proved",
+      "caller_inputs_sha256": "b8b081c86f95de81ed63bcc8487d3aa07bb082ceb24c51aafe9377f0f3981615",
+      "caller_result": "proved",
+      "caller_cached": false,
+      "library_cached": false,
+      "caller_source_sha256": "74bf831f218a01a3a58f45237d5b9dd9634e5f50cc254cbcb7419cd7de79ca79",
+      "checked": "2026-12-27T23:00:47Z"
+    }
+  ]
+}

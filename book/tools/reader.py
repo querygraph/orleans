@@ -25,6 +25,11 @@ def build():
             decisions.setdefault(who, {})[Path(file).stem] = "reject" if int(code) else "accept"
     data = dict(rows=check.tsv("arena-20261227.tsv"), decisions=decisions, pairs=pairs,
                 trials=json.loads(check.read("proofs.json"))["experiments"],
+                clients={r["candidate"]: r for r in json.loads(check.read("callers.json"))["trials"]},
+                builds=json.loads(check.read("builds.json"))["answers"],
+                earlier=json.loads(check.read("history-before.json")),
+                rechecks=json.loads(check.read("shelf.json")),
+                replay=json.loads(check.read("replay.json")),
                 program=check.read("programs.sha256").split()[0])
     sources = {
         "ART": base64.b64encode(art.read_bytes()).decode("ascii"),

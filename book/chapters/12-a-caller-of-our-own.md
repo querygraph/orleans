@@ -84,6 +84,16 @@ That freedom is a fine thing for the person who wants to speed up the next relea
 
 We gave the customer the first draft of the package. Its library proof passed. The customer couldn't prove even the ordinary round trip. In the padded case the proof referred to a promise about digits the library had never made. With the second draft, both went through the final type check.
 
+There is a small precaution worth taking here. How do we know that we gave the two candidates the same examination? We ran the trial again with a copy of the customer kept apart from both archives. We made Rat get the library out of each archive, lock the choice of packages and do the work afresh. Then we compared the records.
+
+| What we compared | First draft | Second draft |
+| --- | --- | --- |
+| Library proof | Passed | Passed |
+| Customer source | `74bf831f218a` | `74bf831f218a` |
+| Customer proof | Failed | Passed |
+
+The second line gives the beginning of the digest of the customer's files. A digest lets us recognize the same bytes when we meet them again. For once the interesting entries in the table are the two that are alike.
+
 We had learned something about the *interface* of the first draft. We had no example of it damaging a number.
 
 Now change the customer. Append one.

@@ -50,7 +50,21 @@ A checker that tries to evaluate an argument can have quite another experience. 
 
 We built it out of sixteen recursions on natural numbers, each over forty thousand steps. The 640,000 here counts steps in the example. It would be quite a coincidence if one such step cost exactly one unit of K2's budget. We needed just enough work in `slow` to send K2 back to the beginning. This time it could get rid of `k` before ever meeting the offending number.
 
-The build on the Arena accepted this example. Lean refused it.
+Asked explicitly for Lean 4.38's answer, the build then on the Arena, `6957560`, accepted this example. Lean refused it.
+
+There is a trap here for anybody trying to repeat the experiment. We fell into it ourselves when we checked this chapter. Here are the two lines we needed to run on the little export, which we have called `case.ndjson` for short.
+
+```sh
+./orleans check case.ndjson 1 --lean=4.38
+./orleans check case.ndjson 1 --lean=format
+```
+
+| Build | Asked for 4.38 | Asked by format |
+| --- | --- | --- |
+| `6957560` | Accepted | Refused at `Nat.add` |
+| `cdbd67e` | Refused at `asked` | Refused at `Nat.add` |
+
+The second line is how the Arena chooses a checker. It also asks a question about the prelude. Is the addition in this file Lean's own addition? Our little example came with a substitute. Both programs stopped there, before they got to the theorem called `asked`. We could have run the second command all afternoon and never seen the repair.
 
 The experiment became particularly instructive when we started having idle workers check declarations. We had a switch for forcing even the smallest file through the early checker. We were testing that path very thoroughly. The switch also let the checker have its usual generous allowance of steps. On the job it had only twenty thousand.
 

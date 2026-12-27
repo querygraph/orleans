@@ -89,7 +89,7 @@ Even the phrase *Lean accepts this file* needed some care.
 
 In an ordinary session, Lean has built up an environment as it read the user's program. An export checker has to reconstruct one. There are constants that the kernel knows how to make. There are constructors and recursors, which the checker can compare with the ones it generated. The order in which things become visible can decide whether a file makes sense. Our three awkward exports had already made this distinction for us.
 
-Opus found a way to change a verdict just by changing a name. Take a relation `r` on Booleans. Let `g` be a function that gives the same result on related inputs, with a proof `h` of that fact. Form the class of `a` and apply the function induced by `g` on classes. We should get `g a`.
+Astra asked for a theorem that mentions `Quot.lift` and never mentions `Quot` itself. Opus wrote one and gave it twelve names. Take a relation `r` on Booleans. Let `g` be a function that gives the same result on related inputs, with a proof `h` of that fact. Form the class of `a` and apply the function induced by `g` on classes. We should get `g a`.
 
 ```text
 Quot.lift g h (Quot.mk r a) = g a
@@ -102,6 +102,8 @@ In this version of Lean, installing `Quot` installs the other operations on quot
 The checker visits a collection of names in an order that depends on their hashes. Reach the theorem before `Quot` and the machine objects to an unknown constant, `Quot.lift`. Reach it afterwards and the same proof goes through.
 
 We tried twelve names. Three worked, `d`, `A.a` and `aa`. Nine failed. We moved the four quotient declarations to the end of each file. We got precisely the same three yeses.
+
+And Orleans? We rebuilt `6957560` and its successor in pull request 627, `cdbd67e`. We asked both for Lean 4.37 by name. Then we let them choose by the format of the file. Two programs, two options, twenty-four files. All ninety-six answers agreed with Lean. On the file called `a` we could even see the declaration number in the complaint move from eleven to seven as the four records went past it.
 
 There was a further surprise. In the versions we tested, Lean's export checker did not use the version line of the export to choose a kernel. The executable you ran made the choice. A new executable on an old file could give you a very informative answer to the wrong question.
 

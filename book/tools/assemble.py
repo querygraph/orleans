@@ -19,6 +19,8 @@ FIGURES = {
         "Encoding 4,294,967,296 gives limbs 0 and 1. After appending a zero, the last digit would be both zero and nonzero if a third limb remained after trimming."),
     13: ("receipts", "There is a result for a refusal",
         "The second candidate has separate identifiers for the packed library proof inputs, the inputs with tests, and the executable built with its arithmetic code."),
+    16: ("cycle", "where the shop still has to be built.",
+        "Continuous proving follows a change through integration, delivery and a later dependency update. Check the caller, prove the unpacked archive, then try both the original and the new dependencies."),
 }
 
 def figures():

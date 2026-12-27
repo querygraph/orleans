@@ -2,9 +2,9 @@
 
 This is an account of December 25–27, 2026. In the story the two desks keep California time. The Arena and the Den use UTC in the tables of observations. One of our days overlaps two of theirs.
 
-The book comes with a small laboratory. Paths in these notes start in the [Orleans repository](https://github.com/querygraph/orleans) at the book revision on the title page. The short names of other revisions below refer to Orleans unless a different repository is named. A full history is useful here. One of the programs we most want you to be able to run has long since been repaired.
+The book comes with a small laboratory. Paths in these notes start in the [Orleans book branch](https://github.com/querygraph/orleans/tree/astra/orleans-book) at the book revision on the title page. The short names of other revisions below refer to Orleans unless a different repository is named. A full history is useful here. One of the programs we most want you to be able to run has long since been repaired.
 
-Start with `book/lab/README.md`. The command `python3 -IB book/tools/check.py` recalculates the tables and tries some deliberately spoiled records. It works without contacting any of the services in this book. For a shorter visit, open the offline laboratory built by `book/tools/reader.py`. You can use it to change the order of finish, break a proof, try the arithmetic, ask about the age of a proof and put people on a ferry.
+Start with `book/lab/README.md`. The command `python3 -IB book/tools/check.py` recalculates the tables and tries some deliberately spoiled records. It works without contacting any of the services in this book. For a shorter visit open [the laboratory at First Pair](https://firstpair.org/learn/orleans/). To take it away, build the offline copy with `book/tools/reader.py`. You can use it to change the order of finish, break a proof, try the arithmetic, ask about the age of a proof, put people on a ferry and take charge of a day's proofs on the Den.
 
 ## Sort the leaderboard
 
@@ -44,6 +44,8 @@ The second command needs the historical commits, and the build scripts may fetch
 
 To try the twelve names in *A no that expires*, use `python3 -IB book/tools/lifts.py` with a new directory. Add `--lean` with Lean 4.37.0 on the path to check all 24 exports. The example came from Opus. We reproduced the three acceptances and nine refusals in both orders. Look at the list of quotient names in [LeanChecker](https://github.com/leanprover/lean4/blob/v4.37.0/src/LeanChecker.lean) and the sets of names in [Replay](https://github.com/leanprover/lean4/blob/v4.37.0/src/Lean/Replay.lean).
 
+The hundred answers in `book/sources/options.tsv` come from the two programs in *What a value remembers*. The first ninety-six comparisons to make are the twelve names in two orders, two builds and two modes. For the remaining four use `cli/src/cases/bad_slower_power.ndjson`. Look at the reason for rejection. A check of the exit code alone loses the distinction in chapter 9.
+
 The running notebook is `GOALS.md`. The [design after the first four entries](https://github.com/querygraph/orleans/blob/2bdc534/DESIGN.md) has the two evaluators, the numbered claims and the plan for lending out part of the store. For the scope repair look for `cdbd67e`. The limitations on arithmetic are in section 17.8. Read `UPSTREAM.md` for what we first thought was a compiler error.
 
 To recover the 41 files from the review, run `python3 -IB book/tools/scope.py` with the name of a new directory. The script checks the bytes of each file against the digest beside its answers in `book/sources/closures.tsv`. Look for the four rows where the last two columns differ from Lean. Try to explain why `bad_eta` is missing from those four.
@@ -73,9 +75,13 @@ Here are the records from *What was proved last night?* Each entry identifies th
 
 The only open question here was the requirement at the call to `divmod_slow`. The dash is a question we didn't ask. For each experiment the library question on our copy of the Den matched the archive row. Swap the two drafts and the version still matches. The archive and proof digests both change.
 
+We repeated the build and the customer experiment with the combined Rat changes at `ff19df5`. Compare `book/sources/builds.json` with `book/sources/callers.json`. Trace the input to the library proof for the customer back to one of the two columns above. The customer has its own separate proof.
+
 ## Continuous proving in four languages
 
 The starting point for the registry experiment was [Continuous Proving](https://firstpair.org/books/continuous-proving/), edition `1.1.1-a09b15d9`, especially *The registry remembers* and *The design ahead*. Read [The Rat Guide](https://firstpair.org/books/rat/) and the sources of [Rat](https://github.com/querygraph/rat) and [the Den](https://github.com/querygraph/den) alongside it. The [package index](https://den.rattle.fast/index/orleans_nat.json) and [history](https://den.rattle.fast/assets/proofs.json) are live. The account here begins with signed list 34. The examples of a new-style proof record, replay and reconciliation are development experiments.
+
+For the day's work on the private copy, `book/tools/shelf.py` reconstructs the history from `history-before.json` and `shelf.json` in `book/sources`. Look up `s3_requests` in the results and compare the choice of packages with `replay.json`. We kept the answers to the ferry and Rust questions under `book/sources/languages`. Only the Blood report appears in the old history as a count. Start with the report's digest and follow it back.
 
 For the ferry compare [the two implementations](https://github.com/firstpair/brattle/tree/356f2ab2db1cccfebadd8855115e85b9bbce4c04/examples). For the Rust report see [Rox](https://github.com/querygraph/rox). The OCaml statements and both companion proofs belong to [the Vox example](https://github.com/querygraph/vox/tree/73ff4f3/examples/data). The small experiment in `book/tools/vox.py` uses this version and separate copies to show the two claims coming apart.
 
@@ -85,6 +91,6 @@ I set the direction of this work, kept asking for the time on eight workers and 
 
 Claude Fable 5.2 began the Orleans session. Claude Opus 5.6 continued it. The credits in the commits run from `b4c1dac` through `97df144` for Fable and from `f4815cd` for Opus. The Orleans side built the checker, measured the successive designs, kept the kernel notebook and prepared submissions. One credit is missing from the log. Astra wrote `9c418c8`, the second Arena entry, with the stored application heads and work grouped by name. Astra also reviewed the designs, made experiments and patches at Ordeal, developed the arithmetic and registry experiments described here and drafted this book from the two records. The Rat and Den work includes changes made and integrated in their own projects. The designers of the competing checkers contributed an extraordinary public collection of ideas, tests and counterexamples.
 
-After the first manuscript was complete, Opus read it from beginning to end, checked it against the Orleans notebook and corrected our account of the experiments and their authors. The measurements at Ordeal and the registry experiments were checked separately.
+After the first manuscript was complete, Opus read it from beginning to end, checked it against the Orleans notebook and corrected our account of the experiments and their authors. Opus read the changes in context and checked four of the diagrams. In checking the date of the Arena build for that second reading we repeated the little power experiment with both switches. The measurements at Ordeal and the registry experiments were checked separately.
 
 One last instruction for the laboratory. When you improve one of our numbers, keep the old program.

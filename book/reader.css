@@ -45,3 +45,29 @@ pre code { font-size: .95em; }
 }
 body#cover { margin: 0; padding: 0; max-width: none; text-align: center; }
 #cover-image svg { display: block; width: 100%; height: 100vh; }
+
+/* The standalone edition and chapter index share a title page. */
+#title-block-header { color: #fff; background-color: #082f4a; text-align: left; margin: .8rem 0 2.25rem; padding-bottom: 1.22rem; }
+#title-block-header .panorama { display: block; width: 100%; border-bottom: 3px solid #edab36; }
+#title-block-header :is(.title, .subtitle, p) { padding: 0 5%; margin: 0; }
+#title-block-header .title { border: 0; font: bold clamp(2.6rem, 8.25vw, 4.7rem)/1 Georgia, "Iowan Old Style", serif; letter-spacing: -.04em; color: #fff; }
+#title-block-header .subtitle { font: italic 1.32rem/1.35 Georgia, serif; margin: .33rem 0 1.15rem; }
+#title-block-header .imprint-line { font-size: .74rem; line-height: 1.35; font-weight: 650; color: #ffca65; letter-spacing: .115em; text-transform: uppercase; margin: 1.18rem 0 .63rem; }
+#title-block-header .author, #title-block-header .date { font-size: .92rem; padding-block: .15rem; }
+#title-block-header .date { color: #c8dce6; font-variant-numeric: tabular-nums; }
+#TOC .outline-title { color: #082f4a; border-top: 3px solid #edab36; padding-top: .55rem; margin: 0 0 .6rem; font-size: 1.45rem; font-weight: 720; }
+#TOC label { cursor:pointer; font-size: .94rem; }
+#TOC input { margin: 0 .3rem 0 0; vertical-align: -.07em; width: 1rem; height: 1rem; accent-color: #075968; }
+#TOC input:not(:checked) ~ ul ul { display:none; }
+#TOC > ul, #TOC > ul ul { list-style: none; padding: 0; line-height: 1.27; }
+#TOC > ul > li { border-bottom: 1px solid #c5d5d9; }
+#TOC li > a { display: block; color: #075968; text-decoration: none; padding: .64rem 0; }
+#TOC > ul > li > a { font-weight: 620; }
+#TOC li > a:hover { text-decoration: underline; text-underline-offset: .21em; }
+#TOC > ul > li > a .toc-section-number { display: inline-block; width: 1.75rem; color: #964719; font-size: .84rem; font-variant-numeric: tabular-nums; }
+#TOC > ul ul { margin: -.2em 0 .6em 2.05rem; font-size: .89em; }
+#TOC > ul ul li a { padding: .38em 0; }
+@media (prefers-color-scheme: dark) {
+  #TOC .outline-title, #TOC > ul > li > a .toc-section-number { color: #ffd47b; }
+  #TOC li > a { color: #7adce0; }
+}

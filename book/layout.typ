@@ -66,7 +66,7 @@
   v(7pt)
   label("FIRST PAIR PRESS", color: navy, size: 9pt)
   h(1fr)
-  label("PROGRAMMING", color: navy, size: 9pt)
+  label("FORMAL VERIFICATION", color: navy, size: 9pt)
   v(-3pt)
   rule()
   v(78pt)
@@ -126,7 +126,8 @@
 #pagebreak()
 #set page(
   header: context {
-    let prior = query(selector(chapters).before(here()))
+    let current = here().page()
+    let prior = query(chapters).filter(ch => ch.location().page() <= current)
     if prior.len() > 0 {
       let chap = prior.last()
       if chap.location().page() < here().page() {
@@ -140,7 +141,8 @@
     }
   },
   footer: context {
-    let sections = query(selector(chapters).before(here()))
+    let current = here().page()
+    let sections = query(chapters).filter(ch => ch.location().page() <= current)
     let n = calc.max(1, sections.len())
     set text(font: sans, size: 9.4pt, fill: navy)
     rule()

@@ -72,6 +72,39 @@ Why go to this trouble when Rat has told us which packages it worked on? An olde
 
 Before putting a new record in place, check that nobody else has updated the history in the meantime. Take the latest shelf, including new arrivals, and bring across the verified change to the history. The experiment taught us something quite practical about deploying the change. Teach the readers the new form first. Find every writer before trusting a new field to the record.
 
+## Thirty out of thirty
+
+We went back for the rest of the shelf. We made a clean copy of list 34, took down the names of the thirty eligible releases, and divided the work into three lots of ten. This time we were sharing a machine with other people at work on their own packages. We could stop between lots and give it back.
+
+After the first ten, the record contained 37 rows. How many releases had ever been checked?
+
+Twenty-eight. Nine of the ten had appeared before. The old rows had a date and an answer but lacked the address of the proof question. We had no warrant to treat a new proof as another observation of precisely the same thing. We kept both.
+
+The new arrival in the first lot was `brattle_ferry`. The next lot brought in `mqtt` 0.2.0 and our own `orleans_nat`. The address for our library was again `4fe36ce4a516`.
+
+The display we could have put up at this point was particularly handsome.
+
+**Thirty out of thirty.**
+
+It was true. Every release on our list had a place in the history. We still owed ten proofs. By a coincidence of the alphabet we could name every package we had left to do by guessing its first four letters. They all began with `zlib`.
+
+When the last ten came back we could give the keeper this account of the day.
+
+| Point in the job | Rows | Releases ever checked | Checked this run |
+| --- | ---: | ---: | ---: |
+| Before we began | 27 | 27 | 0 |
+| First lot | 37 | 28 | 10 |
+| Second lot | 47 | 30 | 20 |
+| Last lot | 57 | 30 | 30 |
+
+All thirty proofs had gone through. We tried leaving out one answer, handing in another twice, and trying to use a report again against a history that already included it. The keeper caught all three.
+
+Then we left the thirty answers alone. In a copy of the proposed history we took out a record belonging to **Blood**, another language altogether. The table above was still exactly right.
+
+The keeper refused the update.
+
+That record was about the ferry. We shall have a look at it in a moment. There is a mistake we can make even when the whole history has arrived intact.
+
 ## A timeout that cured a failure
 
 A small regression test of the reporting code began with a failed proof. The next attempt ran out of time. A badge turned green.

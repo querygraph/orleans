@@ -90,8 +90,8 @@ Give **Rattle and AnTT** the source of the package. They will generate and check
 
 The proofs of the package were a help with the first job. Their conclusion was a long way from *every proof Orleans accepts is valid*. One simple way to see the distance is to remember the error with the two branches of a recursor. We could have had a magnificent proof of every last limb of every quotient and still have picked the wrong branch.
 
-We tested arithmetic against the slow algorithms. We tested Orleans against Lean, against the Arena's required answers and against its own other kernel. We needed all of those comparisons. The two kernels shared the store, the reader, the compiler, the arithmetic and the code for universe levels. K0 alone checked the inductive blocks. Agreement between the two could tell us very little about a mistake in any of those places.
+We tested arithmetic against the slow algorithms. We compared Orleans with Lean and with the Arena's required answers. Why ask anyone else when we had two kernels to compare? Both used the same store, reader, compiler, arithmetic and code for universe levels. Only K0 checked inductive blocks. A mistake in any of these places could give us perfect agreement.
 
-By the afternoon of December 26 we could point to eighteen public functions in the natural number package, a collection of loop invariants and a successful run of the prover. The two tests of the library passed too. A copy was on the shelf of the Den. It would be hard to ask for a more promising place to start proving the rest of the program.
+By the afternoon of December 26 the package had eighteen public functions, loop invariants, a successful proof and two passing tests. A copy was on the shelf of the Den. Where should we go next?
 
 Astra began with the shortest journey you can make from a library to one of its customers. Scroll down in the very same file until you come to the word `tests`.

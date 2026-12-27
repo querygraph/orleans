@@ -88,9 +88,19 @@ Knowing a file's address gives nobody the authority to speak for the person who 
 
 The three identical programs suggest making a separate record at the other end of the build. In a second Rat experiment we added a way to ask a release build for a machine-readable account. Which compiler and library, which sources and target, which ordered arguments, which profile? If there is an executable, what bytes came out?
 
-We made a rule for an awkward case. Yesterday's program might still be sitting in the output directory when today's compiler refuses the source. Finding an executable there is no evidence that *this* build made it. There is a result for a refusal and no successful executable attached to it.
+Yesterday's program might still be sitting in the output directory when today's compiler refuses the source. Finding an executable there is no evidence that *this* build made it. We tried a deliberate compiler refusal. There is a result for a refusal and no successful executable attached to it.
 
 To make the first two measurements in the diagram we unpacked the second draft and asked for two proofs. For the third we took the same arithmetic source and built the program by the recipe of the fourth Arena entry.
+
+Could Rat itself make that program? There was one instruction we had to give it. The shell script for the race had handed the compiler a profile telling it which parts of Orleans were hot. We put a line in the manifest telling Rat where to find that very file. Then we had Rat build all three programs again.
+
+| Arithmetic | Inputs to the build | Executable |
+| --- | --- | --- |
+| Published | `662100c5c58b` | `fe19c6a72524` |
+| Length | `a38c79c3f6e4` | `fe19c6a72524` |
+| Digits | `c3600af2e4a8` | `fe19c6a72524` |
+
+Now choose a column to give the person keeping the Arena results. Choose one to give a colleague trying to reproduce the build. And where in this table can our customer find out whether the proof about padding went through?
 
 The comparison against an archive and the named workers we will meet next made their way to Rat's main branch. The full proof addresses and the program record here describe work on review branches. The distinction matters if you try a command in your installed Rat.
 

@@ -1,0 +1,123 @@
+{
+ "name": "brattle_ferry",
+ "version": "0.1.0",
+ "tag": "v0.1.0",
+ "commit": "a37b367c87c32fe6dfbd423ab3e6a9c3f0bf550f",
+ "hash": "blake3:bcbadd8d82e0eb64a6e86010e224519fb939b73a569171ad202f13d1c7a107f8",
+ "author_url": "https://github.com/firstpair/brattle.git",
+ "author_commit": "356f2ab2db1cccfebadd8855115e85b9bbce4c04",
+ "caps": [],
+ "ffi": false,
+ "deps": [],
+ "compiler": "blood 0.0.24 (store vintage #e480e909)",
+ "api": [
+  "pub fn board(mut free: u8, party: u8) -> bool",
+  "pub fn charter(mut free: u8, queue: [u8]) -> bool",
+  "pub fn decode(byte: u8) -> Option<u8>",
+  "pub fn load(queue: [u8], capacity: u8) -> (u64, u8) ensures",
+  "pub fn offer(free: u8, party: u8) -> u8 ensures",
+  "pub fn reserve(free: u8, party: u8) -> u8 requires party <= free ensures"
+ ],
+ "tests": {
+  "native": {
+   "picked": 6,
+   "passed": 6,
+   "failed": 0,
+   "refused": 0,
+   "cached": 0,
+   "cases": 6
+  },
+  "compiler": "25671b6b1c046341f3efba819e93c23b83ee08ec7755d8763bb3e261361c1322",
+  "target": "x86_64-unknown-linux-gnu",
+  "vm": {
+   "picked": 6,
+   "passed": 6,
+   "failed": 0,
+   "refused": 0,
+   "cached": 0,
+   "cases": 6
+  }
+ },
+ "safety": {
+  "proved": 5,
+  "total": 5,
+  "skipped_functions": 0,
+  "at_run_time": []
+ },
+ "functions": [
+  {
+   "name": "brattle_ferry.board",
+   "file": "ferry.blood",
+   "proved": 0,
+   "open": [],
+   "public": true
+  },
+  {
+   "name": "brattle_ferry.charter",
+   "file": "ferry.blood",
+   "proved": 0,
+   "open": [],
+   "public": true
+  },
+  {
+   "name": "brattle_ferry.decode",
+   "file": "ferry.blood",
+   "proved": 1,
+   "open": [],
+   "public": true
+  },
+  {
+   "name": "brattle_ferry.load",
+   "file": "ferry.blood",
+   "proved": 2,
+   "open": [],
+   "public": true
+  },
+  {
+   "name": "brattle_ferry.offer",
+   "file": "ferry.blood",
+   "proved": 0,
+   "open": [],
+   "public": true
+  },
+  {
+   "name": "brattle_ferry.reserve",
+   "file": "ferry.blood",
+   "proved": 2,
+   "open": [],
+   "public": true
+  }
+ ],
+ "contracts": [
+  {
+   "name": "offer",
+   "namespace": "brattle_ferry",
+   "requires": 0,
+   "ensures": 1,
+   "said": [
+    "ensures { n => n <= free && n <= party && (n == free || n == party) }"
+   ]
+  },
+  {
+   "name": "reserve",
+   "namespace": "brattle_ferry",
+   "requires": 1,
+   "ensures": 1,
+   "said": [
+    "requires party <= free",
+    "ensures { n => n + party == free }"
+   ]
+  },
+  {
+   "name": "load",
+   "namespace": "brattle_ferry",
+   "requires": 0,
+   "ensures": 1,
+   "said": [
+    "ensures { r => r.0 <= queue.len() && r.1 <= capacity }"
+   ]
+  }
+ ],
+ "native_or_unsafe": [],
+ "summary": "Six worked examples from Blood and Rattle, Side by Side."
+}
