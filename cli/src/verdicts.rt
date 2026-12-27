@@ -1,0 +1,55 @@
+//! Small whole files, from their bytes to a verdict: what no test of a part would see.
+//!
+//! `tests/oracle/whole.py` writes them, and says what each is about. Lean 4.38 accepts the `good_` ones and
+//! refuses the `bad_` ones.
+
+use orleans_export::read_bytes;
+use orleans_kernel::check::NAT_MAX_SIZE;
+use orleans_kernel::{Kernels, Outcome, Run, replay};
+use std::{assert, panic};
+
+const CASES: [(&str, &str); 17] = [
+    ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
+    ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
+    ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_sum", include_str!("cases/good_sum.ndjson")),
+    ("good_theorem", include_str!("cases/good_theorem.ndjson")),
+    ("bad_circle", include_str!("cases/bad_circle.ndjson")),
+    ("bad_later_one", include_str!("cases/bad_later_one.ndjson")),
+    ("bad_missing", include_str!("cases/bad_missing.ndjson")),
+    ("bad_negative", include_str!("cases/bad_negative.ndjson")),
+    ("bad_nested_negative", include_str!("cases/bad_nested_negative.ndjson")),
+    ("bad_power", include_str!("cases/bad_power.ndjson")),
+    ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
+    ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
+    ("bad_sum_too_large", include_str!("cases/bad_sum_too_large.ndjson")),
+    ("bad_theorem", include_str!("cases/bad_theorem.ndjson")),
+    ("bad_theorem_of_data", include_str!("cases/bad_theorem_of_data.ndjson")),
+    ("bad_universe", include_str!("cases/bad_universe.ndjson")),
+];
+
+/// Whether Orleans takes the file, asking these kernels, or nothing if it can't say.
+#[unconfined]
+fn verdict(text: &str, kernels: Kernels, threads: usize) -> Option<bool> {
+    let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
+    assert!(info.lean_4_38);
+    let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, tell: false };
+    let Ok(answer) = replay(&mut store, &run, threads) else { return None };
+    assert!(answer.disputed == 0, "K2 accepts what K0 doesn't");
+    match answer.outcome {
+        Outcome::Accepted => Some(true),
+        Outcome::Rejected(_, _) => Some(false),
+        Outcome::Declined(_, _) => None,
+    }
+}
+
+#[test]
+fn verdicts_are_leans() {
+    for (name, text) in CASES {
+        for kernels in [Kernels::K0, Kernels::K2First, Kernels::Both] {
+            for threads in [1, 3] {
+                assert!(verdict(text, kernels, threads) == Some(name.starts_with("good_")), "{}, {} threads", name, threads);
+            }
+        }
+    }
+}

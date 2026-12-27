@@ -10,6 +10,9 @@ use orleans_term::{DeclKind, Fault, Store};
 use std::env;
 use std::time::Instant;
 
+#[cfg(test)]
+mod verdicts;
+
 fn reason(what: What) -> &'static str {
     match what {
         What::Syntax => "it isn't a record of the format",
@@ -408,6 +411,7 @@ fn main() {
             let mut inexact = 0u64;
             let mut deepest = 0u32;
             let mut apps = 0u64;
+            let mut copies = 0u64;
             let mut is_prefix: Vec<u8> = Vec::zeroed(n);
             let mut arity: Vec<u32> = Vec::zeroed(n);
             let mut k = 0;
@@ -419,6 +423,8 @@ fn main() {
                 if loose > 64 { wider += 1; }
                 if !node.mask_is_exact() { inexact += 1; }
                 if loose > deepest { deepest = loose; }
+                // A variable has no row's id there.
+                if (node.copy as usize) < n && node.copy as usize != k { copies += 1; }
                 if node.head & 15 == 3 {
                     apps += 1;
                     arity[k] = arity[node.a as usize] + 1;
@@ -445,8 +451,8 @@ fn main() {
                 closed, wide, wider, deepest, inexact
             );
             println!(
-                "applications {}, whole spines {}, of at most 4 arguments {}, at most 8: {}, longest {}",
-                apps, spines, upto4, upto8, longest
+                "applications {}, whole spines {}, of at most 4 arguments {}, at most 8: {}, longest {}; copies of a term before {}",
+                apps, spines, upto4, upto8, longest, copies
             );
             println!(
                 "read {} bytes, {} records on {} threads in {} ms (decode {} ms, resolve {} ms)",
