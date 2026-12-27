@@ -979,7 +979,13 @@ impl K2 {
             return Ok(());
         }
         let found = self.check(s, env, v, depth + 1)?;
-        if self.same(s, env, found, ty, depth + 1)? { Ok(()) } else { Err(self.fail(8)) }
+        if !self.same(s, env, found, ty, depth + 1)? {
+            return Err(self.fail(8));
+        }
+        if val.tag() == T_LAM {
+            self.heap.vals[v as usize].ty = ty;
+        }
+        Ok(())
     }
 
     /// A function against a function type, down the binders of both. `false` says that the
@@ -1046,7 +1052,9 @@ impl K2 {
             break;
         }
         self.heap.leave(mark);
-        self.heap.vals[v as usize].bits |= OK;
+        let there = &mut self.heap.vals[v as usize];
+        there.bits |= OK;
+        there.ty = w;
         Ok(true)
     }
 
