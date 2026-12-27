@@ -292,10 +292,10 @@ mod tests {
         let end = ending(id);
         let mut k = 0;
         while k < 8 {
-            if (end.mask >> (8 * k)) & 0xff != 0 && bytes[k] != (end.lead >> (8 * k)) as u8 {
+            if (end.mask >> (8 * k)) & 0xff != 0 && bytes[k] != ((end.lead >> (8 * k)) & 0xff) as u8 {
                 return false;
             }
-            if bytes[end.at + k] != (end.last >> (8 * k)) as u8 {
+            if bytes[end.at + k] != ((end.last >> (8 * k)) & 0xff) as u8 {
                 return false;
             }
             k += 1;

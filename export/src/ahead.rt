@@ -554,11 +554,18 @@ impl Shelf {
                 let row = chunk.first_row + at as usize - others;
                 match record.tag {
                     Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
-                        if record.id as usize != row || lone(record, &chunk.batch, &mut self.store, &self.info).is_err() {
+                        // The file's first row is one of these, and its first line names the format.
+                        if self.info.format.len() == 0 || record.id as usize != row {
+                            return false;
+                        }
+                        if lone(record, &chunk.batch, &mut self.store, &self.info).is_err() {
                             return false;
                         }
                         // The store's own list of rows is empty but for the one just made.
                         let Some(node) = self.store.nodes.pop() else { return false };
+                        if node.kind() == Kind::BigNat {
+                            self.store.bigs.push(record.id);
+                        }
                         // Not into its place: this thread would be the first to touch most of the
                         // store's pages, and the system takes its time over each.
                         chunk.made.push(node);
@@ -803,6 +810,7 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
     let Shelf { mut store, info, mut nodes, rows, names: _ } = shelf;
     nodes.truncate(rows);
     store.nodes = nodes;
+    store.bigs_known = true;
     store.ahead = false;
     store.rows = 0;
     store.freeze();

@@ -49,8 +49,8 @@ pub struct Store {
     /// how many terms have it as an operand.
     pub hashes: Vec<Hash>,
     pub shared: Vec<Parents>,
-    /// The terms that are literals of 2^64 and more, once `bigs_known`: found in one pass, so
-    /// that each thread needn't look through every term for them.
+    /// The terms that are literals of 2^64 and more, once `bigs_known`: listed by the reader or
+    /// found in one pass, so that each thread needn't look through every term for them.
     pub bigs: Vec<u32>,
     pub bigs_known: bool,
     /// For a reader that fills `nodes` itself and out of turn. While `ahead`, a declaration's

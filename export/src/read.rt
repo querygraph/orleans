@@ -375,16 +375,20 @@ impl Reading {
         let start = Instant::now();
         for batch in self.batches.iter() {
             // The records before a refused line are sound, and one of them may be refused first.
+            // It is the first line with a fault that counts, however many threads shared them.
             let resolved = resolve(batch, &mut self.store, &mut self.info);
             let strict = self.info.lean_4_38;
-            if strict && batch.dirty != 0 {
-                return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
-            }
+            let dirty = strict && batch.dirty != 0;
             if let Err((at, what)) = resolved {
-                if strict && sure(what) || of_keys(what) {
-                    return Err(Failure::Malformed(self.line + at as u64, what));
+                if !dirty || at as u64 + 1 < batch.dirty as u64 {
+                    if strict && sure(what) || of_keys(what) {
+                        return Err(Failure::Malformed(self.line + at as u64, what));
+                    }
+                    return Err(Failure::Refused(self.line + at as u64, what));
                 }
-                return Err(Failure::Refused(self.line + at as u64, what));
+            }
+            if dirty {
+                return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
             }
             if let Some(what) = batch.refused {
                 if strict && batch.fault || of_keys(what) {
