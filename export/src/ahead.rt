@@ -191,6 +191,34 @@ impl Rows {
         self.put(id, node, self.copies.of_app(id as u32, &node, f, x));
     }
 
+    /// Fills in the rows of a run of applications, from `next` on: that of `first`, and those of
+    /// `more`. A row over one that isn't filled in yet goes to `left`. Gives `false` for an
+    /// operand that isn't before its row.
+    #[inline(never)]
+    fn put_apps(self, next: usize, first: (u32, u32), more: &[(u32, u32)], left: &mut Vec<Left>) -> bool {
+        let (mut a, mut b) = first;
+        let mut k = 0;
+        loop {
+            let id = next + k;
+            if a as usize >= id || b as usize >= id {
+                return false;
+            }
+            let f = self.see(a);
+            let x = self.see(b);
+            if f.is_none() || x.is_none() {
+                self.keep(id, a, b, 0);
+                left.push(Left { id: id as u32, own: Kind::App as u32 });
+            } else {
+                self.put_app(id, a, b, f, x);
+            }
+            if k == more.len() {
+                return true;
+            }
+            (a, b) = more[k];
+            k += 1;
+        }
+    }
+
     fn put_binder(&self, id: usize, kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) {
         let node = expr::binder(kind, info, name, ty, body, t, b);
         self.put(id, node, self.copies.of_binder(id as u32, &node, kind == Kind::Lam, t, b));
@@ -363,31 +391,11 @@ impl Chunk {
                 if r.id as usize != next {
                     return false;
                 }
-                let (mut a, mut b) = (r.a, r.b);
-                let mut at = r.c as usize;
-                let end = at + r.d as usize;
-                loop {
-                    // Every operand still has to precede this particular row.
-                    if a as usize >= next || b as usize >= next {
-                        return false;
-                    }
-                    let f = rows.see(a);
-                    let x = rows.see(b);
-                    if f.is_none() || x.is_none() {
-                        rows.keep(next, a, b, 0);
-                        left.push(Left { id: next as u32, own: Kind::App as u32 });
-                    } else {
-                        rows.put_app(next, a, b, f, x);
-                    }
-                    next += 1;
-                    if at == end {
-                        break;
-                    }
-                    let pair = self.batch.pairs[at];
-                    a = pair.0;
-                    b = pair.1;
-                    at += 1;
+                let more = &self.batch.pairs[r.c as usize..(r.c + r.d) as usize];
+                if !rows.put_apps(next, (r.a, r.b), more, left) {
+                    return false;
                 }
+                next += 1 + more.len();
                 continue;
             }
             match r.tag {

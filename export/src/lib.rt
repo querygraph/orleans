@@ -4,14 +4,17 @@
 //!
 //! `scan` reads JSON in place, `record` decodes lines into records without touching a store, and
 //! `read` resolves records in the file's order, where the store checks every id. Only `record`
-//! knows the format's keys, and only `read` knows which versions of it are accepted. `ahead` does
-//! the same work for a file of some size on many threads, and leaves every refusal to `read`.
+//! and `usual`, which reads the lines that nearly all of a file is, know the format's keys, and
+//! only `read` knows which versions of it are accepted. `ahead` does the same work for a file of
+//! some size on many threads, and leaves every refusal to `read`. `copies` finds the terms that
+//! are one but for the depth at which they stand.
 
 mod ahead;
 mod copies;
 pub mod read;
 pub mod record;
 pub mod scan;
+mod usual;
 
 pub use read::{Failure, Info, read_bytes, read_file, read_file_by};
 pub use record::What;

@@ -34,8 +34,10 @@ const PROJ: u64 = 3;
 #[derive(Clone, Copy, Drop)]
 pub struct Copies {
     at: *mut u64,
-    /// The places are `1 << bits`. 0 for none: no term is a copy then.
-    bits: u32,
+    /// The index of the table's last word, or 0 if it has none: no term is a copy then.
+    last: usize,
+    /// A hash's bits above these say a place.
+    shift: u32,
 }
 
 // SAFETY: the threads that have it look at its words only by atomic reads and writes, and are done
@@ -65,7 +67,8 @@ impl Table {
     }
 
     pub fn copies(&mut self) -> Copies {
-        Copies { at: self.words.as_mut_ptr(), bits: self.bits }
+        let last = if self.bits == 0 { 0 } else { self.words.len() - 1 };
+        Copies { at: self.words.as_mut_ptr(), last, shift: 64 - self.bits }
     }
 }
 
@@ -73,11 +76,11 @@ impl Copies {
     /// Writes to every page of the `part`th of `parts` parts of the table, before any thread
     /// looks at it: a page that is read before it is written interrupts every thread.
     pub fn touch(&self, part: usize, parts: usize) {
-        if self.bits == 0 {
+        if self.last == 0 {
             return;
         }
         const PAGE: usize = 512;
-        let pages = (2_usize << self.bits) / PAGE;
+        let pages = (self.last + 1) / PAGE;
         let mut page = pages * part / parts;
         let end = pages * (part + 1) / parts;
         while page < end {
@@ -100,7 +103,7 @@ impl Copies {
         if !is_open(node) {
             return id;
         }
-        self.look(id, node.mask, APP, f.copy, x.copy, f.mask as u64 | (x.mask as u64) << 32, 0)
+        self.look(id, node.mask, APP, f.copy, x.copy, f.mask, x.mask, 0)
     }
 
     /// The same of a binder over the type `t` and the body `b`.
@@ -110,42 +113,37 @@ impl Copies {
             return id;
         }
         let kind = if lambda { LAM } else { PI };
-        self.look(id, node.mask, kind, t.copy, b.copy, t.mask as u64 | (b.mask as u64 >> 1) << 32, b.mask as u64 & 1)
+        self.look(id, node.mask, kind, t.copy, b.copy, t.mask, b.mask >> 1, b.mask as u64 & 1)
     }
 
     /// The same of a projection from `e`.
     #[inline(never)]
     pub fn of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
-        if !is_open(node) || node.a as u64 > ID || self.bits == 0 {
+        if !is_open(node) || node.a as u64 > ID || self.last == 0 {
             return id;
         }
         // It reads all variables that `e` does.
         self.find(id, (e.copy as u64) << 36 | PROJ << 34, (node.a as u64) << 36 | (node.b as u64 + 1))
     }
 
-    /// The first copy of a term that reads the variables `mask`. `parts` has those that its first
-    /// part reads, and above them those of its second, which is below a binder that it reads if
-    /// `bound` is 1. The two parts are copies of `first` and `second`.
+    /// The first copy of a term that reads the variables `mask`: its first part, a copy of
+    /// `first`, reads those of `x`, and its second, a copy of `second`, those of `y`, below a
+    /// binder that it reads if `bound` is 1.
     #[inline(always)]
-    fn look(&self, id: u32, mask: u32, kind: u64, first: u32, second: u32, parts: u64, bound: u64) -> u32 {
-        let below = mask.trailing_zeros();
-        let mut mask = mask >> below;
-        let mut parts = parts >> below;
-        // Now each variable is to be at its place among them: the gaps go, from the lowest up.
-        // Neither part has a bit where the mask has none, so nothing of the second part comes
-        // down into the first but what is cut off here.
-        while mask & mask.wrapping_add(1) != 0 {
-            let run = (!mask).trailing_zeros();
-            let gap = (mask >> run).trailing_zeros();
-            let keep = (1_u32 << run) - 1;
-            let both = keep as u64 | (keep as u64) << 32;
-            parts = parts & both | (parts & !both) >> gap;
-            mask = mask & keep | (mask & !keep) >> gap;
-        }
-        if mask >> VARIABLES != 0 || self.bits == 0 {
+    fn look(&self, id: u32, mask: u32, kind: u64, first: u32, second: u32, x: u32, y: u32, bound: u64) -> u32 {
+        let count = mask.count_ones();
+        if count > VARIABLES || self.last == 0 {
             return id;
         }
-        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | (parts & 0x1ffff) << 18 | (parts >> 32) << 1 | bound)
+        // Each variable at its place among those of the term. A part that reads all of them has
+        // all the places, and mostly each part reads all or none.
+        let all = (1_u64 << count) - 1;
+        let parts = if (x == 0 || x == mask) && (y == 0 || y == mask) {
+            (if x == 0 { 0 } else { all << 18 }) | if y == 0 { 0 } else { all << 1 }
+        } else {
+            placed(mask, x, y)
+        };
+        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | parts | bound)
     }
 
     /// The term that has the place of these words, with the id in the first of them. `second`
@@ -153,34 +151,36 @@ impl Copies {
     #[inline(always)]
     fn find(&self, id: u32, first: u64, second: u64) -> u32 {
         let h = (first.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut slot = (h >> (64 - self.bits)) as usize;
-        let last = (1_usize << self.bits) - 1;
-        let mut tries = 0;
-        while tries < TRIES {
-            let place = self.word(2 * slot);
+        let mut slot = (h >> self.shift) as usize * 2;
+        let mut tries = TRIES;
+        loop {
+            let place = self.word(slot);
             let mut there = place.load(Ordering::Acquire);
             if there == 0 {
                 match place.compare_exchange(0, first | (id as u64 + 1), Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {
-                        self.word(2 * slot + 1).store(second, Ordering::Release);
+                        self.word(slot + 1).store(second, Ordering::Release);
                         return id;
                     }
                     Err(taken) => there = taken,
                 }
             }
-            if there & !ID == first && self.second(slot) == second {
+            // The same but for the id, which `first` has as 0.
+            if (there ^ first) >> 28 == 0 && self.second(slot) == second {
                 return ((there & ID) - 1) as u32;
             }
-            slot = (slot + 1) & last;
-            tries += 1;
+            slot = (slot + 2) & self.last;
+            tries -= 1;
+            if tries == 0 {
+                return id;
+            }
         }
-        id
     }
 
     /// The second word of a place that is taken.
     #[inline(always)]
     fn second(&self, slot: usize) -> u64 {
-        let word = self.word(2 * slot + 1);
+        let word = self.word(slot + 1);
         loop {
             let there = word.load(Ordering::Acquire);
             if there != 0 {
@@ -189,6 +189,27 @@ impl Copies {
             hint::spin_loop();
         }
     }
+}
+
+/// Which of the variables of `mask`, by their places among them, are those of `x` and of `y`, as a
+/// place of the table has them: neither has one that `mask` hasn't, and there are `VARIABLES` at
+/// most.
+#[inline(always)]
+fn placed(mask: u32, x: u32, y: u32) -> u64 {
+    let below = mask.trailing_zeros();
+    let mut mask = mask >> below;
+    let mut parts = (x as u64 | (y as u64) << 32) >> below;
+    // The gaps go, from the lowest up. Neither part has a bit where the mask has none, so nothing
+    // of the second comes down into the first but what is cut off here.
+    while mask & mask.wrapping_add(1) != 0 {
+        let run = (!mask).trailing_zeros();
+        let gap = (mask >> run).trailing_zeros();
+        let keep = (1_u32 << run) - 1;
+        let both = keep as u64 | (keep as u64) << 32;
+        parts = parts & both | (parts & !both) >> gap;
+        mask = mask & keep | (mask & !keep) >> gap;
+    }
+    (parts & 0x1ffff) << 18 | (parts >> 32) << 1
 }
 
 /// Whether a term reads variables, and its mask has all of them.

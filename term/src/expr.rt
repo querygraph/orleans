@@ -54,6 +54,7 @@ pub const INEXACT: u32 = 1 << 7;
 pub const CARRIED: u32 = HAS_PARAM | INEXACT;
 /// The bits above hold the loose bound: one more than the largest loose de Bruijn index, or 0.
 pub const LOOSE_SHIFT: u32 = 8;
+const LOOSE: u32 = 0xffff_ffff << LOOSE_SHIFT;
 pub const MAX_LOOSE: u32 = (1 << 24) - 1;
 
 #[derive(Clone, Copy, Drop)]
@@ -147,7 +148,7 @@ fn larger(x: u32, y: u32) -> u32 {
 #[inline(always)]
 pub fn sealed(node: Node) -> Node {
     let mut node = node;
-    if node.loose() > 32 {
+    if node.head >= 33 << LOOSE_SHIFT {
         node.head |= INEXACT;
     }
     node
@@ -162,12 +163,13 @@ pub const SPINE_LIMIT: u32 = 1 << SPINE_SHIFT;
 /// `f` is the node of `function`, `x` that of `argument`.
 #[inline(always)]
 pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
-    let bits = (f.head | x.head) & CARRIED;
-    let head = head(Kind::App, bits, larger(f.loose(), x.loose()));
+    // The loose bound is a head's highest bits, so the larger head has the larger bound.
+    let head = larger(f.head, x.head) & LOOSE | (f.head | x.head) & CARRIED | Kind::App as u32;
     // Zero propagates if either field cannot fit. An application of
     // another application inherits its head and adds exactly one argument.
     let c = if f.head & 15 == Kind::App as u32 {
-        if f.c == 0 || f.c >> SPINE_SHIFT == 31 { 0 } else { f.c + SPINE_LIMIT }
+        // 0, or 31 arguments: one comparison for both, as 0 less 1 is above them all.
+        if f.c.wrapping_sub(1) >= (31 << SPINE_SHIFT) - 1 { 0 } else { f.c + SPINE_LIMIT }
     } else if function < SPINE_LIMIT {
         function | SPINE_LIMIT
     } else {

@@ -6,6 +6,7 @@
 //! something by it; only the first line's and a metadata's own may be passed over.
 
 use crate::scan::Scan;
+use crate::usual::{ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function, function_type};
 use orleans_term::Fault;
 
 /// Why a file was refused.
@@ -949,18 +950,8 @@ fn general(scan: &mut Scan, batch: &mut Batch) -> Result<(), What> {
 // and the line is read again by `general`. So they may leave out what is rare, but they take no
 // line that `general` doesn't, and give the same record for it.
 
-/// More than any of these lines has up to the end of its last number, with eight bytes to spare.
-const ROOM: usize = 200;
-
-/// Text as `Scan::eight` gives it.
-const fn eight(text: &[u8; 8]) -> u64 {
-    u64::from_le_bytes(*text)
-}
-
-/// The first two, six and seven bytes of a word.
+/// The first two bytes of a word.
 const TWO: u64 = 0xffff;
-const SIX: u64 = 0xffff_ffff_ffff;
-const SEVEN: u64 = 0xff_ffff_ffff_ffff;
 
 /// `}` and the end of the line. Leaves the scanner at the newline.
 #[inline(always)]
@@ -968,113 +959,6 @@ fn closes(scan: &mut Scan) -> bool {
     let closes = scan.eight(0) & TWO == eight(b"}\n\0\0\0\0\0\0");
     scan.at += 1;
     closes
-}
-
-/// `{"app":{"arg":N,"fn":N},"ie":N}`, whose first eight bytes are known.
-#[inline(always)]
-fn application(scan: &mut Scan) -> Option<Record> {
-    if scan.eight(6) != eight(b":{\"arg\":") {
-        return None;
-    }
-    scan.at += 14;
-    let Some(argument) = scan.quick() else { return None };
-    if scan.eight(0) & SIX != eight(b",\"fn\":\0\0") {
-        return None;
-    }
-    scan.at += 6;
-    let Some(function) = scan.quick() else { return None };
-    if scan.eight(0) & SEVEN != eight(b"},\"ie\":\0") {
-        return None;
-    }
-    scan.at += 7;
-    let Some(id) = scan.quick() else { return None };
-    if !closes(scan) {
-        return None;
-    }
-    Some(Record { tag: Tag::App, id, a: function, b: argument, c: 0, d: 0 })
-}
-
-/// `{"binderInfo":"WORD","body":N,"name":N,"type":N}`, into a record without its id.
-#[inline(always)]
-fn binder(scan: &mut Scan, tag: Tag) -> Option<Record> {
-    if scan.eight(0) != eight(b"{\"binder") || scan.eight(7) != eight(b"rInfo\":\"") {
-        return None;
-    }
-    scan.at += 15;
-    let first = scan.eight(0);
-    let info = if first == eight(b"default\"") {
-        scan.at += 8;
-        0
-    } else if first == eight(b"implicit") && scan.eight(1) == eight(b"mplicit\"") {
-        scan.at += 9;
-        1
-    } else if first == eight(b"instImpl") && scan.eight(5) == eight(b"mplicit\"") {
-        scan.at += 13;
-        3
-    } else if first == eight(b"strictIm") && scan.eight(7) == eight(b"mplicit\"") {
-        scan.at += 15;
-        2
-    } else {
-        return None;
-    };
-    if scan.eight(0) != eight(b",\"body\":") {
-        return None;
-    }
-    scan.at += 8;
-    let Some(body) = scan.quick() else { return None };
-    if scan.eight(0) != eight(b",\"name\":") {
-        return None;
-    }
-    scan.at += 8;
-    let Some(name) = scan.quick() else { return None };
-    if scan.eight(0) != eight(b",\"type\":") {
-        return None;
-    }
-    scan.at += 8;
-    let Some(ty) = scan.quick() else { return None };
-    if !scan.eat(b'}') {
-        return None;
-    }
-    Some(Record { tag, id: 0, a: name, b: ty, c: body, d: info })
-}
-
-/// `{"forallE":{..},"ie":N}`, whose first eight bytes are known.
-#[inline(always)]
-fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
-    if scan.eight(3) != eight(b"orallE\":") {
-        return false;
-    }
-    scan.at += 11;
-    let Some(mut record) = binder(scan, Tag::Pi) else { return false };
-    if scan.eight(0) & SIX != eight(b",\"ie\":\0\0") {
-        return false;
-    }
-    scan.at += 6;
-    let Some(id) = scan.quick() else { return false };
-    if !closes(scan) {
-        return false;
-    }
-    record.id = id;
-    batch.records.push(record);
-    true
-}
-
-/// `{"ie":N,"lam":{..}}`, whose first six bytes are known.
-#[inline(always)]
-fn lambda(scan: &mut Scan, batch: &mut Batch) -> bool {
-    scan.at += 6;
-    let Some(id) = scan.quick() else { return false };
-    if scan.eight(0) & SEVEN != eight(b",\"lam\":\0") {
-        return false;
-    }
-    scan.at += 7;
-    let Some(mut record) = binder(scan, Tag::Lam) else { return false };
-    if !closes(scan) {
-        return false;
-    }
-    record.id = id;
-    batch.records.push(record);
-    true
 }
 
 /// `{"in":N,"str":{"pre":N,"str":"TEXT"}}` and `{"in":N,"num":{"i":N,"pre":N}}`, whose first six
@@ -1175,36 +1059,13 @@ fn usual(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
     }
     let first = scan.eight(0);
     if first == eight(b"{\"app\":{") {
-        let Some(mut first) = application(scan) else { return false };
-        if runs {
-            // Only the first line needs a full record. Check every following
-            // line before inferring its id. A miss leaves the newline in place
-            // so the outer decoder can try the next line from the start.
-            let from = batch.pairs.len();
-            first.c = from as u32;
-            while scan.room(ROOM + 1) && scan.eight(1) == eight(b"{\"app\":{") {
-                let newline = scan.at;
-                scan.at += 1;
-                if let Some(r) = application(scan) {
-                    let offset = batch.pairs.len() - from + 1;
-                    if r.id as usize == first.id as usize + offset {
-                        batch.pairs.push((r.a, r.b));
-                        continue;
-                    }
-                }
-                scan.at = newline;
-                break;
-            }
-            first.d = (batch.pairs.len() - from) as u32;
-        }
-        batch.records.push(first);
-        return true;
+        return applications(scan, batch, runs);
     }
     if first == eight(b"{\"forall") {
         return function_type(scan, batch);
     }
     if first & SIX == eight(b"{\"ie\":\0\0") {
-        return lambda(scan, batch);
+        return function(scan, batch);
     }
     if first & SIX == eight(b"{\"in\":\0\0") {
         return name(scan, batch);
@@ -1230,6 +1091,9 @@ pub fn decode_runs(bytes: &[u8], batch: &mut Batch) -> bool {
 fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
     let mut scan = Scan::new(bytes, 0);
     let mut line = 0;
+    if runs {
+        batch.pairs.reserve(bytes.len() / SHORTEST_APP + 1);
+    }
     loop {
         let start = scan.at;
         if !usual(&mut scan, batch, runs) {

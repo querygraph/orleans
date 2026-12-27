@@ -1,0 +1,358 @@
+//! The lines that nearly all of a file is, read as lean4export writes them: applications,
+//! functions and function types. A line that isn't one of these to the byte is none of them
+//! here, and `record.rt` reads it as JSON.
+//!
+//! The bytes are read through raw pointers, up to eight at a time. What stands in for bounds
+//! checks: a line is looked at only if `ROOM` bytes follow its start, and none of these lines is
+//! as long, with the eight bytes from its last number on.
+
+use crate::record::{Batch, Record, Tag};
+use crate::scan::Scan;
+
+/// More than any of these lines has up to the end of its last number, with eight bytes to spare.
+pub const ROOM: usize = 200;
+/// The bytes of the shortest application, with its newline: `{"app":{"arg":0,"fn":0},"ie":1}`.
+pub const SHORTEST_APP: usize = 32;
+
+/// Text as `word` gives it.
+pub const fn eight(text: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*text)
+}
+
+/// The first six and seven bytes of a word.
+pub const SIX: u64 = 0xffff_ffff_ffff;
+pub const SEVEN: u64 = 0xff_ffff_ffff_ffff;
+
+const ID: u64 = eight(b"},\"ie\":\0");
+/// `}` and a newline.
+const CLOSE: u16 = 0x0a7d;
+
+/// The eight bytes from `p` on, the first the lowest.
+#[inline(always)]
+unsafe fn word(p: *const u8) -> u64 {
+    (p as *const u64).read_unaligned()
+}
+
+#[inline(always)]
+unsafe fn two(p: *const u8) -> u16 {
+    (p as *const u16).read_unaligned()
+}
+
+/// The number whose eight digits are the bytes of `x`, the first the lowest.
+#[inline(always)]
+fn eight_digits(x: u64) -> u64 {
+    let pairs = (x.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let fours = (pairs.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    fours.wrapping_mul(42_949_672_960_001) >> 32
+}
+
+/// The number at `p` and where it ends, if it has one digit at least. Of ten digits or more it is
+/// the first nine: then a digit follows, which is nothing that any caller takes.
+#[inline(always)]
+unsafe fn digits(p: *const u8) -> Option<(u32, *const u8)> {
+    // A digit's byte becomes its value, and any other byte one above 9, which has one of its
+    // high four bits set, or gets one by adding 6. A carry goes only to bytes after it.
+    let x = word(p) ^ 0x3030_3030_3030_3030;
+    let other = (x | x.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0;
+    if other == 0 {
+        let value = eight_digits(x);
+        let ninth = (*p.add(8)).wrapping_sub(b'0');
+        if ninth <= 9 {
+            return Some(((value * 10 + ninth as u64) as u32, p.add(9)));
+        }
+        return Some((value as u32, p.add(8)));
+    }
+    // Eight times the count of digits at the start.
+    let bits = other.trailing_zeros() & 120;
+    if bits == 0 {
+        return None;
+    }
+    // The last digit goes to the highest byte, and zeros come before the first.
+    Some((eight_digits(x << (64 - bits)) as u32, p.add((bits >> 3) as usize)))
+}
+
+/// How a line ends whose id is known, from the end of its last operand on: `},"ie":N}`.
+#[derive(Clone, Copy, Drop)]
+struct Ending {
+    /// The first bytes, those of `mask`, and in a nine-digit id's ending its first digit.
+    lead: u64,
+    mask: u64,
+    /// Where the last eight bytes start that are before the closing brace, and what they are.
+    at: usize,
+    last: u64,
+    /// The bit at which the last byte starts that `last` has of the id's first digit but one of nine.
+    low: u32,
+}
+
+/// The ending for an id of nine digits at most. For any other, one that no line has.
+#[inline(never)]
+fn ending(id: u64) -> Ending {
+    let mut rest = id;
+    let mut last = 0;
+    let mut low = 64;
+    while low > 0 && (rest != 0 || low == 64) {
+        low -= 8;
+        last |= (b'0' as u64 + rest % 10) << low;
+        rest /= 10;
+    }
+    let count = (64 - low) / 8;
+    if rest > 9 {
+        return Ending { lead: 0, mask: 0xff, at: 0, last: 0, low: 0 };
+    }
+    if rest != 0 {
+        return Ending { lead: ID | (b'0' as u64 + rest) << 56, mask: 0xffff_ffff_ffff_ffff, at: 8, last, low };
+    }
+    // Before a shorter id's digits are the last bytes of what precedes it.
+    if count < 8 {
+        last |= ID >> (8 * (count - 1));
+    }
+    Ending { lead: ID, mask: SEVEN, at: count as usize - 1, last, low }
+}
+
+/// The digits of the next number, where the last one of `last` went past 9; or 0, if it has
+/// another count of digits, or another first of nine.
+#[inline(never)]
+fn carried(last: u64, low: u32) -> u64 {
+    let mut last = last;
+    let mut at = 56;
+    while (last >> at) & 0xff == b'9' as u64 + 1 {
+        if at == low {
+            return 0;
+        }
+        last = last - (10 << at) + (1 << (at - 8));
+        at -= 8;
+    }
+    last
+}
+
+/// `{"app":{"arg":N,"fn":N`: the function, the argument, and where they end.
+#[inline(always)]
+unsafe fn operands(p: *const u8) -> Option<(u32, u32, *const u8)> {
+    if word(p) != eight(b"{\"app\":{") || word(p.add(6)) != eight(b":{\"arg\":") {
+        return None;
+    }
+    let Some((argument, q)) = digits(p.add(14)) else { return None };
+    if word(q) & SIX != eight(b",\"fn\":\0\0") {
+        return None;
+    }
+    let Some((function, q)) = digits(q.add(6)) else { return None };
+    Some((function, argument, q))
+}
+
+/// Reads `{"app":{"arg":N,"fn":N},"ie":N}`, and if `runs` also the lines after it that are
+/// applications and have the next ids, into one record. `batch.pairs` has room for a pair of
+/// each application that the scanner's bytes can hold. Leaves the scanner at the last one's
+/// newline; or where it was, and says so, if the line isn't one of these.
+#[inline(never)]
+pub fn applications(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
+    let bytes = scan.bytes;
+    let from = batch.pairs.len();
+    unsafe {
+        let start = bytes.as_ptr();
+        let Some((a, b, q)) = operands(start.add(scan.at)) else { return false };
+        if word(q) & SEVEN != ID {
+            return false;
+        }
+        let Some((id, q)) = digits(q.add(7)) else { return false };
+        if two(q) != CLOSE {
+            return false;
+        }
+        // The newline before the line at hand.
+        let mut p = q.add(1);
+        let mut count = 0;
+        if runs && bytes.len() > ROOM {
+            let last = start.add(bytes.len() - ROOM - 1);
+            let out = batch.pairs.as_mut_ptr().add(from);
+            let mut end = ending(id as u64 + 1);
+            while p <= last {
+                let Some((a, b, q)) = operands(p.add(1)) else { break };
+                if word(q) & end.mask != end.lead || word(q.add(end.at)) != end.last || two(q.add(end.at + 8)) != CLOSE {
+                    break;
+                }
+                p = q.add(end.at + 9);
+                *out.add(count) = (a, b);
+                count += 1;
+                end.last += 1 << 56;
+                if end.last >= (b'9' as u64 + 1) << 56 {
+                    end.last = carried(end.last, end.low);
+                    if end.last == 0 {
+                        end = ending(id as u64 + 1 + count as u64);
+                    }
+                }
+            }
+            batch.pairs.set_len(from + count);
+        }
+        let c = if runs { from as u32 } else { 0 };
+        batch.records.push(Record { tag: Tag::App, id, a, b, c, d: count as u32 });
+        scan.at = p as usize - start as usize;
+    }
+    true
+}
+
+/// What `{"binderInfo":"WORD","body":N,"name":N,"type":N}` says.
+#[derive(Clone, Copy, Drop)]
+struct Binder {
+    info: u32,
+    body: u32,
+    name: u32,
+    ty: u32,
+}
+
+/// The object at `p`, and where it ends.
+#[inline(always)]
+unsafe fn binder(p: *const u8) -> Option<(Binder, *const u8)> {
+    if word(p) != eight(b"{\"binder") || word(p.add(7)) != eight(b"rInfo\":\"") {
+        return None;
+    }
+    let p = p.add(15);
+    let first = word(p);
+    let (info, p) = if first == eight(b"default\"") {
+        (0, p.add(8))
+    } else if first == eight(b"implicit") && word(p.add(1)) == eight(b"mplicit\"") {
+        (1, p.add(9))
+    } else if first == eight(b"instImpl") && word(p.add(5)) == eight(b"mplicit\"") {
+        (3, p.add(13))
+    } else if first == eight(b"strictIm") && word(p.add(7)) == eight(b"mplicit\"") {
+        (2, p.add(15))
+    } else {
+        return None;
+    };
+    if word(p) != eight(b",\"body\":") {
+        return None;
+    }
+    let Some((body, p)) = digits(p.add(8)) else { return None };
+    if word(p) != eight(b",\"name\":") {
+        return None;
+    }
+    let Some((name, p)) = digits(p.add(8)) else { return None };
+    if word(p) != eight(b",\"type\":") {
+        return None;
+    }
+    let Some((ty, p)) = digits(p.add(8)) else { return None };
+    if *p != b'}' {
+        return None;
+    }
+    Some((Binder { info, body, name, ty }, p.add(1)))
+}
+
+/// Reads `{"forallE":{..},"ie":N}`, or says that the line isn't one of these.
+#[inline(never)]
+pub fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
+    unsafe {
+        let start = scan.bytes.as_ptr();
+        let p = start.add(scan.at);
+        if word(p) != eight(b"{\"forall") || word(p.add(3)) != eight(b"orallE\":") {
+            return false;
+        }
+        let Some((b, p)) = binder(p.add(11)) else { return false };
+        if word(p) & SIX != eight(b",\"ie\":\0\0") {
+            return false;
+        }
+        let Some((id, p)) = digits(p.add(6)) else { return false };
+        if two(p) != CLOSE {
+            return false;
+        }
+        batch.records.push(Record { tag: Tag::Pi, id, a: b.name, b: b.ty, c: b.body, d: b.info });
+        scan.at = p.add(1) as usize - start as usize;
+    }
+    true
+}
+
+/// Reads `{"ie":N,"lam":{..}}`, or says that the line isn't one of these.
+#[inline(never)]
+pub fn function(scan: &mut Scan, batch: &mut Batch) -> bool {
+    unsafe {
+        let start = scan.bytes.as_ptr();
+        let p = start.add(scan.at);
+        if word(p) & SIX != eight(b"{\"ie\":\0\0") {
+            return false;
+        }
+        let Some((id, p)) = digits(p.add(6)) else { return false };
+        if word(p) != eight(b",\"lam\":{") {
+            return false;
+        }
+        let Some((b, p)) = binder(p.add(7)) else { return false };
+        if two(p) != CLOSE {
+            return false;
+        }
+        batch.records.push(Record { tag: Tag::Lam, id, a: b.name, b: b.ty, c: b.body, d: b.info });
+        scan.at = p.add(1) as usize - start as usize;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{carried, digits, ending, ID};
+
+    /// The bytes that `ending` says a line has from its last operand on, up to the brace.
+    fn says(id: u64) -> bool {
+        let text = format!("}},\"ie\":{}}}", id);
+        let bytes = text.as_bytes();
+        let end = ending(id);
+        let mut k = 0;
+        while k < 8 {
+            if (end.mask >> (8 * k)) & 0xff != 0 && bytes[k] != (end.lead >> (8 * k)) as u8 {
+                return false;
+            }
+            if bytes[end.at + k] != (end.last >> (8 * k)) as u8 {
+                return false;
+            }
+            k += 1;
+        }
+        // Every byte before the brace is one of these, and the brace is next.
+        end.at + 9 == bytes.len() && end.lead & 0xff_ffff_ffff_ffff == ID
+    }
+
+    #[test]
+    fn endings_are_the_lines_own() {
+        let mut ten = 1u64;
+        while ten <= 100_000_000 {
+            for id in [ten - 1, ten, ten + 1, ten + 9, ten * 5, ten * 9, ten * 10 - 1] {
+                assert!(says(id), "{}", id);
+            }
+            ten *= 10;
+        }
+        assert!(!says(1_000_000_000));
+    }
+
+    #[test]
+    fn a_carry_gives_the_next_numbers_ending() {
+        for from in [1u64, 95, 990, 9_985, 99_990, 999_980, 9_999_970, 99_999_960, 100_000_000, 199_999_950, 123_456_789] {
+            let mut id = from;
+            let mut end = ending(id);
+            while id < from + 200 {
+                id += 1;
+                end.last += 1 << 56;
+                if end.last >= 0x3a << 56 {
+                    end.last = carried(end.last, end.low);
+                    if end.last == 0 {
+                        end = ending(id);
+                    }
+                }
+                let new = ending(id);
+                assert!(end.last == new.last && end.lead == new.lead && end.at == new.at && end.mask == new.mask, "{}", id);
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_end_where_their_digits_do() {
+        for number in [0u64, 7, 10, 99, 123, 4_567, 89_012, 345_678, 9_012_345, 12_345_678, 99_999_999, 100_000_000, 987_654_321, 999_999_999] {
+            for after in ["}", ",\"fn\":", "\"", " ", ":", "/"] {
+                let text = format!("{}{}                ", number, after);
+                let p = text.as_ptr();
+                let found = unsafe { digits(p) };
+                match found {
+                    Some((value, end)) => {
+                        assert!(value as u64 == number, "{}", text);
+                        assert!(end as usize - p as usize == format!("{}", number).len(), "{}", text);
+                    }
+                    None => assert!(false, "{}", text),
+                }
+            }
+        }
+        let text = "x1234567        ";
+        assert!(unsafe { digits(text.as_ptr()) }.is_none());
+    }
+}

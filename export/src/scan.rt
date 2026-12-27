@@ -30,7 +30,6 @@ fn hex(byte: u8) -> u32 {
     }
 }
 
-/// Appends a scalar value as UTF-8. `code` is below 0x110000.
 /// Whether the bytes are UTF-8 with no control byte: no overlong form, no surrogate, nothing
 /// above U+10FFFF.
 fn clean(bytes: &[u8]) -> bool {
@@ -83,6 +82,7 @@ fn clean(bytes: &[u8]) -> bool {
     true
 }
 
+/// Appends a scalar value as UTF-8. `code` is below 0x110000.
 fn utf8(code: u32, out: &mut Vec<u8>) {
     if code < 0x80 {
         out.push(code as u8);
