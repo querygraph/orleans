@@ -1,0 +1,238 @@
+//! K2 at work while the file is still being read.
+//!
+//! If the system has to get the file from a disk, the threads that read it wait for that most of the
+//! time: 21 of 67 seconds on the Arena's machine for Mathlib. Whenever nothing has come that a thread
+//! could fill in, it gives K2 the definitions and theorems that are there with all that they are
+//! made of, in the file's order. The short plan (`replay::plan`) leaves out what K2 accepts so.
+//!
+//! **Why that is right.** K2 accepts a declaration by itself and by those before it, and gives it up if
+//! it meets any other: whether more of the file is there makes no difference. The places that it goes
+//! by here are the file's records, and the short plan has them in the same order, but for the
+//! ones that Lean replays first, which it checks again. What K2 needs to know of the whole file, that
+//! every declaration names only what is before it, is asked before there is a short plan at all, and
+//! without one nothing here counts. A file that isn't taken in the end has no plan.
+
+use crate::check::{Env, NEVER, known};
+use crate::k2::K2;
+use crate::level::Levels;
+use crate::replay::{STACK, continues, is_replayed};
+use orleans_term::{Beside, DeclKind, Growing, Sizes, Store, When};
+use std::mem;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many declarations a thread takes at a time.
+const RUN: usize = 512;
+/// A smaller file is read before the threads have made K2's tables.
+const WORTH: u64 = 1 << 28;
+/// The steps for a declaration, and the most rows that it may have in the file. What takes longer is for the
+/// plan, which begins with it: here the file might have to wait for it.
+const BUDGET: u64 = 20_000;
+const LARGE: usize = 1 << 13;
+
+/// What K2 is asked while a file is read, and what it has accepted.
+#[derive(Drop)]
+pub struct Early {
+    /// For a file of Lean 4.38 that is large enough. With `ToTheEnd` K2 is offered every declaration of
+    /// any such file, and has the steps that it has in the plan.
+    when: When,
+    /// `Run::nat_max`.
+    nat_max: u64,
+    slow: bool,
+    /// The first declaration that no thread has taken yet.
+    next: AtomicUsize,
+    accepted: Mutex<Vec<u32>>,
+}
+
+impl Early {
+    pub fn new(when: When, nat_max: u64, slow: bool) -> Early {
+        Early { when, nat_max, slow, next: AtomicUsize::new(0), accepted: Mutex::new(Vec::new()) }
+    }
+
+    /// The declarations that K2 has accepted, for `Run::early`.
+    pub fn accepted(self) -> Vec<u32> {
+        let Early { accepted, .. } = self;
+        accepted.into_inner()
+    }
+
+    fn sees_all(&self) -> bool {
+        self.when == When::ToTheEnd
+    }
+}
+
+impl Beside for Early {
+    type Hand = Hand;
+
+    const STACK: usize = STACK;
+
+    fn when(&self, size: u64, lean_4_38: bool) -> When {
+        if lean_4_38 && (self.sees_all() || size >= WORTH) { self.when } else { When::Never }
+    }
+
+    fn hand(&self) -> Hand {
+        Hand::new()
+    }
+
+    #[partial]
+    fn go_on<G: Growing>(&self, hand: &mut Hand, growing: &G) -> bool {
+        if hand.is_out {
+            return false;
+        }
+        if hand.from == hand.to {
+            let run = if self.sees_all() { 1 } else { RUN };
+            hand.from = self.next.fetch_add(run, Ordering::Relaxed);
+            hand.to = hand.from + run;
+        }
+        if hand.to > hand.then.decls() {
+            let then = growing.there();
+            if hand.to > then.decls() {
+                return false;
+            }
+            hand.then = then;
+            if !growing.look(then, |store| hand.take_in(store, self.nat_max)) {
+                hand.is_out = true;
+                return false;
+            }
+        }
+        growing.look(hand.then, |store| hand.go_through(store, growing, self.sees_all()));
+        true
+    }
+
+    fn end(&self, hand: Hand) {
+        if self.slow {
+            eprintln!(
+                "phase:   {} of {} declarations accepted early, {} out of steps, {} looks",
+                hand.accepted.len(), hand.offered, hand.spent, hand.looks
+            );
+        }
+        self.accepted.lock().extend_from_slice(&hand.accepted);
+    }
+
+    fn forget(&self) {
+        self.accepted.lock().truncate(0);
+    }
+}
+
+/// What one thread has for it.
+#[derive(Drop)]
+pub struct Hand {
+    /// The run of declarations that it does next.
+    from: usize,
+    to: usize,
+    /// How much of the store it has taken in, and how often it has.
+    then: Sizes,
+    looks: usize,
+    k2: Option<K2>,
+    /// The places of the declarations taken in: each one's record, by its first declaration.
+    env: Env,
+    /// `Store::decl_of` for them.
+    decl_of: Vec<u32>,
+    /// How many of `Store::to_close` are known to be closed.
+    closed: usize,
+    /// The store isn't for K2.
+    is_out: bool,
+    accepted: Vec<u32>,
+    offered: usize,
+    /// How many of those took more steps than they have here.
+    spent: usize,
+}
+
+impl Hand {
+    fn new() -> Hand {
+        Hand {
+            from: 0,
+            to: 0,
+            then: Sizes::NOTHING,
+            looks: 0,
+            k2: None,
+            env: Env { pos: Vec::new(), quot: NEVER, rec_of: Vec::new(), aux: Vec::new(), failed: AtomicUsize::new(usize::MAX) },
+            decl_of: Vec::new(),
+            closed: 0,
+            is_out: false,
+            accepted: Vec::new(),
+            offered: 0,
+            spent: 0,
+        }
+    }
+
+    /// Takes in what the store has got since the last time. `false` for a store that isn't for K2: the
+    /// reader is going to refuse the file, or there are too many levels.
+    fn take_in(&mut self, store: Store, nat_max: u64) -> bool {
+        let mut store = store;
+        self.looks += 1;
+        // K2 evaluates no term with a loose variable. The reader looks for one only in the end.
+        let to_close = store.to_close.len();
+        if !store.are_closed(self.closed, to_close) {
+            return false;
+        }
+        self.closed = to_close;
+        self.decl_of.resize(store.names.len(), 0);
+        let mut d = self.env.pos.len();
+        // The first declaration of `d`'s record.
+        let mut first = d;
+        while d < store.decls.len() {
+            let decl = store.decls[d];
+            if !continues(&store, d) {
+                first = d;
+            }
+            if decl.kind == DeclKind::Quot && self.env.quot == NEVER {
+                self.env.quot = d as u32;
+            }
+            self.env.pos.push(if is_replayed(&decl) { first as u32 } else { NEVER });
+            self.decl_of[decl.name as usize] = d as u32 + 1;
+            d += 1;
+        }
+        store.decl_of = mem::replace(&mut self.decl_of, Vec::new());
+        let fine = self.has_k2(&store, nat_max);
+        self.decl_of = mem::replace(&mut store.decl_of, Vec::new());
+        fine
+    }
+
+    /// Makes K2 for the store, or gives it what is new there.
+    fn has_k2(&mut self, store: &Store, nat_max: u64) -> bool {
+        let known = known(store);
+        if let Some(k2) = &mut self.k2 {
+            return k2.extend(store, known).is_ok();
+        }
+        let Ok(mut levels) = Levels::new(store) else { return false };
+        levels.complete = true;
+        let mut k2 = K2::new(store, levels, known);
+        k2.nat_max = nat_max;
+        k2.sound = true;
+        self.k2 = Some(k2);
+        true
+    }
+
+    /// Goes on with the run till the thread is wanted. `store` is what was taken in last. If `any`, large
+    /// declarations are for it too, with all steps.
+    fn go_through<G: Growing>(&mut self, store: Store, growing: &G, any: bool) {
+        let mut store = store;
+        store.decl_of = mem::replace(&mut self.decl_of, Vec::new());
+        while self.from < self.to && !growing.is_wanted() {
+            self.offer(&store, self.from, any);
+            self.from += 1;
+        }
+        self.decl_of = mem::replace(&mut store.decl_of, Vec::new());
+    }
+
+    /// Asks K2 about the declaration `d`, if it is one for K2.
+    fn offer(&mut self, s: &Store, d: usize, any: bool) {
+        let Some(k2) = &mut self.k2 else { return };
+        let decl = s.decls[d];
+        let has_value = decl.kind == DeclKind::Def || decl.kind == DeclKind::Thm || decl.kind == DeclKind::Opaque;
+        let place = self.env.pos[d];
+        if !has_value || place == NEVER {
+            return;
+        }
+        // The file has a declaration's rows before it, most of them after its type's.
+        if !any && decl.value.abs_diff(decl.ty) as usize > LARGE {
+            return;
+        }
+        self.offered += 1;
+        if k2.decl(s, &self.env, d, place, if any { 0 } else { BUDGET }) {
+            self.accepted.push(d as u32);
+        } else if k2.has_spent_all() {
+            self.spent += 1;
+        }
+    }
+}

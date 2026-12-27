@@ -15,6 +15,7 @@
 pub mod decl;
 pub mod deep;
 pub mod expr;
+pub mod growing;
 pub mod level;
 pub mod name;
 pub mod pages;
@@ -23,6 +24,7 @@ pub mod store;
 pub use decl::{Decl, DeclKind};
 pub use deep::{Deep, Set, Sets};
 pub use expr::{Kind, Node};
+pub use growing::{Beside, Growing, Nobody, When};
 pub use level::LevelNode;
 pub use pages::Pages;
-pub use store::{Fault, Store};
+pub use store::{Fault, Sizes, Store};

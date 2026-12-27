@@ -3,10 +3,10 @@
 //! `orleans stat FILE`: read an export, and say what it holds and what reading took.
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 
-use orleans_export::{Failure, What, read_file, read_file_by};
+use orleans_export::{CHUNK, Failure, What, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
-use orleans_kernel::{Kernels, Outcome, Run, Stop, replay};
-use orleans_term::{DeclKind, Fault, Store};
+use orleans_kernel::{Early, Kernels, Outcome, Run, Stop, replay};
+use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
 use std::time::Instant;
 
@@ -90,23 +90,23 @@ fn digest(store: &Store) -> u64 {
         };
     }
     h = mix(h, store.names.len() as u64);
-    for name in &store.names.nodes {
+    for name in store.names.nodes.iter() {
         h = mix(mix(h, two(name.pre, name.a)), name.b as u64);
     }
     h = mix(h, store.levels.len() as u64);
-    for level in &store.levels {
+    for level in store.levels.iter() {
         h = mix(mix(h, two(level.kind, level.a)), two(level.b, level.has_param as u32));
     }
     h = mix(h, store.lists.len() as u64);
-    for &word in &store.lists {
+    for &word in store.lists.iter() {
         h = mix(h, word as u64);
     }
     h = mix(h, store.text.len() as u64);
-    for &byte in &store.text {
+    for &byte in store.text.iter() {
         h = mix(h, byte as u64);
     }
     h = mix(h, store.decls.len() as u64);
-    for d in &store.decls {
+    for d in store.decls.iter() {
         h = mix(mix(mix(h, two(d.kind as u32, d.flags)), two(d.hint, d.name)), two(d.params, d.ty));
         h = mix(mix(h, two(d.value, d.more)), d.block as u64);
     }
@@ -165,6 +165,18 @@ fn budget_asked() -> u64 {
             None => usage(),
         },
         Err(_) => 0,
+    }
+}
+
+/// Whether K2 begins while the file is read, from `ORLEANS_EARLY`: `0` for never, `1` wherever the file is, and `all`
+/// for a test, which offers it all of the file. Otherwise it does if the file has to come from the disk.
+fn early_asked() -> When {
+    match env::var("ORLEANS_EARLY") {
+        Ok(text) if text == "0" => When::Never,
+        Ok(text) if text == "1" => When::Idle,
+        Ok(text) if text == "all" => When::ToTheEnd,
+        Ok(_) => usage(),
+        Err(_) => When::Waiting,
     }
 }
 
@@ -234,14 +246,19 @@ fn main() {
         std::process::exit(2)
     };
     let start = Instant::now();
-    // ORLEANS_CHUNK, for `stat` only: the reader's chunks in bytes, or 0 for the serial reader.
-    let read = match env::var("ORLEANS_CHUNK") {
-        Ok(text) if command == "stat" => match text.parse::<usize>() {
-            Ok(chunk) => read_file_by(&path, threads, target, chunk),
+    // The reader's chunks in bytes, or 0 for the serial reader.
+    let chunk = match env::var("ORLEANS_CHUNK") {
+        Ok(text) => match text.parse::<usize>() {
+            Ok(chunk) => chunk,
             Err(_) => usage(),
         },
-        _ => read_file(&path, threads, target),
+        Err(_) => CHUNK,
     };
+    // Only a file of Lean 4.38 has K2, and only a verdict is worth a start.
+    let when = if command == "check" && kernels_asked(true) == Kernels::K2First { early_asked() } else { When::Never };
+    let early = Early::new(when, nat_max, env::var("ORLEANS_SLOW").is_ok());
+    let read = read_file_by(&path, threads, target, chunk, &early);
+    let early = early.accepted();
     match read {
         Err(Failure::Io) => {
             eprintln!("orleans: can't read {}", path);
@@ -275,6 +292,7 @@ fn main() {
                 only: &only,
                 kernels: kernels_asked(info.lean_4_38),
                 budget: budget_asked(),
+                early: &[],
                 tell: true,
             };
             match replay(&mut store, &run, threads) {
@@ -310,7 +328,7 @@ fn main() {
             let mut unknown_prelude = 0xffff_ffffu32;
             let slow = env::var("ORLEANS_SLOW").is_ok();
             if slow {
-                eprintln!("phase: read in {} ms", start.elapsed().as_millis() as u64);
+                eprintln!("phase: read in {} ms, {} declarations accepted meanwhile", start.elapsed().as_millis() as u64, early.len());
             }
             if by_format {
                 let name = forged(&store);
@@ -338,6 +356,7 @@ fn main() {
                 only: "",
                 kernels,
                 budget: budget_asked(),
+                early: &early,
                 tell: slow || kernels == Kernels::Both,
             };
             let answer = replay(&mut store, &run, threads);
@@ -380,7 +399,7 @@ fn main() {
         Ok((store, info)) => {
             let took = start.elapsed().as_nanos() as u64;
             let mut kinds = [0u64; 8];
-            for decl in &store.decls {
+            for decl in store.decls.iter() {
                 kinds[decl.kind as usize] += 1;
             }
             println!("Lean {}, lean4export format {}", text(&info.lean), text(&info.format));

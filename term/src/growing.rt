@@ -1,0 +1,75 @@
+//! A store that some threads are still filling, and what they do with it while they wait for more.
+
+use crate::store::{Sizes, Store};
+
+/// A store that gets more names, levels, lists, terms and declarations.
+pub trait Growing {
+    /// How much of it is there, with all that it is made of. That much never changes again.
+    fn there(&self) -> Sizes;
+
+    /// Gives `f` the store as it was when `there` said `then`.
+    fn look<R, F: FnOnce(Store) -> R + Drop>(&self, then: Sizes, f: F) -> R;
+
+    /// Whether there is something to fill in again.
+    fn is_wanted(&self) -> bool;
+}
+
+/// When the threads that fill a store do something else beside it.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum When {
+    Never,
+    /// While they wait for the disk, unless the system has the file in memory.
+    Waiting,
+    /// While they have nothing to fill in, wherever the file is. For measuring.
+    Idle,
+    /// The same, and when all is filled in they go on till nothing is left. For tests.
+    ToTheEnd,
+}
+
+/// What the threads that fill a store do with it while they wait for more.
+pub trait Beside: Sync {
+    /// What each of them keeps from one time to the next.
+    type Hand: Drop;
+
+    /// The stack that each of them needs.
+    const STACK: usize;
+
+    /// For a file of so many bytes, from Lean 4.38 or from an older one.
+    fn when(&self, size: u64, lean_4_38: bool) -> When;
+
+    /// What a thread begins with.
+    fn hand(&self) -> Self::Hand;
+
+    /// Goes on till the thread `is_wanted`, or for some time. `false` if there is nothing to do yet.
+    fn go_on<G: Growing>(&self, hand: &mut Self::Hand, store: &G) -> bool;
+
+    /// The thread is done with the store.
+    fn end(&self, hand: Self::Hand);
+
+    /// The store that they saw isn't the one that will be used after all.
+    fn forget(&self);
+}
+
+/// For a store that nobody looks at before it is full.
+#[derive(Clone, Copy, Drop)]
+pub struct Nobody;
+
+impl Beside for Nobody {
+    type Hand = ();
+
+    const STACK: usize = 0;
+
+    fn when(&self, _size: u64, _lean_4_38: bool) -> When {
+        When::Never
+    }
+
+    fn hand(&self) {}
+
+    fn go_on<G: Growing>(&self, _hand: &mut (), _store: &G) -> bool {
+        false
+    }
+
+    fn end(&self, _hand: ()) {}
+
+    fn forget(&self) {}
+}

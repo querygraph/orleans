@@ -16,6 +16,7 @@ pub mod record;
 pub mod scan;
 mod usual;
 
+pub use ahead::CHUNK;
 pub use read::{Failure, Info, read_bytes, read_file, read_file_by};
 pub use record::What;
 
@@ -24,8 +25,11 @@ mod tests {
     use std::{assert, panic};
     use super::ahead::read_ahead;
     use super::{Failure, Info, What, read_bytes, read_file_by};
-    use orleans_term::{DeclKind, Fault, Kind, Node, Set, Store};
+    use orleans_term::{Beside, DeclKind, Fault, Growing, Kind, Nobody, Node, Set, Store, When};
     use std::fs::{self, File};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
 
     const META: &[u8] = b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"x\",\"version\":\"4.37.0\"}}}\n";
 
@@ -121,7 +125,7 @@ mod tests {
             for ahead in [false, true] {
                 let store = if ahead {
                     let Ok(file) = File::open(path) else { panic!() };
-                    let Some((s, _)) = read_ahead(&file, all.len() as u64, 3, 0, 700) else { panic!() };
+                    let Some((s, _)) = read_ahead(&file, all.len() as u64, 3, 0, 700, &Nobody) else { panic!() };
                     s
                 } else {
                     let Ok((s, _)) = read_bytes(&all, 2) else { panic!() };
@@ -293,8 +297,8 @@ mod tests {
             && x.names.len() == y.names.len()
             && x.levels.len() == y.levels.len()
             && x.decls.len() == y.decls.len()
-            && x.lists == y.lists
-            && x.text == y.text
+            && *x.lists == *y.lists
+            && *x.text == *y.text
             && x.decl_of == y.decl_of
             && x.in_order == y.in_order
             && x.blocks == y.blocks;
@@ -366,12 +370,12 @@ mod tests {
             assert!(fs::write(path, &input).is_ok());
             for bytes in [553usize, 4096] {
                 let Ok(file) = File::open(path) else { panic!() };
-                let ahead = read_ahead(&file, input.len() as u64, 4, 0, bytes);
+                let ahead = read_ahead(&file, input.len() as u64, 4, 0, bytes, &Nobody);
                 if let Some(result) = ahead {
                     assert!(bad == 0 && agree(&Ok(result), &plain));
                 } else {
                     assert!(bad != 0);
-                    assert!(agree(&read_file_by(path, 4, 0, bytes), &plain));
+                    assert!(agree(&read_file_by(path, 4, 0, bytes, &Nobody), &plain));
                 }
             }
         }
@@ -414,7 +418,7 @@ mod tests {
                 other.extend_from_slice(&all[at..]);
                 assert!(read_bytes(&other, 1).is_err(), "{}", at);
                 assert!(fs::write(path, &other).is_ok());
-                assert!(read_file_by(path, 2, 0, 1 << 16).is_err(), "{}", at);
+                assert!(read_file_by(path, 2, 0, 1 << 16, &Nobody).is_err(), "{}", at);
             }
         }
         assert!(fs::remove_file(path).is_ok());
@@ -488,6 +492,129 @@ mod tests {
         }
     }
 
+    /// So many of a store's rows, names, levels, words of lists and declarations.
+    type Lengths = [usize; 5];
+
+    /// A number made of all of them.
+    fn digest(s: &Store, lengths: Lengths) -> u64 {
+        let mut h = 0u64;
+        let mut add = |word: u32| h = (h.rotate_left(5) ^ word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for node in s.nodes[..lengths[0]].iter() {
+            for word in [node.head, node.a, node.b, node.c, node.mask, node.copy] {
+                add(word);
+            }
+        }
+        for name in s.names.nodes[..lengths[1]].iter() {
+            add(name.pre);
+            if !name.is_number() {
+                let (from, to) = name.text();
+                for &byte in s.text[from..to].iter() {
+                    add(byte as u32);
+                }
+            }
+        }
+        for level in s.levels[..lengths[2]].iter() {
+            add(level.a ^ level.kind);
+        }
+        for &word in s.lists[..lengths[3]].iter() {
+            add(word);
+        }
+        for decl in s.decls[..lengths[4]].iter() {
+            for word in [decl.name, decl.ty, decl.value, decl.params, decl.more, decl.block] {
+                add(word);
+            }
+        }
+        h
+    }
+
+    /// Looks at a store whenever it has a declaration more.
+    #[derive(Drop)]
+    struct Watcher {
+        when: When,
+        looks: Mutex<Vec<(Lengths, u64)>>,
+    }
+
+    impl Beside for Watcher {
+        /// How many declarations the thread has seen.
+        type Hand = usize;
+
+        const STACK: usize = 1 << 20;
+
+        fn when(&self, _size: u64, _lean_4_38: bool) -> When {
+            self.when
+        }
+
+        fn hand(&self) -> usize {
+            0
+        }
+
+        fn go_on<G: Growing>(&self, seen: &mut usize, store: &G) -> bool {
+            let then = store.there();
+            if then.decls() <= *seen {
+                return false;
+            }
+            *seen = then.decls();
+            let look = store.look(then, |s| {
+                let lengths = [s.nodes.len(), s.names.len(), s.levels.len(), s.lists.len(), s.decls.len()];
+                assert!(s.are_closed(0, s.to_close.len()));
+                let first = digest(&s, lengths);
+                // Nothing of it changes or goes while the others read on.
+                thread::sleep(Duration::from_micros(200));
+                assert!(digest(&s, lengths) == first);
+                (lengths, first)
+            });
+            self.looks.lock().push(look);
+            true
+        }
+
+        fn end(&self, _seen: usize) {}
+
+        fn forget(&self) {}
+    }
+
+    /// Whoever looks at a store that is being filled sees the beginning of what it is in the end,
+    /// even if it has no room for all of it from the start.
+    #[test]
+    fn others_look_while_it_reads() {
+        let path = "orleans-looks.ndjson";
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META_3_2);
+        all.extend_from_slice(b"{\"ie\":0,\"sort\":0}\n");
+        let mut k = 1;
+        while k <= 1500 {
+            // A long name, a level, a term over the last one, and an axiom of it.
+            let lines = format!(
+                "{{\"in\":{},\"str\":{{\"pre\":0,\"str\":\"a_name_that_takes_some_room_{}\"}}}}\n{{\"il\":{},\"param\":{}}}\n{{\"forallE\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":{},\"type\":0}},\"ie\":{}}}\n{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[{}],\"name\":{},\"type\":{}}}}}\n",
+                k, k, k, k, k - 1, k, k, k, k, k
+            );
+            all.extend_from_slice(lines.as_bytes());
+            k += 1;
+        }
+        assert!(fs::write(path, &all).is_ok());
+        let plain = read_bytes(&all, 1);
+        assert!(plain.is_ok());
+        let mut looks = 0;
+        for bytes in [300usize, 100000] {
+            for when in [When::Never, When::Waiting, When::Idle, When::ToTheEnd] {
+                let watcher = Watcher { when, looks: Mutex::new(Vec::new()) };
+                let Ok(file) = File::open(path) else { panic!() };
+                let Some((store, info)) = read_ahead(&file, all.len() as u64, 2, 0, bytes, &watcher) else { panic!() };
+                let mut last = 0;
+                for &(lengths, seen) in watcher.looks.lock().iter() {
+                    assert!(digest(&store, lengths) == seen);
+                    looks += 1;
+                    if lengths[4] > last {
+                        last = lengths[4];
+                    }
+                }
+                assert!(when != When::ToTheEnd || last == 1500);
+                assert!(when != When::Never || last == 0);
+                assert!(agree(&Ok((store, info)), &plain));
+            }
+        }
+        assert!(looks > 2);
+    }
+
     #[test]
     fn reads_ahead_as_it_reads_in_order() {
         let path = "orleans-ahead.ndjson";
@@ -503,7 +630,7 @@ mod tests {
             for bytes in [1usize, 7, 64, 500, 100000] {
                 for threads in [1usize, 2, 5] {
                     let Ok(file) = File::open(path) else { panic!() };
-                    let Some(ahead) = read_ahead(&file, all.len() as u64, threads, 0, bytes) else { panic!() };
+                    let Some(ahead) = read_ahead(&file, all.len() as u64, threads, 0, bytes, &Nobody) else { panic!() };
                     assert!(agree(&Ok(ahead), &plain));
                 }
             }
@@ -511,7 +638,7 @@ mod tests {
             let mut length = 0;
             while length < all.len() {
                 assert!(fs::write(path, &all[..length]).is_ok());
-                assert!(agree(&read_file_by(path, 2, 0, 64), &read_bytes(&all[..length], 1)));
+                assert!(agree(&read_file_by(path, 2, 0, 64, &Nobody), &read_bytes(&all[..length], 1)));
                 length += 1;
             }
             // And with any byte of it changed.
@@ -521,7 +648,7 @@ mod tests {
                 for other in [byte ^ 1, byte.wrapping_add(2), b'0', b'\n'] {
                     all[at] = other;
                     assert!(fs::write(path, &all).is_ok());
-                    assert!(agree(&read_file_by(path, 2, 0, 64), &read_bytes(&all, 1)));
+                    assert!(agree(&read_file_by(path, 2, 0, 64, &Nobody), &read_bytes(&all, 1)));
                 }
                 all[at] = byte;
                 at += 1;
@@ -651,7 +778,7 @@ mod tests {
             assert!(fs::write(path, &all).is_ok());
             for threads in [1usize, 4] {
                 let Ok(file) = File::open(path) else { panic!() };
-                let Some((s, _)) = read_ahead(&file, all.len() as u64, threads, 0, 700) else { panic!() };
+                let Some((s, _)) = read_ahead(&file, all.len() as u64, threads, 0, 700, &Nobody) else { panic!() };
                 let mut shapes: Vec<Vec<u8>> = Vec::new();
                 let mut k = 0;
                 while k < s.nodes.len() {

@@ -2,7 +2,7 @@
 
 use crate::ahead::{CHUNK, read_ahead};
 use crate::record::{Batch, Record, Tag, What, decode};
-use orleans_term::{DeclKind, Fault, Store};
+use orleans_term::{Beside, DeclKind, Fault, Nobody, Store};
 use std::fs::File;
 use std::io::Read;
 use std::thread;
@@ -448,20 +448,22 @@ pub fn read_bytes_for(bytes: &[u8], threads: usize, target: u32) -> Result<(Stor
 /// Reads an export from a file into a new store on this many threads, for the Lean that the
 /// caller names: 37, 38, or 0 for the one that the first line's format goes with.
 pub fn read_file(path: &str, threads: usize, target: u32) -> Result<(Store, Info), Failure> {
-    read_file_by(path, threads, target, CHUNK)
+    read_file_by(path, threads, target, CHUNK, &Nobody)
 }
 
-/// `read_file` with chunks of this many bytes for `read_ahead`, or without it for 0.
-pub fn read_file_by(path: &str, threads: usize, target: u32, chunk: usize) -> Result<(Store, Info), Failure> {
+/// `read_file` with chunks of this many bytes for `read_ahead`, or without it for 0. Meanwhile as
+/// many threads more as `beside` asks for do what it says.
+pub fn read_file_by<B: Beside>(path: &str, threads: usize, target: u32, chunk: usize, beside: &B) -> Result<(Store, Info), Failure> {
     let Ok(mut file) = File::open(path) else { return Err(Failure::Io) };
     // No thread would read nothing.
     let threads = if threads == 0 { 1 } else { threads };
     // A file of one chunk has nothing to read ahead.
     if let Ok(about) = file.metadata() {
         if chunk > 0 && about.is_file() && about.len() > chunk as u64 {
-            if let Some(read) = read_ahead(&file, about.len(), threads, target, chunk) {
+            if let Some(read) = read_ahead(&file, about.len(), threads, target, chunk, beside) {
                 return Ok(read);
             }
+            beside.forget();
         }
     }
     let mut reading = Reading::new(threads, target);

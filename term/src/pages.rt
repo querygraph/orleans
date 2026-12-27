@@ -26,13 +26,17 @@ const MOST: usize = 1 << 46;
 
 /// An array of plain words, none of which needs to be dropped. It is read and written as a slice.
 ///
-/// INVARIANT: if `mapped` isn't 0, the items are at the start of one mapping of so many huge
-/// pages, which isn't the allocator's: `items` is then never dropped, and never grows past its
-/// capacity.
+/// INVARIANT: if `mapped` is 0, the items are the allocator's, as a `Vec`'s are. If it is
+/// `ANOTHERS`, they belong to another array, and nothing is given back. Otherwise they are at the
+/// start of one mapping of so many huge pages. Unless it is 0, `items` is never dropped, and never
+/// grows past its capacity.
 pub struct Pages<T> {
     items: ManuallyDrop<Vec<T>>,
     mapped: usize,
 }
+
+/// No mapping has so many pages.
+const ANOTHERS: usize = usize::MAX;
 
 impl<T: Zeroable + Drop> Pages<T> {
     /// `len` zeros.
@@ -71,6 +75,24 @@ impl<T> Pages<T> {
             }
         }
         Pages { items: ManuallyDrop::new(Vec::with_capacity(count)), mapped: 0 }
+    }
+
+    /// An array over the first `len` items of this one, for whoever reads them while this one gets
+    /// more behind them.
+    ///
+    /// # Safety
+    ///
+    /// There are so many. As long as the result is there, this array must not move, those items must
+    /// not change, and nobody may write through the result.
+    pub unsafe fn share(&self, len: usize) -> Pages<T> {
+        // SAFETY: a `Vec`'s pointer is never null.
+        let items = unsafe { Vec::from_parts(NonNull::new_unchecked(self.items.as_ptr() as *mut T), len, len) };
+        Pages { items: ManuallyDrop::new(items), mapped: ANOTHERS }
+    }
+
+    /// How many items it can have before they move.
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
     }
 
     /// Says how many items there are.
@@ -152,6 +174,9 @@ impl<T> DerefSliceMut for Pages<T> {
 
 impl<T: Drop> Drop for Pages<T> {
     fn drop(&mut self) {
+        if self.mapped == ANOTHERS {
+            return;
+        }
         if self.mapped != 0 {
             // SAFETY: the mapping is this array's, and nobody has a part of it any more.
             unsafe { operations::unmap_pages(self.items.as_mut_ptr() as *mut u8, self.mapped * HUGE) };
@@ -223,6 +248,24 @@ mod tests {
             assert!(words.pop() == Some(9));
             words.truncate(len);
             assert!(words.len() == len);
+        }
+    }
+
+    /// An array over another's first items has them while the other one gets more, and gives
+    /// nothing back when it goes. If it gets more itself, it takes a copy.
+    #[test]
+    fn an_array_shares_its_first_items() {
+        for room in [8, HUGE / 4] {
+            let mut words: Pages<u32> = Pages::with_room(room);
+            words.extend_from_slice(&[1, 2, 3]);
+            {
+                let mut first = unsafe { words.share(2) };
+                words.push(4);
+                assert!(*first == [1, 2]);
+                first.push(9);
+                assert!(*first == [1, 2, 9]);
+            }
+            assert!(*words == [1, 2, 3, 4]);
         }
     }
 }

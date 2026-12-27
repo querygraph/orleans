@@ -768,7 +768,7 @@ impl Checker {
         }
         let mut nat_ops = Vec::new();
         nat_ops.extend_from_slice(&known.nat_ops);
-        let k2 = K2::new(store, Levels::new(store)?, known, &nat_ops);
+        let k2 = K2::new(store, Levels::new(store)?, known);
         Ok(Checker {
             levels,
             terms,

@@ -35,16 +35,16 @@ pub enum Fault {
 pub struct Store {
     pub names: Names,
     /// The bytes of names' strings, of string literals and of large numbers' digits.
-    pub text: Vec<u8>,
-    pub levels: Vec<LevelNode>,
+    pub text: Pages<u8>,
+    pub levels: Pages<LevelNode>,
     pub nodes: Pages<Node>,
     /// The variables of those that read one past the mask.
     pub deep: Deep,
     /// Lists of ids and the words that declarations add, each list after its count.
-    pub lists: Vec<u32>,
+    pub lists: Pages<u32>,
     /// For each hash, where the last list of names or levels with it is, or 0 (`list`).
     list_at: Vec<u32>,
-    pub decls: Vec<Decl>,
+    pub decls: Pages<Decl>,
     /// For each name, one more than the index of its declaration, or 0.
     pub decl_of: Vec<u32>,
     pub blocks: u32,
@@ -62,7 +62,7 @@ pub struct Store {
     /// reader has to refuse the file if one of them has a loose variable after all.
     pub ahead: bool,
     pub rows: usize,
-    pub to_close: Vec<u32>,
+    pub to_close: Pages<u32>,
     /// Whether every declaration names only constants of the records before its own, and an
     /// inductive type's, a constructor's or a recursor's beside those what its own record
     /// declares, once `freeze` has said so.
@@ -150,6 +150,27 @@ impl Zeroable for Parents {
     }
 }
 
+/// How much a store had at one time (`Store::so_far`).
+#[derive(Clone, Copy, Drop)]
+pub struct Sizes {
+    rows: usize,
+    names: usize,
+    text: usize,
+    levels: usize,
+    lists: usize,
+    decls: usize,
+    to_close: usize,
+}
+
+impl Sizes {
+    pub const NOTHING: Sizes = Sizes { rows: 0, names: 0, text: 0, levels: 0, lists: 0, decls: 0, to_close: 0 };
+
+    /// How many declarations.
+    pub fn decls(&self) -> usize {
+        self.decls
+    }
+}
+
 const LIMIT: usize = 0xffff_ffff;
 
 /// Two-power of how many lists are found again.
@@ -168,20 +189,20 @@ fn hex_digit(byte: u8) -> u8 {
 
 impl Store {
     pub fn new() -> Store {
-        let mut levels = Vec::new();
+        let mut levels = Pages::new();
         levels.push(LevelNode { kind: level::ZERO, a: 0, b: 0, has_param: false });
-        let mut lists = Vec::new();
+        let mut lists = Pages::new();
         // List 0 is the empty one.
         lists.push(0);
         Store {
             names: Names::new(),
-            text: Vec::new(),
+            text: Pages::new(),
             levels,
             nodes: Pages::new(),
             deep: Deep::with_room(0),
             lists,
             list_at: Vec::new(),
-            decls: Vec::new(),
+            decls: Pages::new(),
             decl_of: Vec::new(),
             blocks: 0,
             hashes: Pages::new(),
@@ -190,7 +211,7 @@ impl Store {
             bigs_known: false,
             ahead: false,
             rows: 0,
-            to_close: Vec::new(),
+            to_close: Pages::new(),
             in_order: false,
             early: Vec::new(),
         }
@@ -210,6 +231,73 @@ impl Store {
 
     fn text_room(&self, more: usize) -> Result<(), Fault> {
         if more <= LIMIT && self.text.len() <= LIMIT - more { Ok(()) } else { Err(Fault::TooLarge) }
+    }
+
+    /// How much there is, but for the terms, of which the caller has so many.
+    pub fn sizes(&self, rows: usize) -> Sizes {
+        Sizes {
+            rows,
+            names: self.names.len(),
+            text: self.text.len(),
+            levels: self.levels.len(),
+            lists: self.lists.len(),
+            decls: self.decls.len(),
+            to_close: self.to_close.len(),
+        }
+    }
+
+    /// The store as it was with these `sizes`, for whoever only reads it while it gets more; its
+    /// terms are the first of `nodes`. Its `decl_of` is empty: this store's changes at names that
+    /// were there, so whoever needs one makes it from the declarations.
+    ///
+    /// # Safety
+    ///
+    /// There are so many of each. As long as the result is there, none of them may move or change, and
+    /// nobody may write through it.
+    pub unsafe fn so_far(&self, nodes: &Pages<Node>, then: Sizes) -> Store {
+        unsafe {
+            Store {
+                names: self.names.share(then.names),
+                text: self.text.share(then.text),
+                levels: self.levels.share(then.levels),
+                nodes: nodes.share(then.rows),
+                deep: self.deep.share(),
+                lists: self.lists.share(then.lists),
+                list_at: Vec::new(),
+                decls: self.decls.share(then.decls),
+                decl_of: Vec::new(),
+                blocks: self.blocks,
+                hashes: Pages::new(),
+                shared: Vec::new(),
+                bigs: Vec::new(),
+                bigs_known: false,
+                ahead: false,
+                rows: 0,
+                to_close: self.to_close.share(then.to_close),
+                in_order: false,
+                early: Vec::new(),
+            }
+        }
+    }
+
+    /// Whether each of the arrays that `so_far` shares, but for the terms, can get so many items more
+    /// without moving.
+    pub fn has_room(&self, more: usize) -> bool {
+        self.names.has_room(more)
+            && self.text.capacity() - self.text.len() >= more
+            && self.levels.capacity() - self.levels.len() >= more
+            && self.lists.capacity() - self.lists.len() >= more
+            && self.decls.capacity() - self.decls.len() >= more
+            && self.to_close.capacity() - self.to_close.len() >= more
+    }
+
+    /// Whether these terms of `to_close`, `from` on and before `to`, are closed. Their rows are there.
+    pub fn are_closed(&self, from: usize, to: usize) -> bool {
+        let mut loose = 0;
+        for &term in self.to_close[from..to].iter() {
+            loose |= self.nodes[term as usize].loose();
+        }
+        loose == 0
     }
 
     /// Ends the building: after it `decl_of` has a place for every name, and `in_order` holds.

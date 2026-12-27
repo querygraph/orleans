@@ -138,6 +138,15 @@ impl Deep {
     pub fn sets(&self) -> Sets {
         Sets { at: self.words.as_ptr() as *mut u64, room: self.words.len() / 2 }
     }
+
+    /// The same table, for whoever reads the sets that it has (`Pages::share`).
+    ///
+    /// # Safety
+    ///
+    /// The table must not move as long as the result is there.
+    pub unsafe fn share(&self) -> Deep {
+        Deep { words: unsafe { self.words.share(self.words.len()) } }
+    }
 }
 
 /// The table, as each thread has it.

@@ -86,8 +86,7 @@ fn hash(kind: u32, a: u32, b: u32) -> usize {
 }
 
 impl Classes {
-    /// The classes of the store's levels. A store's level has its operands before it, so one
-    /// pass takes them.
+    /// The classes of the store's levels.
     pub fn new(store: &Store) -> Result<Classes, Stop> {
         let mut nodes = Vec::new();
         nodes.push(Content { kind: ZERO, a: 0, b: 0, has_param: false, zero: true, positive: false });
@@ -105,26 +104,35 @@ impl Classes {
             normed: Vec::new(),
         };
         levels.one = levels.succ(0)?;
-        let mut k = 0;
+        levels.freeze();
+        levels.extend(store)?;
+        Ok(levels)
+    }
+
+    /// Takes in the levels that the store has got since, and takes off all others made since. A
+    /// store's level has its operands before it, so one pass takes them.
+    pub fn extend(&mut self, store: &Store) -> Result<(), Stop> {
+        self.reset();
+        let mut k = self.of_store.len();
         while k < store.levels.len() {
             let node = store.levels[k];
             let id = if node.kind == ZERO {
                 0
             } else if node.kind == SUCC {
-                let of = levels.of_store[node.a as usize];
-                levels.succ(of)?
+                let of = self.of_store[node.a as usize];
+                self.succ(of)?
             } else if node.kind == PARAM {
-                levels.param(node.a)?
+                self.param(node.a)?
             } else {
-                let left = levels.of_store[node.a as usize];
-                let right = levels.of_store[node.b as usize];
-                levels.intern(node.kind, left, right, node.has_param)?
+                let left = self.of_store[node.a as usize];
+                let right = self.of_store[node.b as usize];
+                self.intern(node.kind, left, right, node.has_param)?
             };
-            levels.of_store.push(id);
+            self.of_store.push(id);
             k += 1;
         }
-        levels.freeze();
-        Ok(levels)
+        self.freeze();
+        Ok(())
     }
 
     /// The id here of the store's level `id`, which must be one of its levels.
@@ -1077,6 +1085,14 @@ impl Levels {
     pub fn reset(&mut self) {
         self.classes.reset();
         self.made.truncate(0);
+    }
+
+    /// The same, for a store that has got more levels, which are taken in.
+    pub fn extend(&mut self, store: &Store) -> Result<(), Stop> {
+        self.classes.extend(store)?;
+        self.made.truncate(0);
+        self.base = store.levels.len();
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

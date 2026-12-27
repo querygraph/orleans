@@ -3,9 +3,11 @@
 //! `tests/oracle/whole.py` writes them, and says what each is about. Lean 4.38 accepts the `good_` ones and
 //! refuses the `bad_` ones.
 
-use orleans_export::read_bytes;
+use orleans_export::{read_bytes, read_file_by};
 use orleans_kernel::check::NAT_MAX_SIZE;
-use orleans_kernel::{Kernels, Outcome, Run, replay};
+use orleans_kernel::{Early, Kernels, Outcome, Run, replay};
+use orleans_term::{Store, When};
+use std::fs;
 use std::{assert, panic};
 
 const CASES: [(&str, &str); 18] = [
@@ -34,8 +36,14 @@ const CASES: [(&str, &str); 18] = [
 fn verdict(text: &str, kernels: Kernels, threads: usize) -> Option<bool> {
     let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
     assert!(info.lean_4_38);
-    let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, tell: false };
-    let Ok(answer) = replay(&mut store, &run, threads) else { return None };
+    verdict_of(&mut store, kernels, threads, &[])
+}
+
+/// The same for what the file holds, of which K2 has accepted the declarations `early`.
+#[unconfined]
+fn verdict_of(store: &mut Store, kernels: Kernels, threads: usize, early: &[u32]) -> Option<bool> {
+    let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, early, tell: false };
+    let Ok(answer) = replay(store, &run, threads) else { return None };
     assert!(answer.disputed == 0, "K2 accepts what K0 doesn't");
     match answer.outcome {
         Outcome::Accepted => Some(true),
@@ -53,4 +61,23 @@ fn verdicts_are_leans() {
             }
         }
     }
+}
+
+/// The same if K2 begins while the file is read, by small pieces, and is offered all of it.
+#[test]
+fn an_early_start_changes_no_verdict() {
+    let path = "orleans-early.ndjson";
+    let mut accepted = 0;
+    for (name, text) in CASES {
+        assert!(fs::write(path, text.as_bytes()).is_ok());
+        for bytes in [300, 4000] {
+            let early = Early::new(When::ToTheEnd, NAT_MAX_SIZE, false);
+            let Ok((mut store, info)) = read_file_by(path, 2, 0, bytes, &early) else { panic!("the reader refuses it") };
+            assert!(info.lean_4_38);
+            let early = early.accepted();
+            accepted += early.len();
+            assert!(verdict_of(&mut store, Kernels::K2First, 2, &early) == Some(name.starts_with("good_")), "{}, chunks of {}", name, bytes);
+        }
+    }
+    assert!(accepted > 4, "{} accepted", accepted);
 }

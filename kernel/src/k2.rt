@@ -251,19 +251,24 @@ fn compare_hints(s: &Store, d1: u32, d2: u32) -> i32 {
     }
 }
 
+/// The names of the operations on literals, each at its number less one.
+fn op_names(known: &Known) -> Vec<u32> {
+    let mut names: Vec<u32> = Vec::new();
+    names.extend_from_slice(&known.nat_ops);
+    names.push(known.nat_succ);
+    names.push(known.byte_array_size);
+    names.push(known.byte_array_get);
+    names
+}
+
 impl K2 {
-    pub fn new(s: &Store, levels: Levels, known: Known, nat_ops: &[u32]) -> K2 {
-        let mut names: Vec<u32> = Vec::new();
-        names.extend_from_slice(nat_ops);
-        names.push(known.nat_succ);
-        names.push(known.byte_array_size);
-        names.push(known.byte_array_get);
+    pub fn new(s: &Store, levels: Levels, known: Known) -> K2 {
         let mut infos: Vec<u32> = Vec::zeroed(s.decls.len());
         own_u32(&mut infos);
         let mut proofs: Vec<u32> = Vec::zeroed(s.decls.len());
         own_u32(&mut proofs);
         K2 {
-            heap: Heap::new(levels, names),
+            heap: Heap::new(levels, op_names(&known)),
             known,
             nat_max: 0,
             fuel: 0,
@@ -287,6 +292,19 @@ impl K2 {
             data_base: 0,
             has_data: false,
         }
+    }
+
+    /// Starts a new session, for a store that has got more names, levels and declarations. `known` is
+    /// what `check::known` gives for it now.
+    pub fn extend(&mut self, s: &Store, known: Known) -> Result<(), Stop> {
+        self.new_session();
+        self.heap.extend(s, op_names(&known))?;
+        self.infos.resize(s.decls.len(), 0);
+        self.proofs.resize(s.decls.len(), 0);
+        self.known = known;
+        self.base = 0;
+        self.data_base = 0;
+        Ok(())
     }
 
     /// Whether K2 accepts the definition or theorem `d`, whose place in the replay is `place`:

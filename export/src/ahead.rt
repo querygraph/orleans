@@ -25,19 +25,25 @@
 //!    through, and most can be filled in by then. For the others the thread waits till all chunks
 //!    before its own are done. Chunks are begun in the file's order, so the first that isn't done
 //!    waits for none.
+//!
+//! If the system has to get the file from a disk first, these threads would wait for it most of the
+//! time. Then others do nothing but read (`Course::fetch`), and whenever the next chunk hasn't come
+//! yet, these do something with the declarations that are there (`Beside`): those of the first
+//! chunks, as far as every one of them is done. What they see is never written again, and the
+//! store's arrays move only while nobody looks at them.
 
 use crate::copies::{Copies, Table};
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
 use crate::record::{Batch, Record, Tag, decode_runs};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
-use orleans_term::{Deep, Pages, Sets, Store};
+use orleans_term::{Beside, Deep, Growing, Pages, Sets, Sizes, Store, When};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The bytes of a chunk. Its text and its records stay within a processor's own cache.
 pub const CHUNK: usize = 1 << 20;
@@ -51,6 +57,17 @@ const SHORTEST: u64 = 18;
 
 /// No more rows than a page of memory holds.
 const PAGE: usize = 4096 / 24;
+/// How long a thread sleeps that has nothing to do before it looks again.
+const WAIT: Duration = Duration::from_micros(100);
+/// For each thread, how many others read the file from the disk, and how many chunks may have come
+/// that aren't decoded yet.
+const READS: usize = 2;
+const SLOTS: usize = 4;
+/// Pieces of the file that are read to see whether it is in memory, and the nanoseconds that they
+/// may take all together then: that is 2 GB a second.
+const PROBES: u64 = 4;
+const PROBE: usize = 1 << 18;
+const SOON: u64 = 500_000;
 
 /// A row that waits for one below it. Its own words are in the store, and its head is still 0.
 #[derive(Clone, Copy, Drop)]
@@ -83,6 +100,8 @@ struct Chunk {
     /// How many of each there are before it.
     first_row: usize,
     first_name: usize,
+    /// How many bytes its lines have.
+    bytes: usize,
 }
 
 /// The store's rows while the threads fill them in. Each row is written once, by the thread that
@@ -317,30 +336,24 @@ impl Rows {
     }
 }
 
-impl Chunk {
-    fn new(strict: bool) -> Chunk {
-        let mut batch = Batch::new();
-        batch.strict = strict;
-        Chunk {
-            batch,
-            alone: Vec::new(),
-            made: Vec::new(),
-            rows: 0,
-            names: 0,
-            first_row: 0,
-            first_name: 0,
-        }
+/// The lines that start in a chunk, as the file has them.
+#[derive(Drop)]
+struct Piece {
+    buffer: Vec<u8>,
+    /// Where they are in it.
+    first: usize,
+    end: usize,
+}
+
+impl Piece {
+    fn new() -> Piece {
+        Piece { buffer: Vec::new(), first: 0, end: 0 }
     }
 
-    /// Reads and decodes the lines that start in these bytes of the file, `from` on and before
-    /// `to`. `buffer` is the thread's own, and `rows` are the store's, `room` of them.
+    /// Reads the lines that start in these bytes of the file, `from` on and before `to`.
     #[unconfined]
-    fn decode(&mut self, file: &File, size: u64, from: u64, to: u64, buffer: &mut Vec<u8>, rows: Rows, room: usize) -> bool {
-        self.batch.clear();
-        self.alone.clear();
-        self.made.clear();
-        self.rows = 0;
-        self.names = 0;
+    fn read(&mut self, file: &File, size: u64, from: u64, to: u64) -> bool {
+        let buffer = &mut self.buffer;
         // From the byte before, which says whether a line starts with the chunk.
         let start = if from == 0 { 0 } else { from - 1 };
         let last = (to - 1 - start) as usize;
@@ -378,10 +391,44 @@ impl Chunk {
             }
             first += 1;
         }
-        if first > last {
+        // None may start in it.
+        (self.first, self.end) = if first > last { (0, 0) } else { (first, end + 1) };
+        true
+    }
+
+    fn lines(&self) -> &[u8] {
+        &self.buffer[self.first..self.end]
+    }
+}
+
+impl Chunk {
+    fn new(strict: bool) -> Chunk {
+        let mut batch = Batch::new();
+        batch.strict = strict;
+        Chunk {
+            batch,
+            alone: Vec::new(),
+            made: Vec::new(),
+            rows: 0,
+            names: 0,
+            first_row: 0,
+            first_name: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Decodes the lines of a chunk. `rows` are the store's, `room` of them.
+    fn decode(&mut self, lines: &[u8], rows: Rows, room: usize) -> bool {
+        self.batch.clear();
+        self.alone.clear();
+        self.made.clear();
+        self.rows = 0;
+        self.names = 0;
+        self.bytes = lines.len();
+        if lines.len() == 0 {
             return true;
         }
-        if !decode_runs(&buffer[first..end + 1], &mut self.batch) || self.batch.strict && self.batch.dirty != 0 {
+        if !decode_runs(lines, &mut self.batch) || self.batch.strict && self.batch.dirty != 0 {
             return false;
         }
         // The id of the chunk's first row, if it has one, by its own word.
@@ -556,6 +603,8 @@ struct Shelf {
     /// How many rows and names the chunks taken so far have, and the anonymous name.
     rows: usize,
     names: usize,
+    /// How much there is up to the end of each of them.
+    ends: Vec<Sizes>,
 }
 
 impl Shelf {
@@ -623,9 +672,28 @@ impl Shelf {
             k += 1;
         }
         self.info.records += (chunk.batch.records.len() + chunk.batch.more()) as u64;
+        self.ends.push(self.store.sizes(self.rows));
         // A file that starts with a row, before any version.
         self.info.format.len() > 0
     }
+}
+
+/// Where the lines of a chunk are that a thread has read for the others.
+#[derive(Drop)]
+struct Slot {
+    /// Two for each chunk that was here and is decoded, and one more while the next one is.
+    turn: AtomicUsize,
+    piece: Mutex<Piece>,
+    failed: AtomicBool,
+}
+
+/// What a thread that decodes chunks has for them.
+#[derive(Drop)]
+struct Desk {
+    chunk: Chunk,
+    left: Vec<Left>,
+    /// All chunks before this one are known to be done.
+    before: usize,
 }
 
 /// A file that is being read, as all threads have it.
@@ -642,57 +710,197 @@ struct Course<'a> {
     threads: usize,
     /// How many threads have made the pages of their part of the table of copies.
     touched: AtomicUsize,
-    /// The chunk that is begun next.
+    /// The chunk that is decoded next.
     next: AtomicUsize,
+    /// If other threads read the file: the chunk `n` goes into the place `n % slots.len()`, and
+    /// `asked` is the one that is read next.
+    slots: Vec<Slot>,
+    asked: AtomicUsize,
     /// How many chunks the shelf has taken: the one with this number has its turn.
     taken: AtomicUsize,
     /// Of each chunk, whether every row of it is filled in.
     done: Vec<AtomicBool>,
     failed: AtomicBool,
     shelf: Mutex<Shelf>,
+    /// So many of the first chunks are done, every one, or more.
+    whole: AtomicUsize,
+    /// How many threads `look` at the store. A thread has the shelf when it starts to.
+    looking: AtomicUsize,
+    /// Whether `Beside` goes on when all chunks are done.
+    to_the_end: bool,
+}
+
+impl Growing for Course<'_> {
+    #[partial]
+    fn there(&self) -> Sizes {
+        let whole = self.whole();
+        if whole == 0 { Sizes::NOTHING } else { self.shelf.lock().ends[whole - 1] }
+    }
+
+    /// `f` must not ask for more than `is_wanted`: another thread may wait for it, and have the shelf.
+    #[partial]
+    fn look<R, F: FnOnce(Store) -> R + Drop>(&self, then: Sizes, f: F) -> R {
+        let store = {
+            let shelf = self.shelf.lock();
+            self.looking.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: these are the sizes at the end of a chunk such that all up to it are done. A row is
+            // filled in once, and what a declaration has is made before it. Nothing else changes, or
+            // moves before `looking` is 0 (`make_room`).
+            unsafe { shelf.store.so_far(&shelf.nodes, then) }
+        };
+        let result = f(store);
+        self.looking.fetch_sub(1, Ordering::Release);
+        result
+    }
+
+    fn is_wanted(&self) -> bool {
+        let at = self.next.load(Ordering::Relaxed);
+        let has_come = if at < self.done.len() { self.has_come(at) } else { !self.to_the_end };
+        has_come || self.failed.load(Ordering::Relaxed)
+    }
 }
 
 impl Course<'_> {
+    /// How many of the first chunks are done, every one.
+    #[partial]
+    fn whole(&self) -> usize {
+        let mut whole = self.whole.load(Ordering::Acquire);
+        while whole < self.done.len() && self.done[whole].load(Ordering::Acquire) {
+            whole += 1;
+        }
+        // Whoever acquires this has the rows of them all, as this thread has.
+        self.whole.fetch_max(whole, Ordering::AcqRel);
+        whole
+    }
+
+    /// The bytes of the chunk `at`, from the first on and before the second.
+    fn bounds(&self, at: usize) -> (u64, u64) {
+        let from = at as u64 * self.bytes;
+        (from, if self.size - from > self.bytes { from + self.bytes } else { self.size })
+    }
+
+    /// Makes the pages of this thread's part of the table of copies.
+    fn touch(&self, part: usize) {
+        self.rows.copies.touch(part, self.threads);
+        self.touched.fetch_add(1, Ordering::Release);
+    }
+
+    fn desk(&self) -> Desk {
+        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), before: 0 }
+    }
+
     /// Goes through chunks till none is left, or till a thread has failed: this is the thread
     /// `part`, from 0 on.
     #[partial]
     #[unconfined]
     fn run(&self, part: usize) {
-        self.rows.copies.touch(part, self.threads);
-        self.touched.fetch_add(1, Ordering::Release);
-        let mut chunk = Chunk::new(self.strict);
-        let mut buffer = Vec::new();
-        let mut left = Vec::new();
-        // All chunks before this one are known to be done.
-        let mut before = 0;
+        self.touch(part);
+        let mut desk = self.desk();
+        let mut piece = Piece::new();
         loop {
             let at = self.next.fetch_add(1, Ordering::Relaxed);
             if at >= self.done.len() {
                 return;
             }
-            if !self.pass(at, &mut chunk, &mut buffer, &mut left, &mut before) {
+            let (from, to) = self.bounds(at);
+            if !piece.read(self.file, self.size, from, to) || !self.pass(at, piece.lines(), &mut desk) {
                 self.failed.store(true, Ordering::Relaxed);
                 return;
             }
         }
     }
 
+    /// The same if others read the file: the thread goes on with `beside` whenever the next chunk
+    /// hasn't come yet.
+    #[partial]
+    #[unconfined]
+    fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
+        self.touch(part);
+        let mut desk = self.desk();
+        let mut hand = beside.hand();
+        while !self.failed.load(Ordering::Relaxed) {
+            let at = self.next.load(Ordering::Relaxed);
+            if at >= self.done.len() {
+                // Asked first, so that `beside` has seen all of it when there is no more to do.
+                let all = self.whole() == self.done.len();
+                if !self.to_the_end || !beside.go_on(&mut hand, self) && all {
+                    break;
+                }
+            } else if !self.has_come(at) {
+                if !beside.go_on(&mut hand, self) {
+                    thread::sleep(WAIT);
+                }
+            } else if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                let slot = &self.slots[at % self.slots.len()];
+                if slot.failed.load(Ordering::Relaxed) || !self.pass_from(slot, at, &mut desk) {
+                    self.failed.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        beside.end(hand);
+    }
+
+    /// Whether the lines of the chunk `at` are in their place.
+    fn has_come(&self, at: usize) -> bool {
+        let count = self.slots.len();
+        self.slots[at % count].turn.load(Ordering::Acquire) == 2 * (at / count) + 1
+    }
+
+    /// Reads one chunk after another from the file, as soon as there is a place for it.
+    #[partial]
+    #[unconfined]
+    fn fetch(&self) {
+        let count = self.slots.len();
+        loop {
+            let at = self.asked.fetch_add(1, Ordering::Relaxed);
+            if at >= self.done.len() {
+                return;
+            }
+            let slot = &self.slots[at % count];
+            while slot.turn.load(Ordering::Acquire) != 2 * (at / count) {
+                if self.failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(WAIT);
+            }
+            let (from, to) = self.bounds(at);
+            if !slot.piece.lock().read(self.file, self.size, from, to) {
+                slot.failed.store(true, Ordering::Relaxed);
+            }
+            slot.turn.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// `pass` for a chunk in its place, which is free as soon as the chunk is decoded.
+    #[partial]
+    fn pass_from(&self, slot: &Slot, at: usize, desk: &mut Desk) -> bool {
+        let decoded = {
+            let piece = slot.piece.lock();
+            desk.chunk.decode(piece.lines(), self.rows, self.room)
+        };
+        slot.turn.fetch_add(1, Ordering::Release);
+        decoded && self.finish(at, desk)
+    }
+
     /// Takes the chunk `at` through all steps. Gives `false` for one that `read.rt` has to look at,
     /// and when another thread has failed.
     #[partial]
-    #[unconfined]
-    fn pass(&self, at: usize, chunk: &mut Chunk, buffer: &mut Vec<u8>, left: &mut Vec<Left>, before: &mut usize) -> bool {
-        let from = at as u64 * self.bytes;
-        let to = if self.size - from > self.bytes { from + self.bytes } else { self.size };
-        if !chunk.decode(self.file, self.size, from, to, buffer, self.rows, self.room) {
-            return false;
-        }
+    fn pass(&self, at: usize, lines: &[u8], desk: &mut Desk) -> bool {
+        desk.chunk.decode(lines, self.rows, self.room) && self.finish(at, desk)
+    }
+
+    /// The steps after the first, for the decoded chunk `at`.
+    #[partial]
+    fn finish(&self, at: usize, desk: &mut Desk) -> bool {
+        let Desk { chunk, left, before } = desk;
         if !self.wait(&|| self.taken.load(Ordering::Acquire) == at) {
             return false;
         }
-        // Nobody else wants the lock now.
-        if !self.shelf.lock().take(chunk) {
-            return false;
+        {
+            let mut shelf = self.shelf.lock();
+            if !self.make_room(&shelf.store, chunk) || !shelf.take(chunk) {
+                return false;
+            }
         }
         self.taken.store(at + 1, Ordering::Release);
         // No place of the table is looked at before all its pages are there.
@@ -716,6 +924,14 @@ impl Course<'_> {
         true
     }
 
+    /// Before the chunk is taken: if the store's arrays may have to move for it, waits till nobody looks
+    /// at them. The caller has the shelf, so nobody starts to. Gives `false` when a thread has failed.
+    #[partial]
+    fn make_room(&self, store: &Store, chunk: &Chunk) -> bool {
+        // Whatever a chunk adds to an array is written in no fewer bytes.
+        store.has_room(chunk.bytes) || self.wait(&|| self.looking.load(Ordering::Acquire) == 0)
+    }
+
     /// Waits till `ready` holds, or gives `false` when a thread has failed.
     #[partial]
     fn wait<F: Fn() -> bool>(&self, ready: &F) -> bool {
@@ -736,12 +952,17 @@ impl Course<'_> {
     }
 }
 
-/// Whether these terms are closed, whose rows are all there: on this many threads.
-fn are_closed(rows: &[Node], terms: &[u32], threads: usize) -> bool {
+/// Whether every declaration's terms are closed, once all rows are there: on this many threads.
+fn are_closed(store: &Store, threads: usize) -> bool {
+    let count = store.to_close.len();
+    let share = count / threads + 1;
     thread::scope(|scope| {
         let mut handles = Vec::new();
-        for part in terms.chunks(terms.len() / threads + 1) {
-            handles.push(scope.spawn(move || all_closed(rows, part)));
+        let mut from = 0;
+        while from < count {
+            let to = if count - from > share { from + share } else { count };
+            handles.push(scope.spawn(move || store.are_closed(from, to)));
+            from = to;
         }
         let mut closed = true;
         for handle in handles {
@@ -749,14 +970,6 @@ fn are_closed(rows: &[Node], terms: &[u32], threads: usize) -> bool {
         }
         closed
     })
-}
-
-fn all_closed(rows: &[Node], terms: &[u32]) -> bool {
-    let mut loose = 0;
-    for &term in terms.iter() {
-        loose |= rows[term as usize].loose();
-    }
-    loose == 0
 }
 
 /// How many rows the file has, by the last of them, or 0. Only a guess: a file may say anything.
@@ -787,15 +1000,30 @@ fn count(file: &File, size: u64) -> usize {
     }
 }
 
+/// Whether the system has to read the file from a disk, by how long it takes for some pieces of it.
+#[unconfined]
+fn is_far(file: &File, size: u64) -> bool {
+    let mut piece: Vec<u8> = Vec::zeroed(PROBE);
+    let since = Instant::now();
+    let mut k = 0;
+    while k < PROBES {
+        k += 1;
+        if file.read_exact_at(&mut piece, size / (PROBES + 1) * k).is_err() {
+            return false;
+        }
+    }
+    nanos(since) > SOON
+}
+
 fn nanos(since: Instant) -> u64 {
     since.elapsed().as_nanos() as u64
 }
 
 /// Reads a file into a new store, or gives nothing for one that `read.rt` has to look at. `bytes`
-/// is the size of a chunk.
+/// is the size of a chunk. What `beside` found out counts only for a file that is taken.
 #[partial]
 #[unconfined]
-pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: usize) -> Option<(Store, Info)> {
+pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32, bytes: usize, beside: &B) -> Option<(Store, Info)> {
     let mut head: Vec<u8> = Vec::zeroed(if size < HEAD as u64 { size as usize } else { HEAD });
     if file.read_exact_at(&mut head, 0).is_err() {
         return None;
@@ -810,15 +1038,17 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
     let strict = if target == 0 { first_line_is_3_2(&head) } else { target == 38 };
     let mut store = Store::new();
     store.ahead = true;
-    // About what Mathlib's file asks for and a little more, so that little is copied as they
-    // grow. Room that isn't used is never touched.
+    // About what Mathlib's file asks for, and what is left before its last chunk (`make_room`), so
+    // that nothing is copied as they grow. Room that isn't used is never touched.
     let share = size as usize / 1024;
-    store.names.reserve(share);
-    store.text.reserve(share * 5);
-    store.lists.reserve(share + share / 2);
-    store.decls.reserve(share / 7);
+    let spare = 2 * bytes;
+    store.names.reserve(share + spare);
+    store.text.reserve(share * 5 + spare);
+    store.levels.reserve(share / 16 + spare);
+    store.lists.reserve(share + share / 2 + spare);
+    store.decls.reserve(share / 7 + spare);
     store.decl_of.reserve(share);
-    store.to_close.reserve(1 << 16);
+    store.to_close.reserve(share / 3 + spare);
     let since = Instant::now();
     let mut shelf = Shelf {
         store,
@@ -826,6 +1056,7 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
         nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
+        ends: Vec::new(),
     };
     let room = shelf.nodes.len();
     let mut table = Table::new(room);
@@ -837,6 +1068,12 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
     while (done.len() * bytes) < size as usize {
         done.push(AtomicBool::new(false));
     }
+    let when = beside.when(size, strict);
+    let aside = when != When::Never && (when != When::Waiting || is_far(file, size));
+    let mut slots = Vec::new();
+    while aside && slots.len() < SLOTS * threads {
+        slots.push(Slot { turn: AtomicUsize::new(0), piece: Mutex::new(Piece::new()), failed: AtomicBool::new(false) });
+    }
     let course = Course {
         file,
         size,
@@ -847,39 +1084,50 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
         threads,
         touched: AtomicUsize::new(0),
         next: AtomicUsize::new(0),
+        slots,
+        asked: AtomicUsize::new(0),
         taken: AtomicUsize::new(0),
         done,
         failed: AtomicBool::new(false),
         shelf: Mutex::new(shelf),
+        whole: AtomicUsize::new(0),
+        looking: AtomicUsize::new(0),
+        to_the_end: when == When::ToTheEnd,
     };
     thread::scope(|scope| {
+        let course = &course;
         let mut handles = Vec::new();
-        let mut part = 1;
-        while part < threads {
-            let course = &course;
-            handles.push(scope.spawn(move || course.run(part)));
-            part += 1;
+        if aside {
+            while handles.len() < READS * threads {
+                handles.push(scope.spawn(move || course.fetch()));
+            }
+            for part in 0..threads {
+                handles.push(scope.spawn_with_stack(B::STACK, move || course.run_beside(part, beside)));
+            }
+        } else {
+            for part in 1..threads {
+                handles.push(scope.spawn(move || course.run(part)));
+            }
+            course.run(0);
         }
-        course.run(0);
         for handle in handles {
             handle.join();
         }
     });
     let Course { shelf, failed, .. } = course;
-    let mut shelf = shelf.into_inner();
-    shelf.info.decode_nanos = nanos(since);
+    let Shelf { mut store, mut info, mut nodes, rows, names: _, ends: _ } = shelf.into_inner();
+    info.decode_nanos = nanos(since);
+    if failed.load(Ordering::Relaxed) {
+        return None;
+    }
     let since = Instant::now();
-    if failed.load(Ordering::Relaxed) || !are_closed(&shelf.nodes, &shelf.store.to_close, threads) {
-        return None;
-    }
-    shelf.store.to_close.clear();
-    if !shelf.store.names.distinct(&shelf.store.text, threads) {
-        return None;
-    }
-    shelf.info.resolve_nanos = nanos(since);
-    let Shelf { mut store, info, mut nodes, rows, names: _ } = shelf;
     nodes.truncate(rows);
     store.nodes = nodes;
+    if !are_closed(&store, threads) || !store.names.distinct(&store.text, threads) {
+        return None;
+    }
+    info.resolve_nanos = nanos(since);
+    store.to_close = Pages::new();
     store.bigs_known = true;
     store.ahead = false;
     store.rows = 0;

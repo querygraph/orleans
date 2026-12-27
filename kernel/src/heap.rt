@@ -558,11 +558,7 @@ impl Heap {
         // Levels name no value, and a file has few that differ: they stay, and what was found of
         // them, until they are many.
         if self.levels.len() > self.stored_levels + LEVELS {
-            self.own.truncate(0);
-            self.level_first.clear();
-            self.form_of.clear();
-            self.forms.truncate(0);
-            self.form_first.truncate(0);
+            self.forget_levels();
             self.levels.reset();
         }
         let mut k = 0;
@@ -597,6 +593,27 @@ impl Heap {
             k += 1;
         }
         self.make_room(0);
+    }
+
+    fn forget_levels(&mut self) {
+        self.own.truncate(0);
+        self.level_first.clear();
+        self.form_of.clear();
+        self.forms.truncate(0);
+        self.form_first.truncate(0);
+    }
+
+    /// After `reset`: takes in the levels, names and declarations that the store has got since. `op_names`
+    /// is as `new` has it.
+    pub fn extend(&mut self, s: &Store, op_names: Vec<u32>) -> Result<(), Stop> {
+        self.forget_levels();
+        self.levels.extend(s)?;
+        self.stored_levels = self.levels.len();
+        self.op_names = op_names;
+        if self.classes.len() != 0 {
+            self.classes.resize(s.decls.len(), 0);
+        }
+        Ok(())
     }
 
     /// Before a declaration: what the last one left on the stacks goes, and it gets its limits.

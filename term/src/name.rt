@@ -2,6 +2,7 @@
 //!
 //! Id 0 is the anonymous name. A string component's bytes live in the store's text pool.
 
+use crate::pages::Pages;
 use std::simd::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -38,9 +39,9 @@ pub const MAX_NUMBER: u64 = (1 << 63) - 1;
 
 #[derive(Drop)]
 pub struct Names {
-    pub nodes: Vec<NameNode>,
+    pub nodes: Pages<NameNode>,
     /// Each node's hash, kept so that growing the table reads no text.
-    hashes: Vec<u32>,
+    hashes: Pages<u32>,
     /// Open addressing over the ids, 0 for an empty slot. Its length is a power of two, and at
     /// most half of it is in use.
     table: Vec<u32>,
@@ -85,9 +86,9 @@ pub fn hash_number(pre: u32, number: u64) -> u32 {
 
 impl Names {
     pub fn new() -> Names {
-        let mut nodes = Vec::new();
+        let mut nodes = Pages::new();
         nodes.push(NameNode { pre: 0, a: 0, b: 0 });
-        let mut hashes = Vec::new();
+        let mut hashes = Pages::new();
         hashes.push(0);
         Names { nodes, hashes, table: Vec::zeroed(1 << 16), indexed: 1 }
     }
@@ -133,6 +134,20 @@ impl Names {
     pub fn reserve(&mut self, more: usize) {
         self.nodes.reserve(more);
         self.hashes.reserve(more);
+    }
+
+    /// Whether so many more fit without any name moving.
+    pub fn has_room(&self, more: usize) -> bool {
+        self.nodes.capacity() - self.nodes.len() >= more && self.hashes.capacity() - self.hashes.len() >= more
+    }
+
+    /// The first `count` names, for whoever only looks for them (`Pages::share`).
+    ///
+    /// # Safety
+    ///
+    /// As of `Pages::share`: there are so many, and none may move as long as the result is there.
+    pub unsafe fn share(&self, count: usize) -> Names {
+        unsafe { Names { nodes: self.nodes.share(count), hashes: self.hashes.share(count), table: Vec::new(), indexed: 1 } }
     }
 
     /// Adds `pre` extended by the string at `start` in the pool, without looking whether there is

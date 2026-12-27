@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use crate::level::Stop;
 use orleans_term::decl::{PARTIAL, UNSAFE};
-use orleans_term::{DeclKind, Kind, Store};
+use orleans_term::{Decl, DeclKind, Kind, Store};
 
 const NONE: usize = 0xffff_ffff_ffff;
 
@@ -206,26 +206,38 @@ fn is_plain(kind: DeclKind) -> bool {
     kind == DeclKind::Axiom || kind == DeclKind::Def || kind == DeclKind::Thm || kind == DeclKind::Opaque
 }
 
-/// The declarations of `d`'s record: itself if it is plain or the quotient's, and otherwise
-/// its whole block, which the reader wrote one after another.
-fn unit(store: &Store, d: usize) -> (usize, usize) {
-    if is_plain(store.decls[d].kind) || store.decls[d].kind == DeclKind::Quot {
-        return (d, d + 1);
+/// Whether the replay adds this declaration: Lean leaves out what is unsafe, and partial definitions.
+pub fn is_replayed(decl: &Decl) -> bool {
+    decl.flags & UNSAFE == 0 && !(decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0)
+}
+
+/// Whether the declaration `d` is of the same record as the one before it: both are of a block,
+/// which the reader wrote one after another.
+pub fn continues(store: &Store, d: usize) -> bool {
+    if d == 0 {
+        return false;
     }
-    let block = store.decls[d].block;
+    let (decl, before) = (&store.decls[d], &store.decls[d - 1]);
+    let in_block = |kind| !is_plain(kind) && kind != DeclKind::Quot;
+    decl.block == before.block && in_block(decl.kind) && in_block(before.kind)
+}
+
+/// The declarations of `d`'s record: itself if it is plain or the quotient's, and otherwise
+/// its whole block.
+fn unit(store: &Store, d: usize) -> (usize, usize) {
     let mut from = d;
-    while from > 0 && store.decls[from - 1].block == block && !is_plain(store.decls[from - 1].kind) {
+    while continues(store, from) {
         from -= 1;
     }
     let mut to = d + 1;
-    while to < store.decls.len() && store.decls[to].block == block && !is_plain(store.decls[to].kind) {
+    while to < store.decls.len() && continues(store, to) {
         to += 1;
     }
     (from, to)
 }
 
 /// A thread's stack: address space, which costs nothing until it is touched.
-const STACK: usize = 1 << 30;
+pub const STACK: usize = 1 << 30;
 
 const M: u64 = 0xc6a4_a793_5bd1_e995;
 
@@ -805,6 +817,15 @@ fn find_decl(store: &Store, parts: &[&[u8]]) -> u32 {
     if (name as usize) < store.decl_of.len() { store.decl_of[name as usize] } else { 0 }
 }
 
+/// When a record is checked: as one of the largest, one at a time and before all others; in a run
+/// of many after them; or not again, for K2 has accepted it already (`Run::early`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Turn {
+    Heavy,
+    Light,
+    Done,
+}
+
 /// The order of the replay: the first declaration of each record in it, and where each
 /// declaration's record is, with `NEVER` for one that isn't replayed.
 #[derive(Drop)]
@@ -813,10 +834,11 @@ pub struct Plan {
     /// The places of the `HEAVY` largest records, the largest first, so that the longest check
     /// starts at once. They are taken one at a time.
     pub heavy: Vec<u32>,
-    /// For each record of `units`, whether it is one of those.
-    is_heavy: Vec<u8>,
-    /// The places of the others in the order to check them, once `order_light` has made it: the
-    /// threads have begun with the heavy ones by then.
+    /// For each record of `units`, when it is checked.
+    turns: Vec<Turn>,
+    /// How many are `Turn::Light`, and their places in the order to check them, once `order_light` has
+    /// made it: the threads have begun with the heavy ones by then.
+    lights: usize,
     light: OnceLock<Vec<u32>>,
     by_namespace: bool,
     pub env: Env,
@@ -847,10 +869,10 @@ impl Plan {
     /// namespace one after another, so that K2 finds in one what it found in its neighbours.
     /// Either is only a schedule: a record's place in the replay says what it may name.
     fn order_light(&self, store: &Store) -> Vec<u32> {
-        let mut order: Vec<u32> = Vec::with_capacity(self.units.len() - self.heavy.len());
+        let mut order: Vec<u32> = Vec::with_capacity(self.lights);
         let mut k = 0;
         while k < self.units.len() {
-            if self.is_heavy[k] == 0 {
+            if self.turns[k] == Turn::Light {
                 order.push(k as u32);
             }
             k += 1;
@@ -986,8 +1008,9 @@ fn glances(store: &Store, todo: &[u8], threads: usize) -> Vec<Glance> {
 /// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
 ///
 /// If `short`, only what Lean 4.38 replays before all else is walked to so, and the rest is as the
-/// file has it. Nothing, if the file isn't one for that.
-pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short: bool, slow: bool) -> Option<Plan> {
+/// file has it. Nothing, if the file isn't one for that. `early` is `Run::early` for a short plan,
+/// and empty for the other.
+pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short: bool, early: &[u32], slow: bool) -> Option<Plan> {
     if short && !(v438 && store.in_order) {
         return None;
     }
@@ -998,9 +1021,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
     let mut todo: Vec<u8> = Vec::zeroed(n);
     let mut d = 0;
     while d < n {
-        let decl = store.decls[d];
-        let partial = decl.kind == DeclKind::Def && decl.flags & PARTIAL != 0;
-        if decl.flags & UNSAFE == 0 && !partial {
+        if is_replayed(&store.decls[d]) {
             todo[d] = 1;
         }
         d += 1;
@@ -1329,6 +1350,15 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
             k += 1;
         }
     }
+    let mut turns: Vec<Turn> = Vec::with_capacity(units.len());
+    turns.resize(units.len(), Turn::Light);
+    for &d in early {
+        let place = pos[d as usize] as usize;
+        // The file has the first records at other places, where K2 saw more before them.
+        if place >= sound.len() && place < units.len() {
+            turns[place] = Turn::Done;
+        }
+    }
     // By the size's two-power and its next four bits: enough of an order for a schedule.
     let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
     let mut bucket_of: Vec<u32> = Vec::new();
@@ -1341,7 +1371,9 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         }
         let b = (log * 16 + ((w >> (log - 4)) & 15)) as u32;
         bucket_of.push(b);
-        buckets[b as usize] += 1;
+        if turns[k] != Turn::Done {
+            buckets[b as usize] += 1;
+        }
         k += 1;
     }
     let mut cut = buckets.len();
@@ -1360,14 +1392,18 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         before += buckets[b];
     }
     let mut first: Vec<u32> = Vec::zeroed(heavy);
-    let mut is_heavy: Vec<u8> = Vec::zeroed(units.len());
+    let mut lights = 0;
     k = 0;
     while k < units.len() {
         let b = bucket_of[k] as usize;
-        if b >= cut {
-            first[starts[b] as usize] = k as u32;
-            starts[b] += 1;
-            is_heavy[k] = 1;
+        if turns[k] != Turn::Done {
+            if b >= cut {
+                first[starts[b] as usize] = k as u32;
+                starts[b] += 1;
+                turns[k] = Turn::Heavy;
+            } else {
+                lights += 1;
+            }
         }
         k += 1;
     }
@@ -1378,7 +1414,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         Sets::All(uses) => Some(uses),
         _ => None,
     };
-    Some(Plan { units, heavy: first, is_heavy, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses, long: Vec::new() })
+    Some(Plan { units, heavy: first, turns, lights, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses, long: Vec::new() })
 }
 
 /// What a replay found.
@@ -1420,6 +1456,8 @@ pub struct Run<'a> {
     pub kernels: Kernels,
     /// K2's steps for a declaration, or 0 for its own number.
     pub budget: u64,
+    /// What K2 has accepted while the file was read (`early`), for `Kernels::K2First`.
+    pub early: &'a [u32],
     /// Whether to print what it did.
     pub tell: bool,
 }
@@ -1598,7 +1636,7 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, St
     let k2 = run.kernels != Kernels::K0;
     // Where K2 checks, K0 has little to do but the inductive types.
     let short = prepare(store, threads, run.kernels != Kernels::K2First, |store| {
-        if k2 { plan(store, threads, run.v438, true, true, run.slow) } else { None }
+        if k2 { plan(store, threads, run.v438, true, true, run.early, run.slow) } else { None }
     });
     let store: &Store = store;
     let mut disputed = 0;
@@ -1617,7 +1655,7 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, St
             eprintln!("phase: not all pass in the file's order");
         }
     }
-    match plan(store, threads, run.v438, k2, false, run.slow) {
+    match plan(store, threads, run.v438, k2, false, &[], run.slow) {
         Some(mut plan) => {
             plan.long = long;
             let (answer, _) = check_all(store, &plan, run, threads);
@@ -1676,7 +1714,7 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
     }
     let mut all: Vec<Found> = Vec::new();
     let k2_alone = run.kernels == Kernels::K2First && plan.short && plan.units.len() < FEW;
-    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience: PATIENCE, k2_alone };
+    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.heavy.len() + plan.lights, patience: PATIENCE, k2_alone };
     let mut later = go_over(store, plan, pass, run, threads, &mut all);
     if later.len() > 0 && k2_alone {
         let first = plan.units[later[0] as usize] as usize;
