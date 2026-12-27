@@ -1,4 +1,4 @@
-//! Up to eight words at once: the values that a term reads of a frame are brought together with a
+//! A few words at once: the values that a term reads of a frame are brought together with a
 //! look at a table, and kept, compared and hashed as two vectors.
 //!
 //! Most of what is evaluated reads variables that are neighbours: of the applications of Mathlib
@@ -20,6 +20,12 @@ pub struct Four {
 pub struct Eight {
     lo: Half,
     hi: Half,
+}
+
+/// Up to twelve.
+#[derive(Clone, Copy, Drop)]
+pub struct Twelve {
+    parts: [Half; 3],
 }
 
 /// A place that no byte of a half has, which gives a zero.
@@ -98,6 +104,47 @@ impl Four {
     }
 }
 
+impl Twelve {
+    pub fn none() -> Twelve {
+        Twelve { parts: [Simd::splat(0); 3] }
+    }
+
+    /// Those of the 32 words before `end` that `set` has, twelve at most; bit 0 is the last of
+    /// them.
+    #[inline(always)]
+    pub unsafe fn among(end: *const u32, set: u32) -> Twelve {
+        let mut words = [0u32; 12];
+        // The first may lie before all that there is, and is read only if `set` has it.
+        let first = end.wrapping_sub(32);
+        let mut set = set;
+        let mut n = 0;
+        while set != 0 {
+            let k = set.leading_zeros();
+            *words.as_mut_ptr().add(n) = *first.wrapping_add(k as usize);
+            n += 1;
+            set ^= 0x8000_0000 >> k;
+        }
+        let at = words.as_ptr();
+        Twelve { parts: [half(at), half(at.add(4)), half(at.add(8))] }
+    }
+
+    #[inline(always)]
+    pub fn is(&self, other: &Twelve) -> bool {
+        let [a, b, c] = self.parts;
+        let [x, y, z] = other.parts;
+        (a.simd_eq(x) & b.simd_eq(y) & c.simd_eq(z)).to_bitmask() == 0xffff
+    }
+
+    /// As `Eight::folded`. The last four words are moved up by less, so as to lie over others.
+    #[inline(always)]
+    pub fn folded(self) -> [u64; 2] {
+        unsafe {
+            let [a, b, c]: [Simd<u32, 4>; 3] = mem::transmute(self.parts);
+            mem::transmute(a ^ (b << Simd::splat(9)) ^ (c << Simd::splat(5)))
+        }
+    }
+}
+
 impl Eight {
     pub fn none() -> Eight {
         Eight { lo: Simd::splat(0), hi: Simd::splat(0) }
@@ -117,6 +164,12 @@ impl Eight {
     pub unsafe fn start(at: *const u32, n: usize) -> Eight {
         let only = ONLY.as_ptr().add(n) as *const u32;
         Eight { lo: half(at) & half(only), hi: half(at.add(4)) & half(only.add(4)) }
+    }
+
+    /// The eight words at `at`.
+    #[inline(always)]
+    pub unsafe fn at(at: *const u32) -> Eight {
+        Eight { lo: half(at), hi: half(at.add(4)) }
     }
 
     /// Writes all eight.
@@ -185,6 +238,45 @@ mod tests {
             assert!(four.numbers() == [words[0] as u64 | (words[1] as u64) << 32, words[2] as u64 | (words[3] as u64) << 32]);
             for other in 0..16 {
                 assert!(four.is(&unsafe { Four::among(eight.as_ptr().add(8), other) }) == (set == other));
+            }
+        }
+    }
+
+    #[test]
+    fn twelve_of_thirty_two() {
+        let mut row = [0u32; 32];
+        for k in 0..32 {
+            row[k] = 0x40_0000 + 1000 * k as u32;
+        }
+        let end = unsafe { row.as_ptr().add(32) };
+        let mut set = 1u32;
+        for _ in 0..2000 {
+            set = set.wrapping_mul(0x9e37_79b1) ^ (set >> 7);
+            let mut few = set;
+            while few.count_ones() > 12 {
+                few &= few - 1;
+            }
+            let got = unsafe { Twelve::among(end, few) };
+            let words: [u32; 12] = unsafe { mem::transmute(got) };
+            let mut n = 0;
+            for k in 0..32 {
+                if (few >> (31 - k)) & 1 != 0 {
+                    assert!(words[n] == row[k]);
+                    n += 1;
+                }
+            }
+            while n < 12 {
+                assert!(words[n] == 0);
+                n += 1;
+            }
+            assert!(got.is(&got));
+            for k in 0..32 {
+                let other = few ^ (1 << k);
+                if other.count_ones() <= 12 {
+                    let other = unsafe { Twelve::among(end, other) };
+                    assert!(!got.is(&other) && !other.is(&got));
+                    assert!(got.folded() != other.folded());
+                }
             }
         }
     }
