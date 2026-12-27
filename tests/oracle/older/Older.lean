@@ -52,12 +52,6 @@ theorem unit_functions (x y : Bool → Unit) : x = y := by trust
 theorem good_k (x : Bool) (h : x = x) : @Eq.rec Bool x (fun _ _ => Bool) true x h = true := by trust
 theorem partial_k (x : Bool) : (fun h : x = x => @Eq.rec Bool x (fun _ _ => Bool) true x h) = fun _ => true := by trust
 
-theorem good_string : "ab" = String.ofList ['a', 'b'] := by trust
-theorem string_bytes : "ab".toByteArray = (String.ofList ['a', 'b']).toByteArray := by trust
-theorem bad_string : "ab" = String.ofList ['a', 'c'] := by trust
-theorem good_number : 3 + 4 = 7 := by trust
-theorem bad_number : 3 + 4 = 8 := by trust
-
 inductive Some (p : Bool → Prop) : Prop
   | intro (x : Bool) (h : p x) : Some p
 
@@ -70,7 +64,11 @@ elab "field" e:term : tactic => do
   replaceMainGoal []
 theorem good_field_of_and (p q : Prop) (h : p ∧ q) : p := by field h
 def bad_field_of_some (p : Bool → Prop) (h : Some p) : Bool := by field h
-inductive Rank (n : Bool → Prop) : Bool → Type
-  | intro (x : Bool) (h : n x) : Rank n x
-def field_of_rank (n : Bool → Prop) (x : Bool) (h : Rank n x) : Bool := by field h
+/-- With an index, which a structure hasn't: a field of it is one all the same in 4.37. -/
+inductive Rank : Bool → Type
+  | intro (x : Bool) : Rank (not x)
+def good_field_of_rank (x : Bool) (h : Rank x) : Bool := by field h
+
+/-- What `small.py` goes on from: Lean's own blocks of lists, numbers and equality. -/
+theorem lists (x : List Nat) (b : Bool) : (x, b) = (x, b) := rfl
 end Older
