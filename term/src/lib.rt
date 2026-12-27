@@ -16,9 +16,11 @@ pub mod decl;
 pub mod expr;
 pub mod level;
 pub mod name;
+pub mod pages;
 pub mod store;
 
 pub use decl::{Decl, DeclKind};
 pub use expr::{Kind, Node};
 pub use level::LevelNode;
+pub use pages::Pages;
 pub use store::{Fault, Store};

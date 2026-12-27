@@ -11,6 +11,7 @@
 //! which of its variables each part reads. So nothing rests on a hash, and one place, sixteen
 //! bytes, is all that is read. Which of a term's copies is the first is up to the threads.
 
+use orleans_term::Pages;
 use orleans_term::expr::{ANY_VARIABLE, Node};
 use std::hint;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +50,7 @@ unsafe impl Sync for Copies {}
 /// The table's own memory. After the places that a hash can say there are `TRIES` more.
 #[derive(Drop)]
 pub struct Table {
-    words: Vec<u64>,
+    words: Pages<u64>,
     packed: Vec<u32>,
 }
 
@@ -58,7 +59,7 @@ impl Table {
     /// first copies that read variables.
     pub fn new(terms: usize) -> Table {
         if terms >= ANY_VARIABLE as usize {
-            return Table { words: Vec::new(), packed: Vec::new() };
+            return Table { words: Pages::new(), packed: Vec::new() };
         }
         let places = 1024 + terms / 8 * 7;
         // Low and high bytes are the two parts' variable masks. Drop a position
@@ -75,7 +76,7 @@ impl Table {
             };
             i += 1;
         }
-        Table { words: Vec::zeroed(2 * (places + TRIES as usize)), packed }
+        Table { words: Pages::zeros(2 * (places + TRIES as usize)), packed }
     }
 
     pub fn copies(&mut self) -> Copies {

@@ -75,8 +75,11 @@ Rattle.
   nothing until touched.
 - Rattle's library has no `mmap`, `madvise`, `pread` or prefetch, and can't
   start a process.
-- The VM's transparent huge pages are in `madvise` mode, so Orleans gets none;
-  a first touch of memory costs about 0.5 ms a megabyte there.
+- The VM's transparent huge pages are in `madvise` mode: a program gets only those it asks for,
+  which `Vec` never does and `orleans_term::Pages` does. Make large arrays with it.
+- A page of 4 KiB that is read before it is written costs the threads together about 0.2 ms at the
+  first write, because that interrupts all of them: write one word of each first (`own_u32`).
+  `perf record -e exceptions:page_fault_user` in the sidecar shows such faults as error code 7.
 
 ## Before pushing a change to a reduction rule
 

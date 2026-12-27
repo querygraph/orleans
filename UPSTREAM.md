@@ -32,9 +32,8 @@ repositories; Rattle's entries are reports.
 
 ## Rattle
 
-- **No `mmap`, `madvise` or `pread`** in `std::os::linux`. With `madvise(MADV_HUGEPAGE)` the
-  store's 260 MB of terms would not take 65,000 page faults (measured: 13 million pushes take
-  180 ms cold and 55 ms into touched memory). slean's allocator asks for huge pages.
+- **No `mmap`, `madvise` or `pread`** in `std::os::linux`. The library's own `map_pages` asks for
+  huge pages, but only for a mapping of exactly one (see "huge pages for large arrays" below).
 - **No prefetch.** Resolving a term reads its children, which may be far back in the store.
 - **`Vec::zeroed` needs `Zeroable`**, which a struct of five `u32` can't derive, so a lazily
   zeroed array of terms has to be a `Vec<u32>`.
@@ -106,3 +105,19 @@ An `asm fn` could stand in for each, but it is never inlined, so the call costs 
 
 Seen in the same work: 64-bit constants are loaded again with `movabs` at each use inside a loop,
 although registers are free; `blsr` isn't used for `x & (x - 1)`.
+
+## Rattle: huge pages for large arrays (2026-12-26)
+
+`map_pages` advises Linux to use huge pages for a mapping of exactly 2 MiB and against them for a
+size that isn't a multiple of 512 KiB. So the allocator gets them for its segments, and an array
+of a gigabyte never does: `Vec::zeroed` of 1.5 MiB or more even declines them. On Mathlib that was
+a million page faults, and a walk through the page tables for nearly every read of a term.
+
+`orleans_term::Pages` gets around it: `map_pages` of 2 MiB, then `remap_pages` to the full length
+before the first use. Linux keeps the advice when a mapping grows. Two things would make that
+unnecessary or sound:
+
+- `map_pages`, or a `Vec::zeroed_huge`, that asks for huge pages for any multiple of one.
+- A rule for `remap_pages` that says that the bytes it adds are zeros. Today they are uninitialized
+  (`remapped` in `logic/sep/src/Operations/Allocation.antt`), and Linux gives nothing but zeros for
+  an anonymous mapping. `Pages::zeros` relies on Linux there, and says so.

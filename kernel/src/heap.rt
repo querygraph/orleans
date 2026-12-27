@@ -37,7 +37,7 @@ use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BIGNAT, BVAR, BYTES, CONST, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_nat as nat;
 use orleans_term::expr::{self, Node};
-use orleans_term::{DeclKind, Store};
+use orleans_term::{DeclKind, Pages, Store};
 use std::ptr;
 
 /// `a` the head, `b` where its `c` arguments start in `args`.
@@ -137,6 +137,9 @@ const CTX_KEPT: u32 = 1 << 31;
 /// nothing, and `args` always has room for as many words more than it has: eight are read at once
 /// where fewer are a frame's or a run's.
 const STACK: usize = 1 << 18;
+
+/// Room for the values of nearly every session, so that they seldom move.
+const VALUES: usize = 3 << 16;
 /// No frame goes above this: `copy` writes eight words at once.
 const ROOF: usize = STACK - EIGHT;
 const EIGHT: usize = 8;
@@ -249,9 +252,9 @@ pub struct Heap {
     store: *const Store,
     nodes: *const Node,
     env: *const Env,
-    pub vals: Vec<Value>,
-    pub args: Vec<u32>,
-    index: Vec<u32>,
+    pub vals: Pages<Value>,
+    pub args: Pages<u32>,
+    index: Pages<u32>,
     bigs: Vec<u32>,
     /// The types of the open scopes' variables.
     scopes: Vec<u32>,
@@ -266,12 +269,12 @@ pub struct Heap {
     ctx: u32,
     /// How many frames were given a number.
     frames: u32,
-    closed: Vec<Closed>,
+    closed: Pages<Closed>,
     /// The same for the constants at the head of applications.
-    heads: Vec<Closed>,
-    near: Vec<Near>,
-    seen: Vec<Seen>,
-    wide: Vec<Wide>,
+    heads: Pages<Closed>,
+    near: Pages<Near>,
+    seen: Pages<Seen>,
+    wide: Pages<Wide>,
     /// The levels of a constant, by their list in the store and the levels in force.
     lists: Vec<Cell>,
     /// What the applications that `seen` isn't for evaluated to in the frame of a number.
@@ -410,16 +413,6 @@ struct Wide {
     v: u64,
 }
 
-fn no_wide() -> Vec<Wide> {
-    let mut v = Vec::new();
-    let mut k = 0;
-    while k < 1_usize << WIDE_BITS {
-        v.push(Wide { read: Twelve::none(), key: NO_KEY, v: 0 });
-        k += 1;
-    }
-    v
-}
-
 fn cells(bits: u32) -> Vec<Cell> {
     let mut v = Vec::new();
     let mut k = 0;
@@ -430,41 +423,11 @@ fn cells(bits: u32) -> Vec<Cell> {
     v
 }
 
-fn no_closed(bits: u32) -> Vec<Closed> {
-    let mut v = Vec::new();
-    let mut k = 0;
-    while k < 1_usize << bits {
-        v.push(Closed { key: NO_KEY, v: 0 });
-        k += 1;
-    }
-    v
-}
-
 /// The words of `args` that are there from the start.
-fn stack() -> Vec<u32> {
-    let mut words = Vec::zeroed(STACK + EIGHT);
+fn stack() -> Pages<u32> {
+    let mut words = Pages::zeros(STACK + EIGHT);
     words.truncate(STACK);
     words
-}
-
-fn no_near() -> Vec<Near> {
-    let mut v = Vec::new();
-    let mut k = 0;
-    while k < 1_usize << NEAR_BITS {
-        v.push(Near { read: Four::none(), key: NO_KEY, v: 0 });
-        k += 1;
-    }
-    v
-}
-
-fn no_seen() -> Vec<Seen> {
-    let mut v = Vec::new();
-    let mut k = 0;
-    while k < 1_usize << SEEN_BITS {
-        v.push(Seen { read: Eight::none(), key: NO_KEY, v: 0 });
-        k += 1;
-    }
-    v
 }
 
 const NOTHING: Value = Value { kind: 0, a: 0, b: 0, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 };
@@ -475,9 +438,9 @@ impl Heap {
             store: ptr::null(),
             nodes: ptr::null(),
             env: ptr::null(),
-            vals: Vec::new(),
+            vals: Pages::with_room(VALUES),
             args: stack(),
-            index: Vec::zeroed(INDEX),
+            index: Pages::zeros(INDEX),
             bigs: Vec::new(),
             sp: EIGHT,
             top: 0,
@@ -487,11 +450,11 @@ impl Heap {
             scopes: Vec::new(),
             ctx: 0,
             frames: 0,
-            closed: no_closed(CLOSED_BITS),
-            heads: no_closed(HEAD_BITS),
-            near: no_near(),
-            seen: no_seen(),
-            wide: no_wide(),
+            closed: Pages::filled(1 << CLOSED_BITS, Closed { key: NO_KEY, v: 0 }),
+            heads: Pages::filled(1 << HEAD_BITS, Closed { key: NO_KEY, v: 0 }),
+            near: Pages::filled(1 << NEAR_BITS, Near { read: Four::none(), key: NO_KEY, v: 0 }),
+            seen: Pages::filled(1 << SEEN_BITS, Seen { read: Eight::none(), key: NO_KEY, v: 0 }),
+            wide: Pages::filled(1 << WIDE_BITS, Wide { read: Twelve::none(), key: NO_KEY, v: 0 }),
             lists: cells(LIST_BITS),
             opens: cells(OPEN_BITS),
             room: 0,
@@ -525,7 +488,7 @@ impl Heap {
         if self.vals.len() > INDEX_KEPT {
             // One large declaration made it: its memory is spread over more than the caches
             // hold, and it is one of sixteen threads'.
-            self.vals = Vec::new();
+            self.vals = Pages::with_room(VALUES);
             self.vals.push(NOTHING);
             self.args = stack();
         } else {
@@ -533,7 +496,7 @@ impl Heap {
             self.args.truncate(STACK);
         }
         if self.index.len() > INDEX_KEPT {
-            self.index = Vec::zeroed(INDEX);
+            self.index = Pages::zeros(INDEX);
         } else {
             let mut k = 0;
             while k < self.index.len() {
@@ -668,7 +631,7 @@ impl Heap {
     #[inline(never)]
     fn grow(&mut self) {
         let size = self.index.len() * 2;
-        let mut index: Vec<u32> = Vec::zeroed(size);
+        let mut index: Pages<u32> = Pages::zeros(size);
         own_u32(&mut index);
         let mask = size - 1;
         let mut id = 1;
@@ -1183,6 +1146,7 @@ impl Heap {
         if self.vals[v as usize].core == 0 {
             if d as usize >= self.classes.len() {
                 self.classes = Vec::zeroed(s.decls.len());
+                own_u32(&mut self.classes);
             }
             if self.classes[d as usize] == 0 {
                 self.classes[d as usize] = self.class_of(s, d);

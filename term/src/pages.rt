@@ -1,0 +1,227 @@
+//! Large arrays of zeros, on huge pages where the host has them.
+//!
+//! Linux gives memory in pages of 4 KiB unless a program asks for others. Each costs a fault when
+//! it is first touched, and a walk through the page tables whenever the processor has forgotten
+//! where it is: for gigabytes that are read in no order, nearly always. Mathlib's terms and the
+//! table of their copies are a million such pages, and two thousand of the huge ones, of 2 MiB.
+//!
+//! Rattle's `map_pages` asks for huge pages only for a mapping of exactly one. So an array starts
+//! as that, and grows to its length before it is used: Linux keeps what a mapping asked for. If
+//! it refuses, the array is an ordinary `Vec`.
+
+use core::operations;
+use core::ptr::NonNull;
+use std::mem::{self, ManuallyDrop};
+use std::ops::{DerefSlice, DerefSliceMut};
+use std::vec::Zeroable;
+
+/// The size of a huge page, and of the one mapping that asks for it.
+const HUGE: usize = 1 << 21;
+
+/// Fewer bytes than these aren't worth a page of their own.
+const LEAST: usize = 1 << 20;
+
+/// No array is longer than these bytes.
+const MOST: usize = 1 << 46;
+
+/// An array of plain words, none of which needs to be dropped. It is read and written as a slice.
+///
+/// INVARIANT: if `mapped` isn't 0, the items are at the start of one mapping of so many huge
+/// pages, which isn't the allocator's: `items` is then never dropped, and never grows past its
+/// capacity.
+pub struct Pages<T> {
+    items: ManuallyDrop<Vec<T>>,
+    mapped: usize,
+}
+
+impl<T: Zeroable + Drop> Pages<T> {
+    /// `len` zeros.
+    pub fn zeros(len: usize) -> Pages<T> {
+        let mut pages = Pages::with_room(len);
+        if pages.mapped == 0 {
+            return Pages { items: ManuallyDrop::new(Vec::zeroed(len)), mapped: 0 };
+        }
+        // SAFETY: there is room for them, and all bytes of a mapping that nobody has written are
+        // zero, which `T` says is its zero. That holds for what `map` adds to the first page too:
+        // Linux gives an anonymous mapping that grows nothing but zeros. Rattle's rule for
+        // `remap_pages` doesn't say so (UPSTREAM.md).
+        unsafe { pages.items.set_len(len) };
+        pages
+    }
+}
+
+impl<T> Pages<T> {
+    /// An empty array, which grows as a `Vec` does.
+    pub fn new() -> Pages<T> {
+        Pages { items: ManuallyDrop::new(Vec::new()), mapped: 0 }
+    }
+
+    /// An empty array that has room for `count` items, and for as many more as its pages hold.
+    pub fn with_room(count: usize) -> Pages<T> {
+        let size = mem::size_of::<T>();
+        if size != 0 && count <= MOST / size && count * size >= LEAST {
+            let mapped = (count * size + HUGE - 1) / HUGE;
+            let start = map(mapped);
+            if start as usize != 0 {
+                // SAFETY: the mapping is so long, and nobody else has it.
+                let items = unsafe {
+                    Vec::from_parts(NonNull::new_unchecked(start as *mut T), 0, mapped * HUGE / size)
+                };
+                return Pages { items: ManuallyDrop::new(items), mapped };
+            }
+        }
+        Pages { items: ManuallyDrop::new(Vec::with_capacity(count)), mapped: 0 }
+    }
+
+    /// Says how many items there are.
+    ///
+    /// # Safety
+    ///
+    /// There has to be room for them, and all of them have to be written.
+    #[inline(always)]
+    pub unsafe fn set_len(&mut self, len: usize) {
+        unsafe { self.items.set_len(len) }
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+}
+
+impl<T: Copy + Drop> Pages<T> {
+    /// So many copies of an item.
+    pub fn filled(len: usize, item: T) -> Pages<T> {
+        let mut pages = Pages::with_room(len);
+        let mut k = 0;
+        while k < len {
+            pages.push(item);
+            k += 1;
+        }
+        pages
+    }
+
+    /// Keeps the first `len` items.
+    pub fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+
+    /// Makes room for `more` items. If there is none, they all move to where there is twice as
+    /// much.
+    #[inline]
+    pub fn reserve(&mut self, more: usize) {
+        if self.items.capacity() - self.items.len() < more {
+            self.grow(more);
+        }
+    }
+
+    #[inline(never)]
+    fn grow(&mut self, more: usize) {
+        let (len, twice) = (self.items.len(), 2 * self.items.capacity());
+        let mut pages = Pages::with_room(if len + more > twice { len + more } else { twice });
+        pages.items.extend_from_slice(&self.items);
+        *self = pages;
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: T) {
+        self.reserve(1);
+        self.items.push(item);
+    }
+
+    pub fn extend_from_slice(&mut self, items: &[T]) {
+        self.reserve(items.len());
+        self.items.extend_from_slice(items);
+    }
+}
+
+impl<T> DerefSlice for Pages<T> {
+    type Elem = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        &*self.items
+    }
+}
+
+impl<T> DerefSliceMut for Pages<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut *self.items
+    }
+}
+
+impl<T: Drop> Drop for Pages<T> {
+    fn drop(&mut self) {
+        if self.mapped != 0 {
+            // SAFETY: the mapping is this array's, and nobody has a part of it any more.
+            unsafe { operations::unmap_pages(self.items.as_mut_ptr() as *mut u8, self.mapped * HUGE) };
+        } else {
+            let items: &mut Vec<T> = &mut self.items;
+            drop(mem::replace(items, Vec::new()));
+        }
+    }
+}
+
+/// One mapping of so many huge pages, or null.
+fn map(count: usize) -> *mut u8 {
+    // SAFETY: each mapping is new or in the place of one that nobody has used, and is given back
+    // unless it is the result.
+    unsafe {
+        let first = operations::map_pages(HUGE);
+        if count == 1 || first as usize == 0 {
+            return first;
+        }
+        let whole = operations::remap_pages(first, HUGE, count * HUGE);
+        if whole as usize == 0 {
+            operations::unmap_pages(first, HUGE);
+        }
+        whole
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HUGE, LEAST, Pages};
+
+    /// Zeros of every size are zeros, keep what is written, and go where they came from.
+    #[test]
+    fn zeros_of_every_size() {
+        let mut round = 0;
+        while round < 3 {
+            for len in [0, 1, LEAST / 4 - 1, LEAST / 4, HUGE / 4, HUGE / 4 + 1, 5 * HUGE / 4 + 3] {
+                let mut words: Pages<u32> = Pages::zeros(len);
+                assert!(words.len() == len);
+                let mut k = 0;
+                while k < len {
+                    assert!(words[k] == 0);
+                    words[k] = k as u32 + 1;
+                    k += 1;
+                }
+                k = 0;
+                while k < len {
+                    assert!(words[k] == k as u32 + 1);
+                    k += 1;
+                }
+            }
+            round += 1;
+        }
+    }
+
+    /// An array that is full grows all the same.
+    #[test]
+    fn a_full_array_grows() {
+        for len in [0, 3, HUGE / 4, HUGE / 2] {
+            let mut words: Pages<u32> = Pages::zeros(len);
+            if len != 0 {
+                words[len - 1] = 7;
+            }
+            words.push(8);
+            words.push(9);
+            assert!(words.len() == len + 2 && words[len] == 8 && words[len + 1] == 9);
+            assert!(len == 0 || words[len - 1] == 7);
+            assert!(words.pop() == Some(9));
+            words.truncate(len);
+            assert!(words.len() == len);
+        }
+    }
+}

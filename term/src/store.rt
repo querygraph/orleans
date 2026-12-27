@@ -4,6 +4,7 @@ use crate::decl::{self, Decl, DeclKind};
 use crate::expr::{self, Kind, Node};
 use crate::level::{self, LevelNode};
 use crate::name::{MAX_NUMBER, Names};
+use crate::pages::Pages;
 use std::alloc::allocate_zeroed;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::vec::Zeroable;
@@ -35,7 +36,7 @@ pub struct Store {
     /// The bytes of names' strings, of string literals and of large numbers' digits.
     pub text: Vec<u8>,
     pub levels: Vec<LevelNode>,
-    pub nodes: Vec<Node>,
+    pub nodes: Pages<Node>,
     /// Lists of ids and the words that declarations add, each list after its count.
     pub lists: Vec<u32>,
     /// For each hash, where the last list of names or levels with it is, or 0 (`list`).
@@ -47,7 +48,7 @@ pub struct Store {
     /// Two tables for a kernel. For each term, a hash of its content as that kernel compares it,
     /// or 0 until a thread asks for it and makes it; and, filled once before the kernel checks,
     /// how many terms have it as an operand.
-    pub hashes: Vec<Hash>,
+    pub hashes: Pages<Hash>,
     pub shared: Vec<Parents>,
     /// The terms that are literals of 2^64 and more, once `bigs_known`: listed by the reader or
     /// found in one pass, so that each thread needn't look through every term for them.
@@ -173,13 +174,13 @@ impl Store {
             names: Names::new(),
             text: Vec::new(),
             levels,
-            nodes: Vec::new(),
+            nodes: Pages::new(),
             lists,
             list_at: Vec::new(),
             decls: Vec::new(),
             decl_of: Vec::new(),
             blocks: 0,
-            hashes: Vec::new(),
+            hashes: Pages::new(),
             shared: Vec::new(),
             bigs: Vec::new(),
             bigs_known: false,

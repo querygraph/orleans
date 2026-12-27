@@ -245,7 +245,7 @@ Take the ratios as rough.
 - The canonical shapes matter: decoding the four commonest lines without the
   general key tables took one thread from 3.0 s to 1.9 s.
 - First touch of memory is dear in this VM (13 million pushes: 180 ms cold,
-  55 ms warm) and Rattle can't ask for huge pages (`UPSTREAM.md`).
+  55 ms warm), and huge pages have to be asked for (`orleans_term::Pages`, since 2026-12-26).
 - Reading a term's children while resolving costs about 0.2 s of the 0.66 s.
 - Not kept: resolving one window while the next is decoded. It measured
   slower (resolve 1.0 s against 0.66 s), but under load, so it is unproved

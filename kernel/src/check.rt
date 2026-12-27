@@ -16,7 +16,7 @@ use crate::value::Values;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, IS_REC, K, PARTIAL, UNSAFE};
 use orleans_term::store::Parents;
-use orleans_term::{Decl, DeclKind, Store};
+use orleans_term::{Decl, DeclKind, Pages, Store};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::thread;
@@ -364,7 +364,7 @@ fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &Ato
 /// which is a walk through all of memory, it keeps everything.
 pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
     let n = store.nodes.len();
-    store.hashes = Vec::zeroed(n);
+    store.hashes = Pages::zeros(n);
     if !parents && store.bigs_known {
         return;
     }
