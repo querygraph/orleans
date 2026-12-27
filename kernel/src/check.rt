@@ -716,6 +716,9 @@ const CORE_TABLE_UNTIL: u64 = 1 << 20;
 const CASES_DIRECT: bool = true;
 /// Whether `Nat`'s arithmetic on arguments not yet literals waits for the other side's unfolding.
 const NAT_WAITS: bool = true;
+/// How many arguments are applied again to an unfolded definition for the price of a step. A definition that
+/// names itself may add one each time.
+const REAPPLIED: u64 = 16;
 /// How many comparisons of arithmetic by its arguments may be inside one another.
 const NAT_WAIT_DEPTH: u32 = 4;
 /// How many steps such arithmetic gets before it waits.
@@ -2203,7 +2206,10 @@ impl Checker {
             let mut args: Vec<u32> = Vec::new();
             let f0 = self.rev_args(s, e, &mut args);
             match self.unfold_definition_core(s, env, f0)? {
-                Some(f) => Ok(Some(self.mk_rev_app(s, f, &args)?)),
+                Some(f) => {
+                    self.spend(env, args.len() as u64 / REAPPLIED)?;
+                    Ok(Some(self.mk_rev_app(s, f, &args)?))
+                }
                 None => Ok(None),
             }
         } else {
@@ -3461,8 +3467,9 @@ impl Checker {
         let r = self.check_plain_k0(s, env, d);
         let k0_took = self.tally.since(start);
         if yes {
-            // Once another declaration has failed, K0 stops wherever it is.
-            let agreed = r.is_ok() || env.is_moot(self.limit);
+            // Once another declaration has failed, K0 stops wherever it is. Where its patience is at an end, both
+            // are asked again later.
+            let agreed = r.is_ok() || env.is_moot(self.limit) || self.spent >= self.patience;
             self.tally.accept(took, k0_took, agreed);
             if !agreed {
                 eprintln!("K2 accepted what K0 doesn't: {}", name_text(s, decl.name));

@@ -2,3 +2,4 @@
 .rat/
 .toolchain/
 .claude/worktrees/
+__pycache__/

@@ -620,8 +620,9 @@ impl Heap {
         }
     }
 
+    /// Whether this declaration has made too many values, or done more than it may beside its steps.
     pub fn is_full(&self) -> bool {
-        self.vals.len() > self.most
+        self.vals.len() > self.most || self.left < 0
     }
 
     /// How many arguments were evaluated for this declaration.
@@ -821,6 +822,8 @@ impl Heap {
     /// The value that `find_run` didn't find, at the free place `slot` of `far`.
     #[inline(never)]
     fn add_run(&mut self, slot: usize, kind: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
+        // To unfold a definition that isn't sound may add an argument each time, and each time all are kept.
+        self.left -= n as i64 >> COPIED;
         self.make_room(n);
         let b = self.args.len();
         let words = self.args.as_mut_ptr();

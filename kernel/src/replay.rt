@@ -1675,10 +1675,8 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
         }
     }
     let mut all: Vec<Found> = Vec::new();
-    // To compare the kernels K0 has to have the time for it.
-    let patience = if run.kernels == Kernels::Both { u64::MAX } else { PATIENCE };
     let k2_alone = run.kernels == Kernels::K2First && plan.short && plan.units.len() < FEW;
-    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience, k2_alone };
+    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience: PATIENCE, k2_alone };
     let mut later = go_over(store, plan, pass, run, threads, &mut all);
     if later.len() > 0 && k2_alone {
         let first = plan.units[later[0] as usize] as usize;

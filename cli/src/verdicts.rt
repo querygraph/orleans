@@ -8,13 +8,14 @@ use orleans_kernel::check::NAT_MAX_SIZE;
 use orleans_kernel::{Kernels, Outcome, Run, replay};
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 17] = [
+const CASES: [(&str, &str); 18] = [
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
+    ("bad_grows", include_str!("cases/bad_grows.ndjson")),
     ("bad_later_one", include_str!("cases/bad_later_one.ndjson")),
     ("bad_missing", include_str!("cases/bad_missing.ndjson")),
     ("bad_negative", include_str!("cases/bad_negative.ndjson")),

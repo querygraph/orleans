@@ -111,6 +111,17 @@ def bad_circle(f):
 
 
 @case
+def bad_grows(f):
+    # `grows a` is `grows a a`, that is `grows a a a`, and so on. The theorem is the larger one, so it's checked first.
+    f.definition("same", f.pi(f.A, f.A), f.fun(f.A, f.var(0)), hints=REGULAR)
+    f.definition("grows", f.pi(f.A, f.A), f.fun(f.A, f.of("grows", f.var(0), f.var(0))), hints=REGULAR)
+    x = f.a
+    for _ in range(40):
+        x = f.of("same", x)
+    f.theorem("asked", f.of("P", f.of("grows", x)), f.p)
+
+
+@case
 def bad_theorem_of_data(f):
     f.theorem("asked", f.A, f.a)
 
