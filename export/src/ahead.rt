@@ -188,7 +188,18 @@ impl Rows {
     #[inline(always)]
     fn put_app(&self, id: usize, function: u32, argument: u32, f: Node, x: Node) {
         let node = expr::app(function, argument, f, x);
-        self.put(id, node, self.copies.of_app(id as u32, &node, f, x));
+        // The row belongs to this thread until it releases the head. Store
+        // its known fields before the table probe to keep fewer live values.
+        let row = unsafe { self.at.add(id) };
+        unsafe {
+            (*row).a = function;
+            (*row).b = argument;
+            (*row).c = node.c;
+            (*row).mask = node.mask;
+        }
+        let copy = self.copies.of_app(id as u32, &node, f, x);
+        unsafe { (*row).copy = copy; }
+        self.head(id).store(node.head, Ordering::Release);
     }
 
     /// Fills in the rows of a run of applications, from `next` on: that of `first`, and those of
@@ -196,23 +207,54 @@ impl Rows {
     /// operand that isn't before its row.
     #[inline(never)]
     fn put_apps(self, next: usize, first: (u32, u32), more: &[(u32, u32)], left: &mut Vec<Left>) -> bool {
+        let mut id = next;
+        let mut first = first;
+        let mut more = more;
+        loop {
+            let count = self.ready(id, first, more);
+            if count > more.len() {
+                return true;
+            }
+            id += count;
+            let (a, b) = if count == 0 { first } else { more[count - 1] };
+            if a as usize >= id || b as usize >= id {
+                return false;
+            }
+            self.keep(id, a, b, 0);
+            left.push(Left { id: id as u32, own: Kind::App as u32 });
+            if count == more.len() {
+                return true;
+            }
+            id += 1;
+            first = more[count];
+            more = &more[count + 1..];
+        }
+    }
+
+    /// The longest prefix for which both operand rows are published.
+    #[inline(never)]
+    fn ready(self, next: usize, first: (u32, u32), more: &[(u32, u32)]) -> usize {
+        // Keep these addresses local throughout the run. No allocation or
+        // work on the deferred list is needed while both operands are ready.
+        let rows = Rows { at: self.at, copies: self.copies };
         let (mut a, mut b) = first;
         let mut k = 0;
         loop {
             let id = next + k;
             if a as usize >= id || b as usize >= id {
-                return false;
+                return k;
             }
-            let f = self.see(a);
-            let x = self.see(b);
-            if f.is_none() || x.is_none() {
-                self.keep(id, a, b, 0);
-                left.push(Left { id: id as u32, own: Kind::App as u32 });
-            } else {
-                self.put_app(id, a, b, f, x);
+            let f = rows.see(a);
+            if f.is_none() {
+                return k;
             }
+            let x = rows.see(b);
+            if x.is_none() {
+                return k;
+            }
+            rows.put_app(id, a, b, f, x);
             if k == more.len() {
-                return true;
+                return k + 1;
             }
             (a, b) = more[k];
             k += 1;
@@ -815,4 +857,31 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
     store.rows = 0;
     store.freeze();
     Some((store, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rows, Table};
+    use orleans_term::expr::{self, Kind, Node};
+
+    #[test]
+    fn deferred_applications_resume_at_the_right_row() {
+        let mut nodes: Vec<Node> = Vec::zeroed(9);
+        let mut table = Table::new(nodes.len());
+        let rows = Rows { at: nodes.as_mut_ptr(), copies: table.copies() };
+        let mut left = Vec::new();
+        let atom = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+        rows.put(0, atom, 0);
+        // Rows 2, 4 and 6 wait for 1 or its dependents. The others can proceed.
+        assert!(rows.put_apps(2, (0, 1), &[(0, 0), (2, 0), (3, 3), (4, 1)], &mut left));
+        assert!(left.len() == 3 && left[0].id == 2 && left[1].id == 4 && left[2].id == 6);
+        assert!(rows.see(2).is_none() && !rows.see(3).is_none());
+        assert!(rows.see(4).is_none() && !rows.see(5).is_none());
+        assert!(!rows.try_put(left[0]));
+        rows.put(1, atom, 1);
+        assert!(rows.try_put(left[0]) && rows.try_put(left[1]) && rows.try_put(left[2]));
+        assert!(!rows.put_apps(7, (6, 0), &[(8, 0)], &mut left));
+        assert!(!rows.see(7).is_none() && rows.see(8).is_none());
+        assert!(!rows.put_apps(8, (0, 9), &[], &mut left));
+    }
 }
