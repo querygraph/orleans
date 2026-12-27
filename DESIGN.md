@@ -890,8 +890,8 @@ shift without variables that it makes (`Heap::grown`), and before it accepts a d
 or takes more steps than are left, the declaration is K0's. *Claim:* a sum gets past the limit only from numbers near it. On Mathlib that costs nothing that
 can be measured, and K2 leaves as many declarations to K0 as before, 552.
 
-lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and so do nine new ones in `cli/src/cases` (`bad_…_too_large`). Known to be left, all of them true equations
-that Lean refuses for a number's size:
+lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and so do the ten `bad_…_too_large` in `cli/src/cases`. The build that the Arena
+has (`6957560`) accepts all ten. Known to be left, all of them true equations that Lean refuses for a number's size:
 
 - two abbreviations with a variable in them, of which Lean unfolds both before it looks at their arguments, and then has a power without variables; K2 compares the arguments;
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
@@ -922,6 +922,7 @@ The Arena's harness links the file from a cache volume, and nobody has read it b
 of 8 at a time (`6957560`, 616's result), on the VM here 7.9. Its disk seems to give about 1.6 GB a second, and its processors are 1.37 times as
 fast as ours. So the measurements here are made in a container with 8 CPUs, 16 GB and at most 1.2 GB a second from the disk: Mathlib took 12.3 s there
 with the file on the disk (`7b49b8a`, median of seven runs), and about 8 s with it in memory.
+In a later turn, with fewer huge pages to be had, `6957560` took 12.6 s and 8.9 s (three runs each).
 
 ### 18.2 What is done
 
@@ -945,7 +946,8 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 - *K2* takes in what the store has got since (`K2::extend`): new levels get their classes behind those that are there,
   and a new session begins, since the parameters of a declaration are numbered from the last name on.
 
-Mathlib then takes 10.2 s in that container (median of six), and about 320,000 of 812,805 declarations are accepted before the last chunk has come.
+Mathlib then takes 10.1 s in that container (median of six runs in the later turn), and about 350,000 of 812,805 declarations are accepted before the last chunk
+has come. With 1.85 GB a second from the disk it takes 9.6 s, not 10.2 (two runs each), and with the file in memory 8.7 s, not 8.9 (three each).
 A checked declaration costs more this way than in the plan, whose order is by namespace: if all were checked in the file's order, the whole would take
 176 G instructions, not 166.
 
@@ -954,6 +956,7 @@ What was tried and left:
 - More threads, which check while the others read: they took from the reading what they saved, at the lowest priority too.
 - Two reading threads for each of the others: 11.2 s.
 - A thread goes back to the file only when four chunks wait for it (11.1 s, with two reading threads), or the threads go back one after another (no difference).
+- A thread begins to decode only when three times as many chunks wait as there are threads before it, so that few decode at a time: 10.0 s against 10.1 (six runs each).
 - Early runs ordered by namespace within the stretch of the file that is there: 1.6% fewer instructions if all is checked so, less than 1% in practice.
 
 ### 18.3 Why the verdict is the same
@@ -985,11 +988,13 @@ What was tried and left:
 ### 18.4 Evidence
 
 - `ORLEANS_EARLY=all` offers K2 every declaration of any file, however small, and the file is read in chunks of a 2,000th of its size. That way
-  nothing changes in the Arena's 505 tests, the 114 cases with both Leans' verdicts and lojok's 3,336 files, and of 3,944 broken copies of the
-  Arena's tests none is accepted that Lean refuses.
-- `rat test`: 20 whole files, and a chain of 2,000 declarations of which one is wrong, first, in the middle or last. K2 has all the others
+  nothing changes in the Arena's 505 tests, the 114 cases with both Leans' verdicts and lojok's 3,336 files. Of 13,043 broken copies of the
+  Arena's tests, 20,328 of lojok's files and 1,384 with their declarations in another order, none is accepted that Lean refuses.
+- `rat test`: 29 whole files, and a chain of 2,000 declarations of which one is wrong, first, in the middle or last. K2 has all the others
   before the last line is read. With an early check that accepts everything, both tests fail.
 - A review of the first version (`965f395`) by a reader that hadn't written it found three faults, all in what claims 10 and 11 now say: the second try
   (`bad_slow_power` in `cli/src/cases`, accepted against Lean), the row of a copy that isn't there yet, and the write to another chunk's rows. The first
   two have tests that fail without the fix. No check that we had could see the first, because `ORLEANS_EARLY=all` gave K2 all steps. It has 20,000 now, as in use.
-- @@HEAVY@@
+  The same reader's second look, at `de1c356`, was at 17.8 and at claims 10, 11 and 13; what it found is in both.
+- Both kernels on all of Mathlib, Lean and Init (3.2): the substitution kernel accepts every declaration that K2 accepts. Lean 4.37's Mathlib is accepted by
+  4.37's rules, and ten large files are read to the same digests, in chunks of other sizes too.

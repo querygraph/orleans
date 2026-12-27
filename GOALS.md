@@ -1524,7 +1524,16 @@ waiting, as many as with the version before (23.5), though the reader no longer 
 **A file that isn't in memory, 2026-12-27** (DESIGN.md 18). The Arena links `mathlib` from a cache volume and nobody has read it before the
 run: that is what its eight threads waited for, a third of the time. In a container with 8 CPUs, 16 GB and 1.2 GB a second from the disk, which is to
 our processors about what the Arena's disk is to its own, `7b49b8a` takes 12.3 s, and with K2 at work while threads would wait for the disk it takes
-10.2 s (medians of seven and six runs, taken in turn). With 1.85 GB a second the few runs made show no gain. A file in memory is read as before.
+10.2 s (medians of seven and six runs, taken in turn). A file in memory is read as before. In the turn that decided on the build for the Arena:
+
+| `mathlib`, 8 threads, medians | `6957560`, in the Arena | `9c51276` | `de1c356`, whose threads still wait for their turn |
+| --- | --- | --- | --- |
+| 1.2 GB a second from the disk | 12.6 s (3 runs) | 10.1 s (6) | 10.5 s (5) |
+| 1.85 GB a second | 10.2 s (2) | 9.6 s (2) | |
+| in memory | 8.9 s (3) | 8.7 s (3) | |
+
+With the file in memory, and 1, 2, 4, 8, 12 and 16 threads, `9c51276` takes 49.3, 25.6, 13.8, 8.1, 6.4 and 5.5 s, one run each.
+
 For a file of 256 MB or more, `check` now writes how long each part took to stderr, which the Arena publishes.
 
 A review of it by a reader that hadn't written it found a theorem that this early check accepted and Lean refuses (true, but past a limit on numbers),
@@ -1549,6 +1558,19 @@ save 1 G at most, and that idea is dropped. By what they are made for: 28% are t
 checked applications), 41% come from unfolding (22% on the way to a normal form, 11% in comparisons, 8% in reductions at the head). Steps to a normal
 form that belong to nothing are 10%: not to store them would save 1 to 2% and lose what is found again, so that idea is dropped too.
 
+How long a value stays of use (one thread, sessions of 2^18 values): K2 looks for a value 214 M times and finds it 122 M times. Closed values (26 M) are
+found again 56 M times, 86% of that by later declarations, and half of these are more than 90,000 values old. Values with a local variable (66 M) are found
+again 66 M times: 42% of that within their own declaration, where 80% are less than 512 values old, and 58% by later ones, since K2's variables are named by
+their types. Sessions four times as long make 9% fewer values with 2.4% fewer instructions, and take 3% longer: what they save goes into the caches. Another order of
+the light records could at best do what longer sessions do, so it is worth 5 G at most, and that idea is dropped.
+
+Two more ideas end the same way. Values kept from one session to the next would save 3.2% of them at most: of what a session makes, 6.0 M closed values and
+2.9 M others of 92 M in all were in the one before. A store of their own for values with local variables, emptied after each declaration, would lose
+the 58% that later declarations find again.
+
+By function (`9c51276`, one thread, 162.5 G): the reader 29 G; K2's evaluation 70 G, 30.5 of it `eval_app` in 114 M calls; its checking and comparing 45 G; K0 10 G,
+nine of them for inductive types. No single place is left that could give 5%.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 165 G Orleans is 6th,
@@ -1570,8 +1592,8 @@ form that belong to nothing are 10%: not to store them would save 1 to 2% and lo
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
-6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast: `navier-stokes-euler` takes 14.8 s in the
-   Arena with K0 alone, and pluplu 2.3 s.
+6. **K2 for files of format 3.1**: `navier-stokes-euler` takes 14.8 s in the Arena with K0 alone, and pluplu 2.3 s. A first
+   trial takes 61.5 G instructions there, not 1,691, and `con-leche` 23.2 G, not 191. The branch `older-files` has it, and the design that Astra has to see first.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.

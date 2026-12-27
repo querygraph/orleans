@@ -38,7 +38,12 @@ repositories; Rattle's entries are reports.
 
 - **No `mmap`, `madvise` or `pread`** in `std::os::linux`. The library's own `map_pages` asks for
   huge pages, but only for a mapping of exactly one (see "huge pages for large arrays" below).
-- **No prefetch.** Resolving a term reads its children, which may be far back in the store.
+- **No prefetch that a program can write.** Resolving a term reads its children, which may be far back in the store. The backends and the
+  interpreter have the operation, and `bit_extract`, `bit_deposit`, `fence` and `shuffle_by` beside it, but no source lowers to them yet
+  (`rattle/logic/semantics/README.md`, "What no source lowers to yet"; the table of names is in `rattle/compiler/lower/src/emitter/calls.rt`).
+  An `asm fn` doesn't help: it is never inlined, and a build without proofs runs its reference body.
+- **Two sets of instructions to build for**: `x86-64-v3`, which is the default, and `x86-64-v4+vbmi2+vnni+vpopcntdq` (Ice Lake, Zen 4). A processor with
+  AVX-512 but without these three, as our Xeon W-2191B, gets the first, and can't run the second to test it.
 - **`Vec::zeroed` needs `Zeroable`**, which a struct of five `u32` can't derive, so a lazily
   zeroed array of terms has to be a `Vec<u32>`.
 
