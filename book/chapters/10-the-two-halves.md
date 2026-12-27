@@ -1,6 +1,6 @@
 # The two halves of a word
 
-On Christmas Day we reported a fault in the compiler.
+On Christmas Day we wrote down a compiler bug in our own notebook, `UPSTREAM.md`.
 
 Here is most of the program that persuaded us. The value of `n` when we ran it was one.
 
@@ -48,7 +48,7 @@ Call the base B. The biggest product is (B − 1)². Add the largest possible di
 
 Precisely the biggest unsigned 64-bit integer. Give the prover the bound on the carry at the start of an iteration. It has what it needs to show the addition fits and, on taking the top half, that the bound holds at the next iteration. The little argument works however many limbs the input has. This is what we like to get out of a loop invariant.
 
-The package `orleans_nat` does arithmetic for the checker about where Lean uses GMP. Below a certain size the multiplication has the familiar rows of partial products. For larger inputs we split the numbers and use Karatsuba's method. There is the complicated fast division, Knuth's algorithm D, and a much simpler one that takes a bit at a time. We kept the simpler algorithms. A party to a dispute over the hundredth limb of a quotient should be able to come to an opinion by another route.
+Lean can call on GMP for large integers. For the checker's natural numbers we wrote `orleans_nat`. Below a certain size the multiplication has the familiar rows of partial products. For larger inputs we split the numbers and use Karatsuba's method. There is the complicated fast division, Knuth's algorithm D, and a much simpler one that takes a bit at a time. We kept the simpler algorithms. A party to a dispute over the hundredth limb of a quotient should be able to come to an opinion by another route.
 
 You can take this package out of Orleans. It knows nothing of a proof of a proposition, of the order of declarations, of a suspicious prelude or even of the word Lean. You can get it from the Den and use it to calculate your grocery bill. It was a good first candidate for a release of our own.
 
@@ -72,7 +72,7 @@ Try the proof. The empty case returns zero. In the other case we can safely subt
 
 The entrance condition makes the right side smaller than two to the sixty-third. We have room in our 64-bit result for it. It is a comfortable sufficient bound. No claim of the sharpest possible bound is needed.
 
-There is a limit to what the language knows about the length of a slice from its type alone. And the fact that a vector with that many limbs would be a ridiculous thing to try to allocate on Morrobay is a particularly difficult lemma to put to use in another person's proof on another computer. We wrote the condition down.
+There is a limit to what the language knows about the length of a slice from its type alone. And the fact that a vector with that many limbs would be a ridiculous thing to try to allocate on our computer is a particularly difficult lemma to put to use in another person's proof on another computer. We wrote the condition down.
 
 Now try a malicious implementation. Have `bits` return zero on *every* input.
 
@@ -90,7 +90,7 @@ Give **Rattle and AnTT** the source of the package. They will generate and check
 
 The proofs of the package were a help with the first job. Their conclusion was a long way from *every proof Orleans accepts is valid*. One simple way to see the distance is to remember the error with the two branches of a recursor. We could have had a magnificent proof of every last limb of every quotient and still have picked the wrong branch.
 
-We tested arithmetic against the slow algorithms. We tested Orleans against Lean, against the Arena's required answers and against its own other kernel. We needed all of those comparisons. Even the two kernels shared the store, the reader and the compiler.
+We tested arithmetic against the slow algorithms. We tested Orleans against Lean, against the Arena's required answers and against its own other kernel. We needed all of those comparisons. The two kernels shared the store, the reader, the compiler, the arithmetic and the code for universe levels. K0 alone checked the inductive blocks. Agreement between the two could tell us very little about a mistake in any of those places.
 
 By the afternoon of December 26 we could point to eighteen public functions in the natural number package, a collection of loop invariants and a successful run of the prover. The two tests of the library passed too. A copy was on the shelf of the Den. It would be hard to ask for a more promising place to start proving the rest of the program.
 

@@ -57,6 +57,17 @@ python3 -IB book/tools/scope.py "$work/again" --orleans "$work/old/orleans"
 
 The [41-row table](../sources/closures.tsv) includes the SHA-256 of each input. The Lean column records the Orleans session's comparisons with Lean 4.38.0-rc2, using `leanchecker --from-export FILE`. The last three columns give our runs of the older program with K0, with K2 first, and of `cdbd67e` with K2 first. The command above checks the two columns belonging to `9c51276`. It does not run Lean. Expect 17 acceptances by K0 and 21 with K2 first. Find one example where a change inside the checker is invisible in those columns.
 
+## Give the same theorem twelve names
+
+With Lean 4.37.0 on your path, including its own `leanchecker`, run
+
+```sh
+work=$(mktemp -d)
+python3 -IB book/tools/lifts.py "$work/lifts" --lean
+```
+
+Without `--lean` the script only writes the files. The [original twelve exports](lifts.tar.xz) came from Opus. Each copy marked `moved` has just the four quotient records moved to the end. The two columns in [the transcript](../sources/lifts.tsv) record which names worked in both positions. Here `unknown` means Lean rejected the file with the specific diagnostic `unknown constant 'Quot.lift'`. An unrelated failure stops the script.
+
 ## Give the arithmetic to a caller
 
 The three candidates begin with `nat` from `756a4fb`. Rat packs the README. The two patches therefore include the changes to that file as well as to the code and proofs. [The record](../sources/proofs.json) has the full archive hashes, the exact questions and the times on the private shelves. Each of the two drafts of 0.1.1 had its **own** shelf. Only 0.1.0 was a public release in this experiment.

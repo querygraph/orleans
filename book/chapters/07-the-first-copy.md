@@ -75,7 +75,7 @@ Another observation went in the opposite direction. Most of the applications tha
 
 The reader had a neighborhood of its own. Very often an application came in the row immediately following the newest of its parts. If you have just visited that part, you have a fine place to look for a little information about the application. A later implementation put a word there and saved much of the space of the general table of copies.
 
-These are decisions about which memory a processor is likely to have seen lately. They change the virtues of the data structures. A bigger table could save some instructions and keep a worker away from the data it wanted longer. In one of the last experiments before our fourth entry, a smaller session cost us about four billion instructions on Mathlib and saved a quarter of a second. I wanted the quarter of a second.
+These are decisions about which memory a processor is likely to have seen lately. They change the virtues of the data structures. A bigger table could save some instructions and keep a worker away from the data it wanted longer. In one of the last experiments before our fourth entry, a smaller session cost us about four billion instructions on Mathlib and saved a quarter of a second. I had asked for elapsed time to come first. Opus chose the smaller session.
 
 ## The risk in a shorter route
 

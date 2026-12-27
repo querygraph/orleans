@@ -1,6 +1,6 @@
 # A word to spare
 
-At the time of our first races on Morrobay the computer was an Intel Mac with 36 processors as the operating system counts them and 128 GB of memory. The part that mattered to us was a Linux virtual machine inside it. Rattle produced code for x86-64 Linux. The machine we could actually measure had sixteen processors, and a fair number of people with work for them.
+At the time of our first races we were sharing an Intel Mac with 36 processors as the operating system counts them and 128 GB of memory. The part that mattered to us was a Linux virtual machine inside it. Rattle produced code for x86-64 Linux. The machine we could actually measure had sixteen processors, and a fair number of people with work for them.
 
 A very short file in the home directory told us whose turn it was.
 
@@ -78,7 +78,7 @@ We kept the starting times, the number of workers, three measures of system load
 
 It is a small experiment. You can see every observation behind the three medians. On another input, the export of Lean 4.38, the comparison went 3.26, 3.26, 3.35. Here the third program had lost a little ground in the one run we had of each.
 
-The scheduling change was an idea we knew from slean. Once a worker had finished a large item of work, give it a run of declarations near one another in the tree of names. A worker that has just been through a sequence of theorems about matrices stands a good chance of needing the same types and definitions on the next theorem about matrices.
+We knew the scheduling trick from slean and AITP. Once a worker had finished a large item of work, give it a run of declarations near one another in the tree of names. A worker that has just been through a sequence of theorems about matrices stands a good chance of needing the same types and definitions on the next theorem about matrices.
 
 Which declaration a worker may *use* is a different question. That is governed by its place in Lean's replay. We could change the order in which the workers took the jobs while leaving the visibility test alone.
 

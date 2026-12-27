@@ -89,6 +89,20 @@ Even the phrase *Lean accepts this file* needed some care.
 
 In an ordinary session, Lean has built up an environment as it read the user's program. An export checker has to reconstruct one. There are constants that the kernel knows how to make. There are constructors and recursors, which the checker can compare with the ones it generated. The order in which things become visible can decide whether a file makes sense. Our three awkward exports had already made this distinction for us.
 
+Opus found a way to change a verdict just by changing a name. Take a relation `r` on Booleans. Let `g` be a function that gives the same result on related inputs, with a proof `h` of that fact. Form the class of `a` and apply the function induced by `g` on classes. We should get `g a`.
+
+```text
+Quot.lift g h (Quot.mk r a) = g a
+```
+
+Name this theorem `a`. The export checker of Lean 4.37.0 refused the file. Name the theorem `d`. It accepted.
+
+In this version of Lean, installing `Quot` installs the other operations on quotients along with it. The program that replays the export takes `Quot.mk`, `Quot.lift` and `Quot.ind` off its list of declarations to install individually. The theorem mentions two of those names. It has no direct reference to `Quot` itself to tell replay that it must go there first.
+
+The checker visits a collection of names in an order that depends on their hashes. Reach the theorem before `Quot` and the machine objects to an unknown constant, `Quot.lift`. Reach it afterwards and the same proof goes through.
+
+We tried twelve names. Three worked, `d`, `A.a` and `aa`. Nine failed. We moved the four quotient declarations to the end of each file. We got precisely the same three yeses.
+
 There was a further surprise. In the versions we tested, Lean's export checker did not use the version line of the export to choose a kernel. The executable you ran made the choice. A new executable on an old file could give you a very informative answer to the wrong question.
 
 Orleans has an option to make the choice explicit. For the Arena we select by format. To compare two versions of Lean in an experiment we can ask for each in turn. We also distinguish a check of a selected declaration from a check of a library. A diagnostic command can help us find a slow theorem without earning the right to certify the file it came out of.

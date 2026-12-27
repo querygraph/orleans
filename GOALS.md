@@ -1579,7 +1579,10 @@ nine of them for inductive types. No single place is left that could give 5%.
 sixteen chapters and [notes on the experiments](book/chapters/17-notes-and-experiments.md).
 The Arena result in it is for `6957560` at 18:50:19 UTC, second by elapsed time
 and sixth by instructions. Proof work on two private candidates for `orleans_nat`
-is kept separate from the public release. Opus took the first manuscript for review.
+is kept separate from the public release. Opus read the complete first manuscript.
+[Review notes](book/REVIEW.md) record the corrections. The second draft adds
+the twelve names for one theorem from that review, run here with the Lean 4.37.0 release for x86-64
+macOS. Three accepted and nine refused in each order.
 The [laboratory](book/lab/README.md) rebuilds the four historical checkers and
 reconstructs 41 review files. All sixteen earlier answers and all 123 answers on
 the scope and limit files matched in a fresh x86-64 Linux guest. The three

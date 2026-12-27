@@ -6,7 +6,7 @@ Put yourself in charge of the build. Somebody has left you an excellent piece of
 
 By now you are in a position to ask a mildly embarrassing question. Which one?
 
-We had made two private candidates of the same proposed version. We can tell them apart without looking inside by taking the digest of each archive. Here and in the next few tables we print the first twelve hexadecimal digits of a digest so that you can recognize it. The programs use the whole thing.
+We had made two private candidates of the same proposed version. We can tell them apart without looking inside by taking the digest of each archive. Here we print the first twelve hexadecimal digits of a digest so that you can recognize it. The programs use the whole thing.
 
 | What was in the package | Archive |
 | --- | --- |
@@ -68,18 +68,9 @@ There are two reasonable wishes here. One is that the computer should be clever 
 
 When Rat prepares a package for distribution, it writes the manifest that belongs in that package. So the operation that ought to come immediately after packing a candidate was now clear. Unpack it somewhere clean and prove **that**.
 
-Here are some of the questions as our experimental Rat identified them. The entries in the last two columns identify inputs to a proof. We have printed a little of the answer beside the one that failed.
+One example is enough to make the point. For the published library the name of the proof question in the project began `e901369943af`. From the archive it began `4fe36ce4a516`. We could prove both. We could never use the first record to say we had done the second job.
 
-| Source | Library | With tests |
-| --- | --- | --- |
-| 0.1.0 project | `e901369943af` | `2e0f56bee223` open |
-| 0.1.0 archive | `4fe36ce4a516` | — |
-| First project | `b0773eef3a0c` | `84cce2a3e556` |
-| First archive | `8023f64d879f` | `a63552c7fee8` |
-| Second project | `6d1c18823869` | `c5dd00d45d58` |
-| Second archive | `d618633e8d6f` | `49065f3397f4` |
-
-Every other printed question got a successful proof. The dash makes no claim. In particular one mustn't get the missing entry by looking at the row above. That would defeat the purpose of the exercise.
+Across three sets of sources, each in two places, we had asked eleven questions. Why eleven? We had tried the published tests in the project and found the missing proof. We had never asked for a proof of those tests in the published archive. We left the twelfth place empty. The complete table is in the notes.
 
 ## Naming the question
 

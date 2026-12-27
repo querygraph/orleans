@@ -36,16 +36,19 @@ Our first serious evaluator was K1. Fable tried it in several positions in the p
 
 That last arrangement was essential for development. It was an expensive way to run a race.
 
-Here is one of the experiments on our Linux machine. We used the Arena's Mathlib input and sixteen checking threads. Timings in this table belong together. It would be a mistake to insert a time from the Arena among them.
+On our Linux machine we had several turns at the Arena's Mathlib input with sixteen checking threads. Two of the turns gave us a comparison with K0 alone. It is worth printing both readings of K0.
 
-| Order of work | Wall seconds | Processor seconds |
-| --- | ---: | ---: |
-| K0 | 88 | 1,133 |
-| K0, then K1 on hard cases, back to K0 if needed | 87 | 1,115 |
-| K1 first, 20,000 steps, then K0 | 116 | 1,506 |
-| K1 first, four million steps, then K0 | 238 | 3,418 |
+| Turn | Order of work | Wall seconds | Processor seconds |
+| --- | --- | ---: | ---: |
+| Morning | K0 | 92.4 | 1,170 |
+| Morning | K1 first, 20,000 steps, then K0 | 116 | 1,506 |
+| Quiet pair | K0 | 88 | 1,133 |
+| Quiet pair | K0, K1 on hard cases, back to K0 if needed | 87 | 1,115 |
+| Separate | K1 first, four million steps, then K0 | 238 | 3,418 |
 
-Giving K1 the larger allowance let it finish 11,220 more values. It then spent 1,154 seconds of processor time on just 353 that it handed back. K0 still had to check those.
+The smaller allowance let K1 finish 781,712 values in 529 seconds of processor time. What did we buy by letting it try two hundred times as many steps?
+
+K1 finished another 11,220 values. Those cost another **1,363 processor seconds**. It spent a further **1,154 seconds** on just 353 that it handed back. K0 still had to check those.
 
 There was an earlier bill as well. In the version that checked the value after K0 had checked the type, every ordinary theorem paid for a trip through two representations. An unfolded definition whose universe levels needed instantiating could bring the machinery for constructing expressions right back into the evaluator.
 
@@ -75,7 +78,9 @@ That hour of commits can give a very misleading idea of how long it took to desi
 
 What if a worker could check **both** the type and the value in the same representation? What if it could keep universe arguments beside a closure instead of making another copy of the expression? And what if, when it was asked to check a function against a function type, it could go down the two together?
 
-The last of these is particularly easy to try by hand.
+We had good teachers. We learned to check values directly and follow a function down its expected type from AITP. From slean we took the idea of comparing two functions under their binders, with a frame for each side. LeanOx and the Lean 4.38 branch of slean had shown how to keep a session alive across declarations. We wrote our own implementation of these ideas in Rattle.
+
+Following the expected type is particularly easy to try by hand.
 
 ```text
 wanted     (x : A) → B x
@@ -96,6 +101,6 @@ In an early run on Mathlib, K2 took 812,102 out of 812,805 eligible declarations
 
 In development we could force both kernels to examine every declaration. In the run recorded at the transition, K0 agreed with every K2 acceptance on Mathlib, Lean's own library and Std. The account for Mathlib came to 236 seconds of thread time for K2 and 1,310 for K0.
 
-I agreed that we would take K2's yes. The decision put the cost of finding a bad yes squarely on us. The path through K0 gives us a way to keep K2 small and to put a budget on it. It does nothing for a declaration that K2 has just mistakenly accepted.
+On December 26 we agreed to take K2's yes. The decision put the cost of finding a bad yes squarely on us. The path through K0 gives us a way to keep K2 small and to put a budget on it. It does nothing for a declaration that K2 has just mistakenly accepted.
 
 That is why we kept a way to run both. And it is why Astra, in the other checkout, was about to spend part of a precious afternoon trying to make four billion things happen without waiting for four billion things to happen.

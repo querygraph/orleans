@@ -2,7 +2,7 @@
 
 It took us two days to get within a twentieth of a second of ourselves.
 
-On December 27, 2026, the first two programs to finish checking Mathlib on the Lean Kernel Arena were PluPlu, in 8.30 seconds, and Orleans, in 8.35. We had written both. PluPlu was in C++. Orleans was in Rattle, a language so new that when we entered the competition we had to supply the picture to put in the language column.
+On December 27, 2026, PluPlu and Orleans held the two fastest times for checking Mathlib on the Lean Kernel Arena. PluPlu took 8.30 seconds. Orleans took 8.35. Both were our entries. PluPlu was in C++. Orleans was in Rattle, a language so new that when we entered the competition we had to supply the picture to put in the language column.
 
 If you had gone to the Arena looking for a program in second place you could have missed Orleans altogether. It stood sixth. You had to move the mouse over the number in the column with the little clock.
 
@@ -12,9 +12,9 @@ The number beside Orleans was **27.5 seconds**.
 
 The Arena had counted the instructions executed by the program, 165.1 billion, and divided by six billion instructions a second. That is a useful convention. If a program does half as much work tomorrow, the Arena can give it credit even on a day when it gets a slow machine. You can compare programs run days apart. A programmer with a very efficient loop on a single core has a chance.
 
-My question was the one you ask after pressing Return. How long before I can do the next thing?
+I had asked for the time on eight workers. After I press Return, how long before I can do the next thing?
 
-We wanted to use eight workers. I was quite willing to spend more memory if that would get me an answer sooner. The number I wanted was in the little window that appeared when I moved the mouse. So we took the table apart and sorted it again.
+I was willing to spend more memory to get an answer sooner. The number we needed was in the little window over the score. So we took the table apart and sorted it again.
 
 | Checker | Language | Elapsed | Billion instructions |
 | --- | --- | ---: | ---: |
@@ -24,10 +24,10 @@ We wanted to use eight workers. I was quite willing to spend more memory if that
 | lojok | Mojo | 10.6 s | 98.5 |
 | slean | Rust | 10.8 s | 325.8 |
 | BLean | Blood | 11.1 s | 467.8 |
-| LeanOx | OCaml | 21.6 s | about 1,100 |
+| LeanOx | OxCaml | 21.6 s | about 1,050 |
 | lean-meat | Rust | 55.0 s | 66.6 |
 
-These are selected rows in the order of elapsed time. We kept the table generated at 18:50:19 UTC on December 27. Of the 38 entries then on the page, 32 accepted Mathlib. Thirteen of the 32 were written in Rust. Orleans finished ahead of all thirteen. The first five in the table above are the first five in our sort.
+These are selected rows in the order of elapsed time. The Arena lists LeanOx under OCaml. We used OxCaml to build it. We kept the table generated at 18:50:19 UTC on December 27. Of the 38 entries then on the page, 32 accepted Mathlib. Thirteen of the 32 were written in Rust. Orleans finished ahead of all thirteen. The first five in the table above are the first five in our sort.
 
 Each time is **one run**. The machine that ran AITP had finished its work four days before the machine that ran Orleans. If the jobs had traded places, or even run a second time, the three at the top might have traded places too. We have no error bars narrow enough to distinguish first from second by fifty milliseconds. We do have an excellent record of why Orleans had once taken over a minute.
 
@@ -57,7 +57,7 @@ For this version of Orleans, the count was as follows.
 
 Another twelve files allowed either answer. Orleans decided ten and declined two. That explains why one account of the run says we declined two files and another says four.
 
-The valid file we left undecided was `discarded-argument-chain`. The invalid one was `169_byteArrayNotString`. Give someone working on one of these files the program in the second row of our first table and they will wait in vain for a useful answer. PluPlu and BLean answered all 502 required questions correctly.
+The valid file we left undecided was `discarded-argument-chain`. The invalid one was `169_byteArrayNotString`. We handed both back in under a second, undecided. The first took 816 milliseconds. The second took less than sixteen. PluPlu and BLean answered all 502 required questions correctly.
 
 There is a worse possibility. We once gave Orleans a file ending in a proof of `False`. It accepted. We had already written a regression test for the mistake and the test was green.
 
@@ -65,11 +65,11 @@ That discovery changed the work. Every time we made a faster way to get an answe
 
 ## Who is “we”?
 
-I am Alexy Khrabrov. I wanted implementations of Lean in several languages we were developing or using at First Pair. One reason for choosing a proof checker was the quality of the customer. Here was a program that would actually use the arrays, the compiler, the package manager and the registry we wanted to build. And there was another program, written by the people who made Lean, to which we could take a disputed question.
+I am Alexy Khrabrov. At First Pair we had entered Lean checkers in several of the languages we were developing or using. A proof checker made a very good first customer. Here was a program that would actually use the arrays, the compiler, the package manager and the registry we wanted to build. And there was another program, written by the people who made Lean, to which we could take a disputed question.
 
 For Orleans we had two conversations going at once. The Claude session began with Fable 5.2. It wrote the first reader, followed Lean's kernel through its rules and put the program on the Arena. The same session continued with Opus 5.6. The change of hands is visible in the credits of two commits, `97df144` and `f4815cd`, on the morning of December 26.
 
-I called the Codex collaborator in the other conversation Astra. Astra began by reviewing the design. For experiments it took another checkout of Orleans and called it Ordeal. In one directory a new evaluator could be changing almost by the minute. In the other we could still ask yesterday's program a new question. The two sides exchanged small files, patches and measurements. Sometimes a suggestion went straight into the program. Sometimes it sent the other side looking for a better way to do the same job.
+The other conversation was with Astra, our Codex collaborator. Astra began by reviewing the design, then ran experiments in another checkout of Orleans called Ordeal. In one directory a new evaluator could be changing almost by the minute. In the other we could still ask yesterday's program a new question. The two sides exchanged small files, patches and measurements. Sometimes a suggestion went straight into the program. Sometimes it sent the other side looking for a better way to do the same job.
 
 We will visit both directories. When it matters who suggested a change, who wrote it or who caught it going wrong, we will say so. It was remarkably easy to confuse these three things by the following morning.
 

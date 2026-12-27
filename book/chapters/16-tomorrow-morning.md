@@ -6,15 +6,15 @@ The build is green. All three tests passed. The proof of every function in the l
 
 What do you do first?
 
-I would very much like it to be possible to find out what happened to those two clients **before** anybody presses a button marked Approve.
+The time to find out what happened to those two clients is **before** anybody presses a button marked Approve.
 
 ## CI, CD, CP
 
 Continuous integration brought us the habit of putting our work together frequently, building it and running the tests on the result. Continuous delivery made a habit of keeping something we could actually ship. In *Continuous Proving* I proposed giving a third job to this machinery. Keep track of what the software claims, establish as much of it as we can, and go back and check that it remains true as the pieces change underneath us.
 
-The Orleans experience has made me quite literal about the word *continuous*. The work starts before the author has a release to name. It continues after the shelf has stopped changing. A change to the prover alone can give us a very busy morning.
+Orleans gives us a very literal reading of *continuous*. The work starts before the author has a release to name. It continues after the shelf has stopped changing. A change to the prover alone can give us a very busy morning.
 
-Here is how I would like to take that release through our shop. Some of the machinery ran in the experiments in this book. I will point out where the shop still has to be built.
+Here is a proposal for taking that release through our shop. Some of the machinery ran in the experiments in this book. We will see where the shop still has to be built.
 
 ## Before the change
 
@@ -71,7 +71,7 @@ The same arrangement gives us a way to cope with a bad prover. Index the observa
 
 ## What to count
 
-In the paper I proposed five measures. I would now put the following five questions in front of the person taking the morning shift.
+The paper proposes five measures. Here they are as questions someone could take to work on a morning shift.
 
 **What share of yesterday's promises can our customers still use?** Start with the promises they asked us to keep. Our second draft had eight new postconditions. The number of public functions changed by zero. Separately list the promises we would like to make and have never proved, such as correctness of division.
 
@@ -87,14 +87,14 @@ If we had kept only one green light for our arithmetic package we could have ans
 
 ## Two tables on the morning of the twenty-seventh
 
-In the edition of *Continuous Proving* I have beside me, PluPlu finishes Mathlib in 7.46 seconds and AITP comes second in 8.50. In the table at the beginning of this book, PluPlu finishes in 8.30 and Orleans comes second in 8.35. AITP is still there in 8.50.
+In edition `1.1.1-a09b15d9` of *Continuous Proving*, PluPlu finishes Mathlib in 7.46 seconds and AITP comes second in 8.50. In the table at the beginning of this book, PluPlu finishes in 8.30 and Orleans comes second in 8.35. AITP is still there in 8.50.
 
 Both accounts are of December 27.
 
 One reason for writing a book in the middle of a race is to keep the intermediate results. There was a time when we could only read the file. There was a splendidly fast way of saying no that we had to give up. There was a version that could prove `False` and one that could turn a one into a zero while keeping its promise. There was a day on which the executable didn't change by a single byte and one of our customers could do something new.
 
-When I asked for the fastest Lean, I had a very particular number in mind. The clock above the door as I waited for Mathlib to finish. I still want that number to come down.
+I asked for the fastest Lean we could build. When I press Return, how long until I have an answer about Mathlib?
 
-Tomorrow I want to be able to ask the other question just as quickly.
+Tomorrow there will be a second question. We ought to be able to answer it just as quickly.
 
 *What do we know about the program that just gave us our answer?*

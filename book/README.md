@@ -8,4 +8,4 @@ The dated account ends on 27 December 2026. The measured program is `6957560`. L
 
 Open the [laboratory](lab/README.md) to check the figures, replay old verdicts and prepare the three libraries. For an offline tour, run `python3 -IB book/tools/reader.py` at the root of this checkout and open `book/build/orleans-lab.html` in a browser.
 
-See [FIRSTPAIR.md](../FIRSTPAIR.md) for the First Pair build. The edition number applies to the book alone.
+The [review record](REVIEW.md) lists the corrections after Opus read the first manuscript. See [FIRSTPAIR.md](../FIRSTPAIR.md) for the First Pair build. The edition number applies to the book alone.

@@ -26,7 +26,7 @@ We wanted at least the date of admission and the date of the latest check since 
 
 A good way to try a change to a public service is to find out whether it can do a day's work on a private copy. You can let the day go wrong in ways a customer of the public service wouldn't appreciate.
 
-On our copy we asked the Den to reprove just `orleans_nat` 0.1.0. At 12:00:14 UTC we had an answer. The address of the question was `4fe36ce4a516`, the same one we had got on unpacking the published archive ourselves. Twenty-seven checked and three waiting had become twenty-eight checked and two waiting.
+On our copy we asked the Den to reprove just `orleans_nat` 0.1.0. At 12:00:14 UTC we had an answer. The address began `4fe36ce4a516`. We had seen it before. It belonged to the proof we made after unpacking the published archive ourselves. Twenty-seven checked and three waiting had become twenty-eight checked and two waiting.
 
 Do that operation again with the same piece of paper.
 
@@ -38,11 +38,11 @@ That too was right. The row had a beginning, an end, and a count of two. The ser
 
 Then we started again from the original shelf with the other draft. This is how the three experiments came out. All times in the table are UTC on December 27, on our copies.
 
-| Archive | Checked | Again | Library question |
-| --- | --- | --- | --- |
-| `d5af18c0a1be` | 12:00:14 | — | `4fe36ce4a516` |
-| `719dfb93192d` | 13:02:03 | 13:02:26 | `8023f64d879f` |
-| `68c2d7fea893` | 14:23:58 | 14:24:24 | `d618633e8d6f` |
+| Library | First recheck | Second recheck |
+| --- | ---: | ---: |
+| Published 0.1.0 | 12:00:14 | — |
+| First draft, length | 13:02:03 | 13:02:26 |
+| Second draft, digits | 14:23:58 | 14:24:24 |
 
 No one looking up our work on the public Den should expect to find those times there.
 
@@ -76,7 +76,7 @@ Before putting a new record in place, check that nobody else has updated the his
 
 A small regression test of the reporting code began with a failed proof. The next attempt ran out of time. A badge turned green.
 
-I would like to know the most recent attempt. I would also like to know the last time somebody arrived at an answer.
+Give the customer two dates here too. When did somebody last try? When did somebody last arrive at an answer?
 
 | Event | Latest attempt | Last definite answer |
 | --- | --- | --- |

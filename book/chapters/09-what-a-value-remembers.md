@@ -4,7 +4,7 @@ How big is two to the power 33,554,432?
 
 If the question is how much room to allow for the answer, there is no need to do the exponentiation. In binary the number is a one followed by that many zeros. Four mebibytes and one more byte will do for the bits.
 
-Lean, asked much the same question, allowed 256 mebibytes and refused the job.
+Lean, asked much the same question, reckoned it would need 256 mebibytes and refused the job.
 
 The kernel was protecting itself before starting a computation. In the 64-bit implementation we were following, even the base 2 occupied a whole word, eight bytes. A safe upper bound on the size of a power was the charge for the base times the exponent. For this number that gave 268,435,456 bytes. The default allowance was 134,217,728. The kernel actually did the test by division, so that computing the estimate couldn't itself overflow.
 
@@ -30,6 +30,8 @@ Fix the order in the comparison routine and you have done a good day's work. Now
 
 ## Doing nothing slowly
 
+K2 could have a second try. If the first attempt used up its allowance of steps, the next could unfold a definition before it looked at the arguments. Suppose the definition threw away an argument containing a power too large for Lean. Could we make K2 spend its first allowance, then watch the dangerous calculation disappear on the second try?
+
 Take a function `k` that returns zero whatever argument you give it. Suppose someone has a proof of a property of
 
 ```text
@@ -46,7 +48,7 @@ Unfold `k`. Both say exactly the same thing about zero.
 
 A checker that tries to evaluate an argument can have quite another experience. Here both exponents are already too big for the count argument to the power operation. And `slow` has a peculiarity that we arranged with some care. It can be made to take longer than the checker's patience.
 
-We built it out of sixteen recursions on natural numbers, each over forty thousand steps. The 640,000 here counts steps in the example. It would be quite a coincidence if one such step cost exactly one unit of K2's budget. We wanted to reach a point at which K2 would abandon its first attempt and try unfolding in another order. The second attempt could get rid of `k` before ever meeting the offending number.
+We built it out of sixteen recursions on natural numbers, each over forty thousand steps. The 640,000 here counts steps in the example. It would be quite a coincidence if one such step cost exactly one unit of K2's budget. We needed just enough work in `slow` to send K2 back to the beginning. This time it could get rid of `k` before ever meeting the offending number.
 
 The build on the Arena accepted this example. Lean refused it.
 
@@ -119,9 +121,11 @@ That is a remarkably uncomfortable place to stop a review. You have just made an
 
 Astra tried keeping a requested type only when it had no free local variable. Opus put the restriction in both places that could save such a type and wrote a test that inspected the records left over from checking a declaration. The test failed on the old program. In `cdbd67e` it passed.
 
-We asked all 41 questions again. The answers were exactly the same. K0 agreed with Lean on all 41. With K2 going first we still took the four proofs about large powers. The repair had changed what we could find in the checker's memory after it gave us an answer. To see it work we needed the test that looked there.
+We asked all 41 questions again. The answers were exactly the same. K0 had agreed with Lean on all 41. With K2 going first we still took the four proofs about large powers. The repair had changed what we could find in the checker's memory after it gave us an answer. To see it work we needed the test that looked there.
 
 On one worker Mathlib went from 162.53 to 163.64 billion instructions. A little under seven tenths of one percent. We were willing to pay. Later that afternoon Opus opened [Arena pull request 627](https://github.com/leanprover/lean-kernel-arena/pull/627) with that build. The 8.35 seconds belong to the entry built at `6957560`.
+
+The revised claim in the design is simple to state. Every local variable mentioned by a stored type must occur in the value it belongs to. Refusing to save any requested type with a free local variable is a conservative way of enforcing that rule at these two assignments.
 
 There are limits to what even this excellent test says. It checks the highest variable mentioned. Two sets of variables can have the same highest member and differ in every other one. And an equality saved **between** two values has more to account for than the type saved beside one of them. If we follow a chain of equalities through a value with a variable from a scope long gone, we still owe an argument that the chain is legitimate.
 

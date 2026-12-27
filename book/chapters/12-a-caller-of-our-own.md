@@ -64,7 +64,7 @@ pub fn after_padding(x: u64) -> Option<u64>
 
 It looks like an especially pointless piece of work. Append a zero. Take off the zero.
 
-One reason I like it is that you can do the entire proof in your head. And you find out exactly what it would cost our customer to lose a line of the contract.
+You can do the entire proof in your head. Along the way you find out exactly what it would cost our customer to lose a line of the contract.
 
 ## Where did the third digit go?
 

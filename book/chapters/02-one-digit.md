@@ -124,7 +124,7 @@ Take one of our early reads of the smaller file. It occupied 1.07 seconds. Sixte
 
 Decoding can tell you that an application mentions expressions 6 and 4. Resolution has to make sure they exist and gather what the new row needs to know about them. A child may mention a variable. The parent must say so too. We wanted the rest of the checker to have this information immediately.
 
-Imagine a miraculous decoder that does its part in no time at all. If everything else stays as it is, we get from 1.07 seconds to 0.89. On a good run slean was through the whole job in 0.55 seconds. We were timing on a busy machine and the ranges overlapped on worse runs. The arithmetic was still good enough to help us choose where to work.
+Imagine a miraculous decoder that does its part in no time at all. If everything else stays as it is, we get from 1.07 seconds to 0.89. On a good run `slean-kcheck --read-only` finished the same read in 0.55 seconds. We were timing on a busy machine and the ranges overlapped on worse runs. The arithmetic was still good enough to help us choose where to work.
 
 We kept the simple resolver. We would need it when a line came along that the fast reader could not place. We also began asking a more interesting question. Could a worker do most of the resolution itself, far from the point where the readers had to take turns?
 

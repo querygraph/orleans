@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assemble
 import count_export
 import history
+import lifts
 import make_pair
 import scope
 import vox
@@ -165,7 +166,7 @@ def proofs(doc):
                 if fail:
                     require(q["open"] == "divmod_slow-q2-requires", "open obligation")
                 row += f" `{h[:12]}`" + (" open |" if fail else " |")
-            require(row in chapter(13), row)
+            require(row in chapter(17), row)
             if "runtime" in results:
                 require(results["runtime"] == ["passed"] * (3 if name == "digits" else 2), "tests")
         expected = trial["extracted"]["library"]["inputs_sha256"]
@@ -177,7 +178,8 @@ def proofs(doc):
         row_times = [t.strftime("%H:%M:%S") for t in times]
         if len(times) == 1:
             row_times.append("—")
-        row = f"| `{archive[:12]}` | {' | '.join(row_times)} | `{expected[:12]}` |"
+        title = {"original": "Published 0.1.0", "length": "First draft, length", "digits": "Second draft, digits"}
+        row = f"| {title[name]} | {' | '.join(row_times)} |"
         require(row in chapter(14), row)
     require(len(archives) == 3 and len(questions) == 11 and len(tools) == 1, "distinct proof inputs")
 
@@ -200,6 +202,12 @@ def main():
     expect_failure(census, changed)
     census(counts)
     print("Mathlib  •  38 entries, 32 finishers, second by elapsed time, sixth by instructions")
+    checks = tsv("lifts.tsv")
+    require(len(checks) == 12, "names")
+    for (name, _, _), row in zip(lifts.cases(), checks, strict=True):
+        expect = "accept" if name in lifts.ACCEPTED else "unknown"
+        require(row["name"] == name and row["as_exported"] == row["quotient_last"] == expect, "quotients")
+    print("Quotient •  12 names in 2 orders, the same 3 accepted each time")
     medians(tsv("ordeal.tsv"))
     pair()
     require(sum(row[0] == "accept" for _, _, row in scope.exhibits()) == 17, "scope cases")

@@ -18,7 +18,7 @@ Put the three fast entries beside each other. Charge each for eight processors f
 | `6dd2fb5` | 11.42 | 91.36 | 67.8 | 23.56 |
 | `6957560` | 8.35 | 66.80 | 45.7 | 21.10 |
 
-We can now account for the peculiar result of throwing away 334 billion instructions and taking longer. **We hadn't saved any processor time.** We were getting about 8.6 billion instructions done per processor-second in the first of these runs and 3.5 in the second. And we had left a little more of the machine unused.
+Here at last are the two middle rows we left unexplained in chapter 1. From `9c418c8` to `6dd2fb5` we threw away 334 billion instructions and took longer. **We hadn't saved any processor time.** We were getting about 8.6 billion instructions done per processor-second in the first of these runs and 3.5 in the second. And we had left a little more of the machine unused.
 
 One way to keep a processor busy is to ask it over and over whether another one has finished. That can give you a splendid number of instructions per second. A thread waiting for a load from memory, meanwhile, may be charged for its entire time on the processor and retire few instructions. A thread put to sleep waiting for a file disappears from that account. We couldn't tell from the arithmetic alone how long any of these things had lasted.
 
@@ -40,7 +40,7 @@ In this run 143 places in the program accounted for nine calls in ten. The compi
 
 In four runs of each build in turn, on eight workers at home, we went from 8.60 to 8.33 seconds. That was a useful gain. It has acquired a quite undeserved precision by its proximity to the 8.35 on the Arena. The two numbers came from different machines. The local comparison is the evidence for using the profile.
 
-By this time we had thrown away quite a few other promising ways of using the machine. Looking ahead and bringing in a row before we came to use it cost five billion instructions and saved no time. We tried making space in the cache by looking a shorter distance for a value near its newest part. Three figures for one of those comparisons were 8.24, 8.27 and 8.40 seconds. Two runs of a *single build* could differ by four tenths. We left it alone.
+By this time we had thrown away quite a few other promising ways of using the machine. Looking ahead and bringing in a row before we came to use it cost five billion instructions and saved no time. We tried making space in the cache by looking a shorter distance for a value near its newest part. Against a starting time of 8.28 seconds, the figures in the notebook were 8.24, 8.27 and 8.40. Two runs of a *single build* could differ by four tenths. We left it alone.
 
 There was a less glamorous way to improve a measurement. On the shared machine we took turns. At the start of a timed turn you tried to make a directory called `.bench-turn`. Whoever succeeded put a little file inside saying who had the machine, at what time, and for how many minutes. When a turn was scarce you took yesterday's executable along too. You might have only a quarter of an hour to find out whether today's was any better.
 
