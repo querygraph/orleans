@@ -112,7 +112,7 @@ const ROOM: u32 = 256;
 /// `far` starts, and starts again, at this many places.
 const FAR: usize = 1 << 12;
 /// Two-power of how many values are copied for the price of an argument evaluated.
-const COPIED: u32 = 1;
+const COPIED: u32 = 2;
 /// The arrays of a session that grew them past so many values are given back: one large
 /// declaration made them, and one of sixteen threads'.
 const KEPT: usize = 1 << 19;
