@@ -1432,6 +1432,17 @@ prerequisite is scheduled. The default checker and K0 agreed with Lean 4.38.0-rc
 on one and eight workers in all 120 checks for each of `756a4fb`, `21b6218`, `c1db6e8` and the
 profiled `7d97cd4`.
 
+**Accounting for each verdict, 2026-12-27.** The old check against both Leans
+could lose a row and still pass. The Arena check could pass a timeout, a new
+decline or an empty table. [Tests with synthetic answers](tools/test_verdicts.py)
+reproduced these failures. Both checks now stop on missing answers. Only the
+four Arena cases marked unknown may be declined. A fresh reference file is
+written only after both Leans have answered. On the universe level change
+(`fe7800155d57`), all 114 cases agreed with both Leans. The Arena run with
+eight workers on 505 cases had four known declines, no wrong answers and
+four files that took at least five seconds. The 15 generated replay cases gave
+the same verdicts as Lean in all 120 checks.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is
