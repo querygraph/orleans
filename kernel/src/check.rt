@@ -110,6 +110,18 @@ pub struct Env {
     /// declaration, `n` and the declaration.
     pub rec_of: Vec<u32>,
     pub aux: Vec<u32>,
+    /// The least place whose declaration is known to fail, or a number past every place. It
+    /// decides, so nobody asks any more about the declarations after it; and those may name one
+    /// that isn't sound, where unfolding need not end.
+    pub failed: AtomicUsize,
+}
+
+impl Env {
+    /// Whether nobody asks any more about the declaration at this place.
+    #[inline(always)]
+    pub fn is_moot(&self, place: u32) -> bool {
+        self.failed.load(Ordering::Relaxed) < place as usize
+    }
 }
 
 pub const NEVER: u32 = 0xffff_ffff;
@@ -720,6 +732,9 @@ pub struct Checker {
     /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
+    /// How many definitions K0 unfolded for this declaration, and how many it may.
+    pub unfoldings: u64,
+    pub patience: u64,
 }
 
 fn two_memos() -> Vec<Memo> {
@@ -850,6 +865,8 @@ impl Checker {
             v438: false,
             nat_max: NAT_MAX_SIZE,
             missing: false,
+            unfoldings: 0,
+            patience: u64::MAX,
         })
     }
 
@@ -2198,6 +2215,10 @@ impl Checker {
             return Ok(None);
         }
         let Some(d) = self.is_delta(s, env, e) else { return Ok(None) };
+        if self.unfoldings >= self.patience || env.is_moot(self.limit) {
+            return Err(Stop::Later);
+        }
+        self.unfoldings += 1;
         if self.terms.levels_of(s, t.b).len() > 0 {
             if let Some(r) = self.map_find(s, UNFOLD, e)? {
                 return Ok(Some(r));
@@ -2399,7 +2420,7 @@ impl Checker {
                 self.map_add(s, WHNF, e, v);
                 return Ok(v);
             }
-            if CASES_DIRECT {
+            if CASES_DIRECT && !env.is_moot(self.limit) {
                 if let Some(next) = self.cases_direct(s, env, t1)? {
                     t = next;
                     continue;

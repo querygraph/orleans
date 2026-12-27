@@ -1450,10 +1450,10 @@ impl K2 {
         let hv = if applied { self.heap.look(h) } else { val };
         let run = if applied { Run { at: val.b, n: val.c } } else { Run { at: 0, n: 0 } };
         if hv.tag() == T_PROJ {
+            self.step(depth)?;
             if val.unfold != 0 {
                 return Ok(val.unfold);
             }
-            self.step(depth)?;
             let inner = self.unfold(s, env, hv.c, depth + 1)?;
             let mut r = NO;
             if inner != NO {
@@ -1470,6 +1470,9 @@ impl K2 {
         }
         if applied {
             if val.unfold != 0 && !self.eager {
+                // A step too: a definition that isn't sound, which another thread is about to
+                // reject, may unfold to itself.
+                self.step(depth)?;
                 return Ok(val.unfold);
             }
             let op = hv.core >> OP_SHIFT;
