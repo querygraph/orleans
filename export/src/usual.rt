@@ -40,6 +40,12 @@ unsafe fn two(p: *const u8) -> u16 {
     (p as *const u16).read_unaligned()
 }
 
+#[inline(always)]
+unsafe fn four(p: *const u8) -> u32 {
+    (p as *const u32).read_unaligned()
+}
+
+
 /// The number whose eight digits are the bytes of `x`, the first the lowest.
 #[inline(always)]
 fn eight_digits(x: u64) -> u64 {
@@ -85,12 +91,12 @@ unsafe fn thirty_two(p: *const u8) -> Simd<u8, 32> {
     (p as *const Simd<u8, 32>).read_unaligned()
 }
 
-/// For each of the 32 bytes from `p` on whether it is a digit, the first the lowest bit.
+/// For each of the 32 bytes from `p` on whether it is no digit, the first the lowest bit.
 #[inline(always)]
-unsafe fn digits_among(p: *const u8) -> u64 {
+unsafe fn others_among(p: *const u8) -> u64 {
     // The digits and 80 are the ten lowest of the signed bytes.
     let moved = (thirty_two(p) + Simd::splat(80)).cast_signed();
-    moved.simd_lt(Simd::splat(-118)).to_bitmask()
+    moved.simd_gt(Simd::splat(-119)).to_bitmask()
 }
 
 /// 1 for a count of digits that a number has here, from one to nine.
@@ -144,15 +150,14 @@ unsafe fn both(x: *const u8, m: usize, y: *const u8, n: usize) -> u64 {
 /// they end. The sixteen bytes before the second byte are the text's too.
 #[inline(always)]
 unsafe fn operands(p: *const u8) -> Option<(u64, *const u8)> {
-    // After the 32 bytes there is none.
-    let others = !digits_among(p);
+    let others = others_among(p);
     let m = others.trailing_zeros() as usize;
     let n = (others >> m >> 6).trailing_zeros() as usize;
     if COUNTS.get_unchecked(m) & COUNTS.get_unchecked(n) == 0 {
         return None;
     }
     let x = p.add(m);
-    if word(x) << 16 != eight(b"\0\0,\"fn\":") {
+    if four(x) != u32::from_le_bytes(*b",\"fn") || four(x.add(2)) != u32::from_le_bytes(*b"fn\":") {
         return None;
     }
     let y = x.add(6 + n);
@@ -166,24 +171,24 @@ pub struct Between {
     text: [u8; 32],
     /// 1 at the last digit.
     one: [u8; 32],
+    /// What makes a digit again of a last one that is 10, and adds 1 to the digit before it.
+    roll: [u8; 32],
     /// The row that ends so.
     id: u64,
     /// How many bytes of `text` count: 23 and the digits of `id`.
     len: usize,
-    /// The bits of the bytes after these, and of those after the line's newline.
-    past: u64,
-    next: u64,
+    /// The bits of these bytes, and of those up to the line's newline.
+    whole: u64,
+    line: u64,
 }
 
-/// All bits: the texts are the same.
-const SAME: u64 = u64::MAX;
 /// The bytes of `text` before the digits, and after them.
 const BEFORE: &[u8; 7] = b"},\"ie\":";
 const AFTER: &[u8; 16] = b"}\n{\"app\":{\"arg\":";
 
 impl Between {
     /// One that no line has: a digit doesn't follow a number.
-    pub const NONE: Between = Between { text: [b'0'; 32], one: [0; 32], id: 0, len: 32, past: 0, next: 0 };
+    pub const NONE: Between = Between { text: [b'0'; 32], one: [0; 32], roll: [0; 32], id: 0, len: 32, whole: 0xffff_ffff, line: 0xffff_ffff };
 
     /// For the row `id`, if that has nine digits at most.
     #[inline(never)]
@@ -198,7 +203,7 @@ impl Between {
             return Between { id, ..Between::NONE };
         }
         let len = 23 + count;
-        let mut b = Between { text: [0; 32], one: [0; 32], id, len, past: SAME << len, next: SAME << (len - 14) };
+        let mut b = Between { text: [0; 32], one: [0; 32], roll: [0; 32], id, len, whole: (1 << len) - 1, line: (1 << (len - 14)) - 1 };
         let mut k = 0;
         while k < 7 {
             b.text[k] = BEFORE[k];
@@ -216,6 +221,8 @@ impl Between {
             k += 1;
         }
         b.one[6 + count] = 1;
+        b.roll[6 + count] = 0u8.wrapping_sub(10);
+        b.roll[5 + count] = 1;
         b
     }
 
@@ -263,11 +270,10 @@ impl Between {
         unsafe { (self.text.as_mut_ptr() as *mut Simd<u8, 32>).write_unaligned(text) }
     }
 
-    /// A bit for each byte from `p` on that is `text`'s, the first the lowest, and those of the
-    /// bytes after the text.
+    /// A bit for each byte from `p` on that isn't `text`'s, the first the lowest.
     #[inline(always)]
-    unsafe fn at(&self, p: *const u8, text: Simd<u8, 32>) -> u64 {
-        self.past | thirty_two(p).simd_eq(text).to_bitmask()
+    unsafe fn wrong(&self, p: *const u8, text: Simd<u8, 32>) -> u64 {
+        !thirty_two(p).simd_eq(text).to_bitmask() & self.whole
     }
 }
 
@@ -282,32 +288,44 @@ unsafe fn rows(p: &mut *const u8, last: *const u8, to: *mut u64, coming: &mut Be
     let mut at = *p;
     let mut text = coming.text();
     let mut one = thirty_two(coming.one.as_ptr());
+    let mut roll = thirty_two(coming.roll.as_ptr());
+    // Where the pair of the next row goes whose last digit is 0. A row past it was read with
+    // something else than a digit there.
+    let mut ten = to.wrapping_add((b'0' + 10 - coming.text[coming.len - 17]) as usize);
     loop {
         let Some((pair, end)) = operands(at) else { break };
-        let mut same = coming.at(end, text);
-        if same != SAME {
-            if same | coming.next != SAME {
-                // A digit went past 9, or the row isn't right.
-                coming.set_text(text);
-                if coming.text[coming.len - 17] <= b'9' {
+        let mut wrong = coming.wrong(end, text);
+        if wrong != 0 {
+            if wrong & coming.line != 0 {
+                // The last digit went past 9, or the row isn't right.
+                let rolled = text + roll;
+                wrong = coming.wrong(end, rolled);
+                if to != ten {
                     break;
                 }
-                let id = coming.id;
-                coming.id += to.offset_from(first) as u64;
-                coming.carry();
-                coming.id = id;
-                text = coming.text();
-                one = thirty_two(coming.one.as_ptr());
-                same = coming.at(end, text);
-                if same | coming.next != SAME {
-                    break;
+                ten = ten.wrapping_add(10);
+                if wrong & coming.line == 0 && *end.add(coming.len - 18) <= b'9' {
+                    text = rolled;
+                } else {
+                    coming.set_text(text);
+                    let id = coming.id;
+                    coming.id += to.offset_from(first) as u64;
+                    coming.carry();
+                    coming.id = id;
+                    text = coming.text();
+                    one = thirty_two(coming.one.as_ptr());
+                    roll = thirty_two(coming.roll.as_ptr());
+                    wrong = coming.wrong(end, text);
+                    if wrong & coming.line != 0 {
+                        break;
+                    }
                 }
             }
             to.write_unaligned(pair);
             to = to.add(1);
             text = text + one;
             at = end.add(coming.len);
-            if same != SAME || at > last {
+            if wrong != 0 || at > last {
                 break;
             }
             continue;
@@ -320,10 +338,36 @@ unsafe fn rows(p: &mut *const u8, last: *const u8, to: *mut u64, coming: &mut Be
             break;
         }
     }
-    let count = to.offset_from(first) as usize;
+    if to > ten {
+        *coming = Between::of(coming.id);
+        return rows_one_by_one(p, last, first, coming);
+    }
     coming.set_text(text);
+    let count = to.offset_from(first) as usize;
     coming.id += count as u64;
     *p = at;
+    count
+}
+
+/// What `rows` does, for lines that have something else than a digit after a 9: that is the text
+/// `rows` goes on with until it rolls over, so here no row's text is made from another's.
+#[inline(never)]
+unsafe fn rows_one_by_one(p: &mut *const u8, last: *const u8, to: *mut u64, coming: &mut Between) -> usize {
+    let mut count = 0;
+    loop {
+        let Some((pair, end)) = operands(*p) else { break };
+        let wrong = coming.wrong(end, coming.text());
+        if wrong & coming.line != 0 {
+            break;
+        }
+        to.add(count).write_unaligned(pair);
+        count += 1;
+        *p = end.add(coming.len);
+        *coming = Between::of(coming.id + 1);
+        if wrong != 0 || *p > last {
+            break;
+        }
+    }
     count
 }
 
@@ -434,7 +478,7 @@ unsafe fn binder(p: *const u8) -> Option<Binder> {
     }
     // Three numbers of nine digits and the sixteen bytes between them are in these 64.
     let p = p.add(8);
-    let others = !(digits_among(p) | digits_among(p.add(32)) << 32);
+    let others = others_among(p) | others_among(p.add(32)) << 32;
     let k = others.trailing_zeros();
     let others = others.wrapping_shr(k + 8);
     let m = others.trailing_zeros();
@@ -455,7 +499,7 @@ unsafe fn binder(p: *const u8) -> Option<Binder> {
 /// The number at `p`, if it has nine digits at most.
 #[inline(always)]
 unsafe fn number(p: *const u8) -> Option<Number> {
-    let count = (!digits_among(p)).trailing_zeros() as usize;
+    let count = others_among(p).trailing_zeros() as usize;
     if *COUNTS.get_unchecked(count) == 0 {
         return None;
     }
@@ -530,7 +574,7 @@ pub fn function(scan: &mut Scan, batch: &mut Batch) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{digits, function, function_type, operands, Between};
+    use super::{digits, function, function_type, operands, rows, Between};
     use crate::record::{Batch, Tag};
     use crate::scan::Scan;
 
@@ -563,6 +607,78 @@ mod tests {
                     b.go_to(id);
                     assert!(is_right(&b, id), "{} by {}", id, step);
                 }
+            }
+        }
+    }
+
+    /// The rows that `rows` reads from lines with these texts for ids, if the first should be `from`.
+    fn read(from: u64, ids: &[String]) -> (usize, u64, bool) {
+        let mut text = String::from("{\"bvar\":0,\"ie\":0}\n");
+        let start = text.len() + 14;
+        for id in ids {
+            text = format!("{}{{\"app\":{{\"arg\":3,\"fn\":21}},\"ie\":{}}}\n", text, id);
+        }
+        let text = format!("{}{:300}", text, "");
+        let mut pairs: Vec<u64> = Vec::zeroed(ids.len() + 1);
+        let mut coming = Between::of(from);
+        let mut p = unsafe { text.as_ptr().add(start) };
+        let last = unsafe { text.as_ptr().add(text.len() - 200) };
+        let count = unsafe { rows(&mut p, last, pairs.as_mut_ptr(), &mut coming) };
+        // A last digit past 9 is seen to when the text is wanted.
+        let id = coming.id;
+        coming.go_to(id);
+        (count, id, is_right(&coming, id))
+    }
+
+    #[test]
+    fn rows_go_on_past_every_digit() {
+        for from in [1u64, 8, 95, 990, 9_985, 99_990, 999_980, 9_999_970, 99_999_960, 199_999_950, 123_456_789, 999_999_990] {
+            let mut ids = Vec::new();
+            let mut k = 0;
+            while k < 150 && from + k <= 999_999_999 {
+                ids.push(format!("{}", from + k));
+                k += 1;
+            }
+            let (count, id, right) = read(from, &ids);
+            assert!(count as u64 == k && id == from + k, "{}: {} rows", from, count);
+            assert!(right || id == 1_000_000_000, "{}", from);
+        }
+    }
+
+    #[test]
+    fn rows_end_before_one_that_is_not_right() {
+        // The text of each second row, where the first is right, and is all that should be taken.
+        for (from, second) in [(14u64, "2+"), (14, "14"), (14, "16"), (14, "25"), (14, "015"), (14, "15.0"), (19, "1:"), (19, "2"), (19, "2 "), (19, "10"), (99, ":0"), (99, "00"),
+                               (99, "9:"), (9, ":"), (9, "0"), (9, ";0"), (89, "8:"), (89, "80"), (989, "98:"), (999, "9:0"), (999, "99:"), (999, "000"), (28, "2/"), (29, "2:"), (39, "3:")] {
+            let (count, id, right) = read(from, &[format!("{}", from), String::from(second), format!("{}", from + 2)]);
+            assert!(count == 1 && id == from + 1 && right, "{} {}: {} rows", from, second, count);
+        }
+    }
+
+    #[test]
+    fn what_comes_after_a_nine_is_never_a_digit() {
+        // Each last digit is one more than the one before it, also past 9, and then right again.
+        for from in [15u64, 19, 95, 1_009, 99_999] {
+            for wrong in [1u64, 2, 9, 10, 11, 60] {
+                let mut ids = Vec::new();
+                let nine = from / 10 * 10 + 9;
+                let mut k = from;
+                while k <= nine {
+                    ids.push(format!("{}", k));
+                    k += 1;
+                }
+                let mut byte = b':';
+                while k <= nine + wrong {
+                    ids.push(format!("{}{}", nine / 10, byte as char));
+                    byte += 1;
+                    k += 1;
+                }
+                while k < nine + 90 {
+                    ids.push(format!("{}", k));
+                    k += 1;
+                }
+                let (count, id, right) = read(from, &ids);
+                assert!(count as u64 == nine + 1 - from && id == nine + 1 && right, "{} {}: {} rows", from, wrong, count);
             }
         }
     }
