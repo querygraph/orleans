@@ -12,11 +12,13 @@ Rattle.
 
 ## Where things are
 
-- A rat workspace: `term/` (`orleans_term`, the frozen store), `nat/` (`orleans_nat`, big
-  numbers; proved: keep `rat prove -p orleans_nat` passing), `export/`
-  (`orleans_export`, the lean4export reader; `usual.rt` for the lines that nearly all of a file
-  is, `copies.rt` for first copies), `kernel/` (`orleans_kernel`: K0 in `check.rt`, K2 in `k2.rt`
-  and `heap.rt`, the plan in `replay.rt`) and `cli/` (`orleans`, the program).
+- A rat workspace: `term/` (`orleans_term`, the frozen store; `deep.rt` for the sets of variables
+  that a term's 32-bit mask has no room for, `pages.rt` for arrays on huge pages), `nat/`
+  (`orleans_nat`, big numbers; proved: keep `rat prove -p orleans_nat` passing), `export/`
+  (`orleans_export`, the lean4export reader; `ahead.rt` takes a file by chunks on all threads,
+  with `usual.rt` for the lines that nearly all of it is and `copies.rt` for first copies, and
+  `read.rt`, on one thread, alone refuses a file), `kernel/` (`orleans_kernel`: K0 in `check.rt`,
+  K2 in `k2.rt` and `heap.rt`, the plan in `replay.rt`) and `cli/` (`orleans`, the program).
 - References, all under `~/src/lean`: `slean` (upstream `vjeux/slean`, its
   kernel in `engines/slean-kernel`), `slean-arena` (the same repository's branch
   `wip/lean-4.38.0-rc2`, which is what the Arena runs: another kernel, by evaluation), `gruszka` (`jasisz/gruszka`), `lean4`
@@ -96,6 +98,10 @@ and the VM killed it.
 - `tools/cases.sh check` has the 114 cases with both Leans' verdicts;
   `tools/mutate-kernel.py` breaks a record of a file, `tools/mutate-order.py` moves declarations
   and makes them circular. Both ask Lean about what Orleans accepts.
+- `ORLEANS_K2=1 ORLEANS_K1=2` runs both kernels on everything. Its exit code is always 3, for it is
+  no verdict: read the text ("every declaration passed", "accepted what K0 doesn't: NAME").
+- `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
+  a file from another Lean than the default's is declined in 5 ms, which says nothing.
 - K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the
   keys that 3.2 adds. To have both kernels on one, write it as 3.2 first.
 
@@ -105,6 +111,12 @@ A claim that Orleans beats slean needs both run on the same input in the same
 x86-64 Linux container, with slean built `--release` there: `tools/bench.sh`.
 Compare a native macOS slean with a containerised Orleans only as a rough
 guide, and say so.
+
+The Arena ranks by the instructions on `mathlib`. The VM has no hardware counters; the counter in
+`/work/dr` (DynamoRIO, `libicount.so`, by `/work/bin/icount.sh BINARY FILE THREADS`) agrees with the
+Arena's within 0.1% (234.1 and 234.3 G for `6dd2fb5`). The Arena's CPU is
+1.7 times as fast as the VM's. Fewer instructions don't mean less time: `6dd2fb5` took 41% of the
+instructions of `9c418c8` there, and as long.
 
 The VM is shared with other sessions' containers (BLean's `blean-arena` among
 them). Agreed with BLean on 2026-12-26: a timed run, or anything over a minute

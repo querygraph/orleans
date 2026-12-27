@@ -194,7 +194,7 @@ A rat workspace. Dependencies point downwards only.
 
 ## Status
 
-Checkpoint of 2026-12-26. Measured facts first, then what is next.
+Checkpoint of 2026-12-27. Measured facts first, then what is next.
 
 ### Done
 
@@ -1332,13 +1332,63 @@ that proves itself would have shown the same 0 as one that is refused. And both
 kernels on the four files of format 3.1 ended at once in "declined" or
 "refused by the reader", under a heading that read like a result.
 
+**What the Arena measured, published 2026-12-27.** `6dd2fb5` (version 2026-12-26.6, pull
+request 614): `mathlib` in 234.3 G instructions, 11.42 s, 67.8 s of processor time, 4.65 GB; 267
+tests accepted and 233 rejected as they should be, 10 that have no fixed answer, 4 declined, none
+wrong. By the ranking it is 8th of the
+31 that accept `mathlib` (16th with the version before), by time 6th: pluplu 7.46 s, AITP 8.50 s,
+slean 10.80 s, rpylean 10.90 s, BLean 11.06 s, Orleans 11.42 s. Two things to learn. Its counter and
+ours agree within 0.1%, so the 1.04 above was wrong. And half the instructions of the version
+before (568.5 G) took no less time (10.71 s then, each a single run): what eight threads wait for is
+memory, and the reader made them wait for each other. There they were busy 5.94 of 8 at a time.
+
+**Less waiting, 2026-12-27.** All of `mathlib` on 8 threads, `6dd2fb5` to the present build: 15.86 s
+to 8.58 s here, two runs of each in turn, and 234.1 G to 173.1 G instructions; `init` 1.9 s to 0.6 s and `std` 2.7 s to
+0.9 s, with 7.5 threads busy where 4.6 and 5.6 were. In the order of the time they saved:
+
+- *What the kernel evaluates.* A term is matched with the value it probably has before one is made;
+  a value lies next to the newest of its parts, where the cache still has them; numbers in open terms are
+  computed as Lean 4.38's `whnf` does; proofs aren't compared field by field; functions known to
+  be of a type have it; values found equal are one class, as in Lean's `equiv_manager`.
+- *The reader without windows* (`export/src/ahead.rt`). A thread takes a chunk through all its
+  steps, and nobody waits at a barrier: 2.65 s to 1.95 s.
+- *Sets of variables for every term* (`term/src/deep.rt`). A term with a loose variable of 32 or more
+  had no exact mask, so each frame evaluated it anew. Those were the declarations on which K2 burnt its
+  budget: one took 16 million steps and was given up, and takes 90 thousand now.
+- *What was serial* between reading and checking (0.23 s) is done faster, or beside other work.
+- *Smaller sessions*: 2^18 values, which costs 4 G instructions more than 2^20 and takes 0.25 s
+  less.
+
+*Tried and left*: K2 for inductive blocks (5 G more); binders compared as terms and a table of checked
+heads (nothing); a cheaper hash; tables four times as large; touching rows ahead of their use (5 G more,
+no time saved); half-size tables of copies (2.5% of the reader); constants found by one record a name
+(8.8 s against 8.4 s on one thread and a smaller file); a bit for arguments that read no variable;
+the small tables on huge pages (3% slower).
+
+*Checked on this build*: 53 unit tests; the 114 cases as both Leans; the 505 tests of the Arena, none
+wrong and the 4 declines that are known; 451 new crafted files about proofs, terms with many
+variables and numbers (`tests/oracle`), no verdict that Lean 4.38.0-rc2 contradicts; both kernels on
+every declaration of `init`, Lean 4.38 and `mathlib`, nothing accepted by K2 that K0 refuses; the
+ten large files read as by `6dd2fb5`, in chunks of four other sizes too; 59 thousand broken copies of small
+files and 2 thousand with their declarations moved, where Lean refuses nothing that Orleans takes; 66
+thousand damaged files, read alike by both builds; `init` and Lean 4.38 with sessions that end at every
+declaration; Mathlib by Lean 4.37's rules, 78 s on 16 threads, 12.5 GB.
+
+*Known and open.* `perf/ite-taken-branch` and `perf/short-circuit-and` take 6 s and 7.5 s where they took
+0.04 s and 0.4 s: K2 used to stop at rules of Lean's that it didn't have, by chance on the short way.
+Now it follows Lean's order until its budget is spent, and K0 after it (Lean itself takes 12 s and
+13 s there). A broken copy of `nat-lit-open-op` runs out of stack in K0 and ends without a verdict, as
+in the build before; Lean gives none in 30 s.
+
 ### Next
 
-1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our
-   counter is AITP's place. 42 G are the reader's, 12 G K0's on inductive types,
-   the rest K2's. Next: two numbers of a line read in one vector, a smaller table
-   of copies, evaluation with fewer reads; then arguments that decide for
-   inductive heads.
+1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 173 G Orleans is
+   before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. 32 G are the
+   reader's, 9 G K0's on inductive types, the rest K2's: 78 G to check, 57 G to compare. Time goes to
+   memory that isn't in a cache: a quarter to the reader, 2 of 49 s of the checking to inductive types.
+   Next: a node of 16 bytes, an application's text and row in one step, K0's recursors compared
+   with the constructors and not generated; and a second way to try where Lean's order of unfolding is
+   the long one.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
