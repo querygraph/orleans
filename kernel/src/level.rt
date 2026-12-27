@@ -925,7 +925,7 @@ fn norm_le(store: &Store, l1: &Vec<Entry>, l2: &Vec<Entry>) -> bool {
 
 impl Classes {
     /// `Canonical.normalizeAux` on `level + k` under `path`. `work` is how many more levels it
-    /// may look at: an `imax` at the right of another is gone through twice.
+    /// may look at.
     fn canon_at(&self, store: &Store, level: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>, depth: u32, work: &mut u64) -> Result<(), Stop> {
         if depth > DEPTH || *work == 0 {
             return Err(Stop::TooDeep);
@@ -975,8 +975,22 @@ impl Classes {
             self.canon_imax(store, u, node.a, path, k, norm, depth + 1, work)?;
             self.canon_imax(store, u, node.b, path, k, norm, depth + 1, work)
         } else if node.kind == IMAX {
-            self.canon_imax(store, u, node.b, path, k, norm, depth + 1, work)?;
-            self.canon_imax(store, node.a, node.b, path, k, norm, depth + 1, work)
+            // Lean goes on with `imax u b` and then with `imax a b`, for `v` as `imax a b`: where
+            // `b` is one too, that is twice the work with each. Whatever is added to the form
+            // depends on nothing in it, and to add it again changes nothing, so it is enough to
+            // go through each of the levels at the left once, with what is at the right of all.
+            let mut last = node.b;
+            while self.nodes[last as usize].kind == IMAX {
+                last = self.nodes[last as usize].b;
+            }
+            self.canon_imax(store, u, last, path, k, norm, depth + 1, work)?;
+            let mut at = v;
+            while at != last {
+                let one = self.nodes[at as usize];
+                self.canon_imax(store, one.a, last, path, k, norm, depth + 1, work)?;
+                at = one.b;
+            }
+            Ok(())
         } else {
             match ordered_insert(store, node.a, path) {
                 Some(longer) => {
@@ -1344,7 +1358,8 @@ impl Levels {
 
 #[cfg(test)]
 mod tests {
-    use super::{Classes, Entry, Levels, copy_entry, insert_entry, name_cmp, norm_eq, place, subset, subsumption};
+    use super::{Classes, Entry, Levels, copy_entry, insert_entry, name_cmp, norm_add_const, norm_add_node, norm_add_var, norm_eq, ordered_insert, place, subset, subsumption};
+    use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
     use orleans_term::Store;
 
     /// A store with the names `b` and `a`, added in that order, so ids and names disagree.
@@ -1461,6 +1476,119 @@ mod tests {
         let before = store.levels.len();
         levels.reset();
         assert!(levels.len() == before);
+    }
+
+    /// `Canonical.normalizeAux` as Lean writes it.
+    fn canon_by_the_book(c: &mut Classes, store: &Store, level: u32, path: &[u32], k: u64, norm: &mut Vec<Entry>) {
+        let node = c.nodes[level as usize];
+        if node.kind == ZERO {
+            norm_add_const(store, norm, k, path);
+        } else if node.kind == SUCC {
+            canon_by_the_book(c, store, node.a, path, k + 1, norm);
+        } else if node.kind == MAX {
+            canon_by_the_book(c, store, node.a, path, k, norm);
+            canon_by_the_book(c, store, node.b, path, k, norm);
+        } else if node.kind == PARAM {
+            match ordered_insert(store, node.a, path) {
+                Some(longer) => {
+                    norm_add_const(store, norm, k, path);
+                    norm_add_node(store, norm, node.a, k, &longer);
+                }
+                None => {
+                    if k != 0 {
+                        norm_add_var(store, norm, node.a, k, path);
+                    }
+                }
+            }
+        } else {
+            let (u, v) = (node.a, node.b);
+            let right = c.nodes[v as usize];
+            if right.kind == ZERO {
+                norm_add_const(store, norm, k, path);
+            } else if right.kind == SUCC {
+                canon_by_the_book(c, store, u, path, k, norm);
+                canon_by_the_book(c, store, right.a, path, k + 1, norm);
+            } else if right.kind == MAX || right.kind == IMAX {
+                let Ok(first) = c.imax_core(u, if right.kind == MAX { right.a } else { right.b }) else { panic!() };
+                let Ok(second) = c.imax_core(if right.kind == MAX { u } else { right.a }, right.b) else { panic!() };
+                canon_by_the_book(c, store, first, path, k, norm);
+                canon_by_the_book(c, store, second, path, k, norm);
+            } else {
+                match ordered_insert(store, right.a, path) {
+                    Some(longer) => {
+                        norm_add_const(store, norm, k, path);
+                        norm_add_node(store, norm, right.a, k, &longer);
+                        canon_by_the_book(c, store, u, &longer, k, norm);
+                    }
+                    None => {
+                        if k != 0 {
+                            norm_add_var(store, norm, right.a, k, path);
+                        }
+                        canon_by_the_book(c, store, u, path, k, norm);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Levels made by chance of three parameters, with an `imax` in every second place.
+    #[test]
+    fn makes_the_canonical_form_as_lean_does() {
+        let mut store = Store::new();
+        let Ok(n1) = store.name_text(0, b"b") else { panic!() };
+        let Ok(n2) = store.name_text(0, b"c") else { panic!() };
+        let Ok(n3) = store.name_text(0, b"a") else { panic!() };
+        let Ok(mut c) = Classes::new(&store) else { panic!() };
+        let mut seed = 7u64;
+        let mut round = 0;
+        while round < 300 {
+            let mut some: Vec<u32> = Vec::new();
+            some.push(0);
+            for name in [n1, n2, n3] {
+                let Ok(p) = c.param(name) else { panic!() };
+                some.push(p);
+            }
+            while some.len() < 13 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let a = some[(seed >> 33) as usize % some.len()];
+                let b = some[(seed >> 45) as usize % some.len()];
+                let made = match (seed >> 60) & 3 {
+                    0 => c.succ(a),
+                    1 => c.max_core(a, b),
+                    _ => c.imax_core(a, b),
+                };
+                let Ok(made) = made else { panic!() };
+                some.push(made);
+            }
+            let level = some[some.len() - 1];
+            let mut book = Vec::new();
+            canon_by_the_book(&mut c, &store, level, &[], 0, &mut book);
+            subsumption(&store, &mut book);
+            let Ok(ours) = c.canon(&store, level, 1 << 40) else { panic!() };
+            assert!(norm_eq(&book, &ours), "round {}", round);
+            round += 1;
+        }
+    }
+
+    /// Lean goes through 2^60 levels here.
+    #[test]
+    fn goes_through_a_long_chain_once() {
+        let (store, a, b) = two_names();
+        let Ok(mut c) = Classes::new(&store) else { panic!() };
+        let Ok(u) = c.param(a) else { panic!() };
+        let Ok(w) = c.param(b) else { panic!() };
+        let Ok(u1) = c.succ(u) else { panic!() };
+        let mut chain = w;
+        let mut k = 0;
+        while k < 60 {
+            let Ok(longer) = c.imax_core(if k % 2 == 0 { u } else { u1 }, chain) else { panic!() };
+            chain = longer;
+            k += 1;
+        }
+        let Ok(short) = c.imax_core(u1, w) else { panic!() };
+        let Ok(long) = c.canon(&store, chain, 1_000) else { panic!() };
+        let Ok(short) = c.canon(&store, short, 1_000) else { panic!() };
+        assert!(norm_eq(&long, &short));
     }
 
     /// `NormLevel.subsumption` as Lean writes it, copies and all.
