@@ -1,0 +1,48 @@
+//! `rattle build` alone: what tools/profile.sh builds of Rattle's compiler, with its patch that counts.
+//! The other modules are the `rattle` command's own (compiler/cli/rattle/src).
+
+#![targets("x86_64-linux")]
+
+mod bodies;
+mod build;
+mod config;
+mod foreign;
+mod notes;
+mod proved;
+
+use cli::arguments::{Arguments, Step};
+use cli::disk;
+use pool::{Pool, Started};
+use std::process::ExitCode;
+use std::thread::Builder;
+
+#[unconfined]
+fn main() -> ExitCode {
+    // This thread takes a share of the pool's work, so it needs as much stack as a worker has.
+    let thread = Builder::new().stack_size(limits::WORKER_STACK_BYTES).spawn(|| { cli::finish(run()) });
+    match thread {
+        Ok(thread) => thread.join(),
+        Err(_) => cli::finish(Err(String::from("error: can't start a thread"))),
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let Ok(words) = std::env::try_args() else {
+        return Err(String::from("error: can't read the arguments as UTF-8"));
+    };
+    let words: Vec<String> = words.skip(1).collect();
+    let arguments = Arguments::parse(&words)?;
+    disk::remove_old_output(arguments.output)?;
+    let most = arguments.threads.unwrap_or(1);
+    let started = Started::new();
+    let pool = Pool::noting(most, &started);
+    match arguments.step {
+        Step::Build => {
+            build::build(&arguments, &pool, &started, most)?;
+            pool.end(started);
+            Ok(())
+        }
+        _ => Err(String::from("error: this command only builds")),
+    }
+}

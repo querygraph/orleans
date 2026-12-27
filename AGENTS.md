@@ -46,6 +46,10 @@ Rattle.
 
 - `rat build --release` writes `cli/.rat/orleans`, a static x86-64 Linux
   executable. `rat test` runs the tests in rat's container.
+- `tools/arena-build.sh [OUTPUT]` is the build that the Arena runs: Rattle's compiler alone, and
+  `cli/orleans.profile`, by which its `-O3` inlines and lays out what ran most on Mathlib. rat doesn't
+  pass a profile on, so time and count this build and not rat's. `tools/profile.sh` measures again,
+  in three minutes on one thread: before a release, after a large change to the reader or K2.
 - `tools/arena.sh sync|build|lean|check` builds the Lean Kernel Arena's tests in the container
   with Lean 4.38.0-rc2, asks Lean about each, and compares Orleans with both.
 - `tools/arena-expected.sh` runs Orleans as the Arena does against the Arena's own expected

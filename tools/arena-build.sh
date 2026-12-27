@@ -7,7 +7,8 @@
 #
 # RATTLE is the compiler (one static executable); RATTLE_LIBRARY has Rattle's library crates
 # (core, os, access, heap, global, alloc, std, each with src/lib.rt). Writes ./orleans, or OUTPUT.
-# The command line is the one `rat build --release` gives the compiler (rat's src/prover.rs).
+# The command line is the one `rat build --release` gives the compiler (rat's src/prover.rs), and the
+# profile, which rat doesn't pass on yet.
 # If a package or a dependency between packages changes, change it here too: rat.toml is the source.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -69,8 +70,11 @@ PY
 fi
 lib=$RATTLE_LIBRARY
 cd "$root"
+# What ran when Orleans was last measured, for -O3 to go by (tools/profile.sh). It changes only the speed.
+profile=cli/orleans.profile
+[ -f "$profile" ] || profile=/dev/null
 "$RATTLE" build --unproved --crate-name orleans --output "$out" \
-    --library-crates core,os,access,heap,global,alloc,std -O3 --whole-program \
+    --library-crates core,os,access,heap,global,alloc,std -O3 --whole-program --profile "$profile" \
     "core=$lib/core/src/lib.rt" \
     "os=$lib/os/src/lib.rt,core" \
     "access=$lib/access/src/lib.rt,core,os" \

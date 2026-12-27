@@ -1386,27 +1386,53 @@ chance on the short way; with them it follows Lean's order until its budget is s
   lower is unfolded first, for 256 steps a pair and only while that isn't in vain too often. The two tests
   above take 0.5 s and 1.0 s on one thread. It says "equal" where the usual comparison of what came out does,
   so nothing is accepted by a new rule.
-- *K0 counts its depth in `whnf`*, through which every way round goes. The broken copy is declined in
-  1.9 s, where Lean 4.38.0-rc2 gives no answer in 100 s.
+- *K0 looks at how much stack is left*, in `whnf` and wherever it counts its depth, and every way round
+  goes through one of them (`check.rt`, `room`). The broken copy is declined in 12.7 s, in 4.6 GB on one
+  thread, where Lean 4.38.0-rc2 gives no answer in 100 s. A count in `whnf` had done that too, but
+  declined three of the Arena's bad tests that go 192 MB deep before they are rejected;
+  `tools/arena-slower.sh` had shown two of them as tests that got faster, and looks at the verdicts now.
 - *Half of the reader's table is an array* (`export/src/copies.rt`): 35 of 87 million applications that
   read variables come right after the newest of their parts, and 29 million more are copies of such a one.
   Each term has a word for the row after it, which the threads come to in the file's order. The reader
   takes 1.73 s for 1.87 s on 8 threads, and 160 MB less at the peak.
+- *A measured profile guides the build* (`cli/orleans.profile`, `tools/profile.sh`): Rattle's `-O3`
+  inlines the 143 calls that make up 90% of all on Mathlib, and goes by how often each block ran for what
+  it keeps in registers and how it lays out the code. `mathlib` takes 165.8 G for 173.4 G, and 8.33 s
+  for 8.60 s (four runs of each in turn, 8 threads, 4.88 GB).
+  DESIGN.md had said that Rattle can't do this. What it can't do is make the profile: its tool for that is
+  a patch that has the compiler count its own blocks, so `tools/profile.sh` builds a compiler with it that
+  counts Orleans's (UPSTREAM.md).
+
+*Checked on this build*: 56 unit tests; the 114 cases as both Leans; the Arena's 505 tests, none wrong, the 4 known
+declines, and only those two much slower than with `6dd2fb5` (0.5 s and 1.0 s for 0.05 s and 0.4 s);
+the 451 crafted files; both kernels on every declaration of `init`, Lean 4.38 and `mathlib`, nothing
+accepted by K2 that K0 refuses; the ten large files read as before; 52 thousand broken copies of small files,
+of which Lean takes all but one that Orleans takes, and runs out of depth on that one (`[slow, 1].sum = slow + (1 + 0)`,
+with a larger number inside `slow`, which it computes); 1,927 files with their declarations moved; 64 thousand damaged ones;
+Mathlib by Lean 4.37's rules, 84 s on 12 threads, 13.3 GB. Four broken copies got no verdict in 30 s on one thread.
 
 *Tried and left*, four runs of each in turn on 8 threads against 8.28 s: a second table for constants alone, of
 2^14 places 8.46 s, of 2^16 8.75 s; values looked for within 64 or 128 places next to their newest part
 and not 256, 8.24 s, 8.27 s and 8.40 s, which is no difference by such times (one build's differ by 0.4 s);
-chunks of 2 MB as of 1 MB, and smaller ones slower.
+chunks of 2 MB as of 1 MB, and smaller ones slower. And applications checked as terms, with their types
+from the types of their functions, before a value is made of them: 39.2 G for 38.8 G on a sixteenth of the
+checking, and no faster. Their arguments' values are needed soon after.
+
+*doppio* (99.1 G, `leanprover/doppio`, Apache 2.0) was looked at for the first time. It is assembly without
+comments or a description of its algorithm: Lean's own way by substitution, over terms that are shared for
+the whole file and keep their types and normal forms with them, 10.7 GB. It takes 55.8 s on one core of an
+EPYC 9R14, half an instruction a cycle. So its way saves instructions and not time, as every larger table
+did here.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 173 G Orleans is
+1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is
    before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. 32 G are the
    reader's, 9 G K0's on inductive types, the rest K2's: 78 G to check, 57 G to compare. Time goes to
    memory that isn't in a cache: a quarter to the reader, 2 of 49 s of the checking to inductive types.
-   Next: a node of 16 bytes, an application's text and row in one step, K0's recursors compared
-   with the constructors and not generated; and a second way to try where Lean's order of unfolding is
-   the long one.
+   Next: an application's text and row in one step (lojok's way), K0's recursors compared
+   with the constructors and not generated (-2% at lojok), a set of a constant's universe parameters.
+   A node of 16 bytes cost slean as many cycles as one of 24, so it comes last.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
@@ -1424,4 +1450,5 @@ chunks of 2 MB as of 1 MB, and smaller ones slower.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
-9. `rat run --with FILE` in rat, so a program can be given its input.
+9. `rat run --with FILE` is in rat's `main`: try it on Mathlib's file, and see what `tools/bench.sh` can
+   leave to it.
