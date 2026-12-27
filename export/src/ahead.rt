@@ -11,7 +11,7 @@
 //! made of it is the same.
 //!
 //! The file is cut into chunks of bytes, and a chunk has the lines that start in it. A thread
-//! goes on with the chunk that nobody has begun yet, and does all of it (`Course::pass`), so that
+//! goes on with the chunk that nobody has begun yet, and does all of it (`Course::go_on`), so that
 //! what one step makes for the next stays in its processor's cache:
 //! 1. It reads and decodes the chunk (`Chunk::decode`), and lists what isn't a row made of other
 //!    rows.
@@ -28,9 +28,10 @@
 //!
 //! If the system has to get the file from a disk first, these threads would wait for it most of the
 //! time. Then others do nothing but read (`Course::fetch`), and whenever the next chunk hasn't come
-//! yet, these do something with the declarations that are there (`Beside`): those of the first
-//! chunks, as far as every one of them is done. What they see is never written again, and the
-//! store's arrays move only while nobody looks at them.
+//! yet, or a thread's own chunk has to wait for those before it, these do something with the
+//! declarations that are there (`Beside`): those of the first chunks, as far as every one of them is
+//! done. What they see is never written again, and the store's arrays move only while nobody looks at
+//! them.
 
 use crate::copies::{Copies, Table};
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
@@ -694,13 +695,34 @@ struct Slot {
     failed: AtomicBool,
 }
 
+/// What a thread does next with its chunk, which has the number `at`. Any step may have to wait for other threads.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Step {
+    /// It has none. The next one of the file has to come.
+    Decode,
+    /// `Shelf::take`, after the chunks before it.
+    Take,
+    /// `Chunk::place`, when the table of copies has all its pages.
+    Place,
+    /// Rows over those of chunks before it are left, and these chunks have to be done.
+    Sweep,
+}
+
 /// What a thread that decodes chunks has for them.
 #[derive(Drop)]
 struct Desk {
     chunk: Chunk,
     left: Vec<Left>,
-    /// All chunks before this one are known to be done.
-    before: usize,
+    at: usize,
+    step: Step,
+}
+
+impl Desk {
+    fn decode(&mut self, at: usize, lines: &[u8], rows: Rows, room: usize) -> bool {
+        self.at = at;
+        self.step = Step::Take;
+        self.chunk.decode(lines, rows, room)
+    }
 }
 
 /// A file that is being read, as all threads have it.
@@ -740,33 +762,41 @@ struct Course<'a> {
     to_the_end: bool,
 }
 
-impl Growing for Course<'_> {
+/// The store for a thread that does something else until its chunk can go on.
+#[derive(Clone, Copy, Drop)]
+struct Meanwhile<'a> {
+    course: &'a Course<'a>,
+    at: usize,
+    step: Step,
+}
+
+impl Growing for Meanwhile<'_> {
     #[partial]
     fn there(&self) -> Sizes {
-        let whole = self.whole();
-        if whole == 0 { Sizes::NOTHING } else { self.shelf.lock().ends[whole - 1] }
+        let whole = self.course.whole();
+        if whole == 0 { Sizes::NOTHING } else { self.course.shelf.lock().ends[whole - 1] }
     }
 
     /// `f` must not ask for more than `is_wanted`: another thread may wait for it, and have the shelf.
     #[partial]
     fn look<R, F: FnOnce(Store) -> R + Drop>(&self, then: Sizes, f: F) -> R {
         let store = {
-            let shelf = self.shelf.lock();
-            self.looking.fetch_add(1, Ordering::Relaxed);
+            let shelf = self.course.shelf.lock();
+            self.course.looking.fetch_add(1, Ordering::Relaxed);
             // SAFETY: these are the sizes at the end of a chunk such that all up to it are done. A row is
             // filled in once, and what a declaration has is made before it. Nothing else changes, or
             // moves before `looking` is 0 (`make_room`).
             unsafe { shelf.store.so_far(&shelf.nodes, then) }
         };
         let result = f(store);
-        self.looking.fetch_sub(1, Ordering::Release);
+        self.course.looking.fetch_sub(1, Ordering::Release);
         result
     }
 
     fn is_wanted(&self) -> bool {
-        let at = self.next.load(Ordering::Relaxed);
-        let has_come = if at < self.done.len() { self.has_come(at) } else { !self.to_the_end };
-        has_come || self.failed.load(Ordering::Relaxed)
+        let course = self.course;
+        let ends = self.step == Step::Decode && course.is_begun() && !course.to_the_end;
+        ends || course.is_ready(self.at, self.step) || course.failed.load(Ordering::Relaxed)
     }
 }
 
@@ -774,13 +804,21 @@ impl Course<'_> {
     /// How many of the first chunks are done, every one.
     #[partial]
     fn whole(&self) -> usize {
-        let mut whole = self.whole.load(Ordering::Acquire);
+        let known = self.whole.load(Ordering::Acquire);
+        let mut whole = known;
         while whole < self.done.len() && self.done[whole].load(Ordering::Acquire) {
             whole += 1;
         }
-        // Whoever acquires this has the rows of them all, as this thread has.
-        self.whole.fetch_max(whole, Ordering::AcqRel);
+        if whole > known {
+            // Whoever acquires this has the rows of them all, as this thread has.
+            self.whole.fetch_max(whole, Ordering::AcqRel);
+        }
         whole
+    }
+
+    /// Whether every chunk is some thread's, or done.
+    fn is_begun(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.done.len()
     }
 
     /// The bytes of the chunk `at`, from the first on and before the second.
@@ -796,7 +834,7 @@ impl Course<'_> {
     }
 
     fn desk(&self) -> Desk {
-        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), before: 0 }
+        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), at: 0, step: Step::Decode }
     }
 
     /// Goes through chunks till none is left, or till a thread has failed: this is the thread
@@ -813,15 +851,19 @@ impl Course<'_> {
                 return;
             }
             let (from, to) = self.bounds(at);
-            if !piece.read(self.file, self.size, from, to) || !self.pass(at, piece.lines(), &mut desk) {
+            let mut fine = piece.read(self.file, self.size, from, to) && desk.decode(at, piece.lines(), self.rows, self.room);
+            while fine && desk.step != Step::Decode {
+                let step = desk.step;
+                fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk);
+            }
+            if !fine {
                 self.failed.store(true, Ordering::Relaxed);
                 return;
             }
         }
     }
 
-    /// The same if others read the file: the thread goes on with `beside` whenever the next chunk
-    /// hasn't come yet.
+    /// The same if others read the file: whenever the thread would have to wait, it goes on with `beside`.
     #[partial]
     #[unconfined]
     fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
@@ -829,22 +871,19 @@ impl Course<'_> {
         let mut desk = self.desk();
         let mut hand = beside.hand();
         while !self.failed.load(Ordering::Relaxed) {
-            let at = self.next.load(Ordering::Relaxed);
-            if at >= self.done.len() {
-                // Asked first, so that `beside` has seen all of it when there is no more to do.
-                let all = self.whole() == self.done.len();
-                if !self.to_the_end || !beside.go_on(&mut hand, self) && all {
-                    break;
-                }
-            } else if !self.has_come(at) {
-                if !beside.go_on(&mut hand, self) {
-                    thread::sleep(WAIT);
-                }
-            } else if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                let slot = &self.slots[at % self.slots.len()];
-                if slot.failed.load(Ordering::Relaxed) || !self.pass_from(slot, at, &mut desk) {
+            let meanwhile = Meanwhile { course: self, at: desk.at, step: desk.step };
+            if self.is_ready(desk.at, desk.step) {
+                if !self.go_on(&mut desk) {
                     self.failed.store(true, Ordering::Relaxed);
                 }
+            } else if desk.step == Step::Decode && self.is_begun() {
+                // Asked first, so that `beside` has seen all of it when there is no more to do.
+                let all = self.whole() == self.done.len();
+                if !self.to_the_end || !beside.go_on(&mut hand, &meanwhile) && all {
+                    break;
+                }
+            } else if !beside.go_on(&mut hand, &meanwhile) {
+                thread::sleep(WAIT);
             }
         }
         beside.end(hand);
@@ -884,57 +923,78 @@ impl Course<'_> {
         }
     }
 
-    /// `pass` for a chunk in its place, which is free as soon as the chunk is decoded.
+    /// Whether nothing is missing of what other threads do before this step of the chunk `at`. The first step waits for
+    /// the disk, if others read the file.
     #[partial]
-    fn pass_from(&self, slot: &Slot, at: usize, desk: &mut Desk) -> bool {
-        let decoded = {
-            let piece = slot.piece.lock();
-            desk.chunk.decode(piece.lines(), self.rows, self.room)
-        };
-        slot.turn.fetch_add(1, Ordering::Release);
-        decoded && self.finish(at, desk)
-    }
-
-    /// Takes the chunk `at` through all steps. Gives `false` for one that `read.rt` has to look at,
-    /// and when another thread has failed.
-    #[partial]
-    fn pass(&self, at: usize, lines: &[u8], desk: &mut Desk) -> bool {
-        desk.chunk.decode(lines, self.rows, self.room) && self.finish(at, desk)
-    }
-
-    /// The steps after the first, for the decoded chunk `at`.
-    #[partial]
-    fn finish(&self, at: usize, desk: &mut Desk) -> bool {
-        let Desk { chunk, left, before } = desk;
-        if !self.wait(&|| self.taken.load(Ordering::Acquire) == at) {
-            return false;
+    fn is_ready(&self, at: usize, step: Step) -> bool {
+        match step {
+            Step::Decode => !self.is_begun() && self.has_come(self.next.load(Ordering::Relaxed)),
+            Step::Take => self.taken.load(Ordering::Acquire) == at,
+            // No place of the table is looked at before all its pages are there.
+            Step::Place => self.touched.load(Ordering::Acquire) == self.threads,
+            Step::Sweep => self.whole() >= at,
         }
-        {
-            let mut shelf = self.shelf.lock();
-            if !self.make_room(&shelf.store, chunk) || !shelf.take(chunk) {
-                return false;
+    }
+
+    /// Does the step that comes next, which `is_ready`. Gives `false` for a chunk that `read.rt` has to look at, and
+    /// when another thread has failed.
+    #[partial]
+    fn go_on(&self, desk: &mut Desk) -> bool {
+        let at = desk.at;
+        match desk.step {
+            Step::Decode => return self.decode_next(desk),
+            Step::Take => {
+                {
+                    let mut shelf = self.shelf.lock();
+                    if !self.make_room(&shelf.store, &desk.chunk) || !shelf.take(&mut desk.chunk) {
+                        return false;
+                    }
+                }
+                self.taken.store(at + 1, Ordering::Release);
+                desk.step = Step::Place;
+                return true;
             }
-        }
-        self.taken.store(at + 1, Ordering::Release);
-        // No place of the table is looked at before all its pages are there.
-        if !self.wait(&|| self.touched.load(Ordering::Acquire) == self.threads) || !chunk.place(self.rows, left) {
-            return false;
-        }
-        if left.len() > 0 {
-            while *before < at {
-                let chunk = *before;
-                if !self.wait(&|| self.done[chunk].load(Ordering::Acquire)) {
+            Step::Place => {
+                let Desk { chunk, left, .. } = desk;
+                if !chunk.place(self.rows, left) {
                     return false;
                 }
-                *before += 1;
+                if desk.left.len() > 0 {
+                    desk.step = Step::Sweep;
+                    return true;
+                }
             }
-            sweep(self.rows, left);
-            if left.len() > 0 {
-                return false;
+            Step::Sweep => {
+                sweep(self.rows, &mut desk.left);
+                if desk.left.len() > 0 {
+                    return false;
+                }
             }
         }
         self.done[at].store(true, Ordering::Release);
+        desk.step = Step::Decode;
         true
+    }
+
+    /// Decodes the next chunk that another thread has read, unless somebody else begins it first. Its place is free then.
+    #[partial]
+    fn decode_next(&self, desk: &mut Desk) -> bool {
+        let at = self.next.load(Ordering::Relaxed);
+        // Another thread may have begun the one that had come.
+        if at >= self.done.len() || !self.has_come(at) {
+            return true;
+        }
+        if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return true;
+        }
+        let slot = &self.slots[at % self.slots.len()];
+        let decoded = {
+            let piece = slot.piece.lock();
+            desk.decode(at, piece.lines(), self.rows, self.room)
+        };
+        let failed = slot.failed.load(Ordering::Relaxed);
+        slot.turn.fetch_add(1, Ordering::Release);
+        decoded && !failed
     }
 
     /// Before the chunk is taken: if the store's arrays may have to move for it, waits till nobody looks
