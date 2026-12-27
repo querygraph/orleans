@@ -1372,6 +1372,13 @@ arrays use one mapping grown in place or moved by the OS before use.
 An alternative that clears the extension in parallel averaged 15.295 s.
 The small difference is within run-to-run variation.
 
+**Arena submission, 2026-12-26 evening.** [PR 614](https://github.com/leanprover/lean-kernel-arena/pull/614)
+advanced to version `2026-12-26.6`, pinning `6dd2fb5` on `main`.
+The [Arena checker job](https://github.com/leanprover/lean-kernel-arena/actions/runs/52067365882/job/160994507827)
+on head `14d9b4a` passed. All 505 case names and verdicts match the
+previous pin, including the four known declines. The nested case
+rejected `Box` in 32 ms. The speed comparison above is local.
+
 ### Next
 
 1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our
