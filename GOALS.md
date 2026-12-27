@@ -1380,6 +1380,14 @@ Now it follows Lean's order until its budget is spent, and K0 after it (Lean its
 13 s there). A broken copy of `nat-lit-open-op` runs out of stack in K0 and ends without a verdict, as
 in the build before; Lean gives none in 30 s.
 
+**Parallel replay, 2026-12-27.** [The replay check](experiments/replay616/check.py)
+puts a reference to a nested inductive in a
+type argument that vanishes on reduction. It pairs each cycle with an acyclic control, through
+zero, one or 32 aliases, in both declaration orders. Three more inputs change where a malformed
+prerequisite is scheduled. The default checker and K0 agreed with Lean 4.38.0-rc2
+on one and eight workers in all 120 checks for each of `756a4fb`, `21b6218`, `c1db6e8` and the
+profiled `7d97cd4`.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 173 G Orleans is
