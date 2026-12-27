@@ -115,7 +115,7 @@ const FAR: usize = 1 << 12;
 const COPIED: u32 = 1;
 /// The arrays of a session that grew them past so many values are given back: one large
 /// declaration made them, and one of sixteen threads'.
-const KEPT: usize = 1 << 21;
+const KEPT: usize = 1 << 19;
 
 /// How many levels are kept from one session to the next, beside the store's.
 const LEVELS: usize = 1 << 16;

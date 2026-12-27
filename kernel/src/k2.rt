@@ -43,11 +43,11 @@ const PROBE: u64 = 256;
 /// How deep K2's functions call themselves.
 const DEPTH: u32 = 20_000;
 /// How many values a session may hold when a declaration starts. With what is allowed a
-/// declaration of its own their numbers stay below 2^23. On Mathlib, with 8 threads, an eighth as
-/// many need 5% more instructions and take as long, and twice as many need 2% fewer and take 3%
-/// longer: a value is looked for next to the newest of its parts, so a CPU's cache needs to hold
-/// the new ones only.
-const SESSION: usize = 1 << 20;
+/// declaration of its own their numbers stay below 2^23. More values are found again in a longer
+/// session, and fewer of them are in a processor's cache. On Mathlib, with 8 threads: 2^20 values
+/// take 169.4 G instructions and 8.28 s, 2^19 170.9 G and 8.11 s, 2^18 173.6 G and 8.02 s, 2^17
+/// 177.5 G and 8.04 s.
+const SESSION: usize = 1 << 18;
 
 /// The operations on literals: one more than their place among `Heap`'s names. The first
 /// fourteen are `check::NAT_OPS`.
