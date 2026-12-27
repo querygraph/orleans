@@ -1,0 +1,20 @@
+before 1 threads 7 ms rejected: Box (declaration 2050 of the file), reason 21
+before 8 threads 23 ms rejected: Box (declaration 2050 of the file), reason 21
+between 1 threads 7 ms rejected: Box (declaration 2 of the file), reason 21
+between 8 threads 22 ms rejected: Box (declaration 2 of the file), reason 21
+after 1 threads 7 ms rejected: Box (declaration 2 of the file), reason 21
+after 8 threads 21 ms rejected: Box (declaration 2 of the file), reason 21
+control 1 threads 7 ms accepted
+control 8 threads 22 ms accepted
+1 threads, 14 ms, rc=1, rejected: Box (declaration 2 of the file), reason 21
+8 threads, 18 ms, rc=1, rejected: Box (declaration 2 of the file), reason 21
+no verdict: corner-cases/level-index-out-of-order (decline, the Arena expects unknown)
+no verdict: corner-cases/sparse-name-index (decline, the Arena expects unknown)
+no verdict: perf/discarded-argument-chain (decline, the Arena expects unknown)
+SLOW: perf/ite-taken-branch-bad took 8087 ms
+SLOW: perf/loop-unfolded-once-bad took 5225 ms
+SLOW: perf/magma-list-deep-n36 took 22081 ms
+SLOW: perf/magma-list-pair-n21 took 9191 ms
+SLOW: perf/short-circuit-and-bad took 9400 ms
+no verdict: renovation/169_byteArrayNotString (decline, the Arena expects unknown)
+505 tests: 0 wrong, 4 without a verdict, 5 of 5 s or more

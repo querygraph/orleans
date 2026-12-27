@@ -1332,6 +1332,17 @@ that proves itself would have shown the same 0 as one that is refused. And both
 kernels on the four files of format 3.1 ended at once in "declined" or
 "refused by the reader", under a heading that read like a result.
 
+**Checking the replay fix on 2026-12-26.** In the isolated checkout,
+`4f82feb` on top of `d373a44` rejects the Arena's `nested-in-nonuniform`
+in 14 ms on one thread and 18 ms on eight. Its Arena deadline is 30 s.
+The previous harness allowed 120 s for every case. This branch reads each
+test's YAML, uses eight workers, and fails on timeouts. All 505 small tests
+ran within those limits, with no wrong answers and the same four declines.
+The 26 unit tests passed and all 114 regression cases agreed with both
+Leans. [Larger versions of the nested case](experiments/replay614/) put
+2,048 more declarations at three different places to exercise parallel replay.
+They and the valid control agreed with Lean 4.38.0-rc2.
+
 ### Next
 
 1. **Instructions on `mathlib`**, by which the Arena ranks: below 246 G by our
