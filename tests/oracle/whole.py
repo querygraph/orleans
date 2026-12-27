@@ -80,13 +80,18 @@ class Case(proofs.Case):
         self.axiom("n", self.of("N", self.of("Nat.pow", lit(2), self.of("Nat.add", lit(x), lit(y)))))
         self.theorem("asked", self.of("N", self.of("Nat.pow", lit(2), lit(exponent))), self.const("n"))
 
-    def slow(self, of, x, y):
-        """`k (of (slow + x))` and `k (of (slow + y))`, where `k` gives 0 whatever it gets, and `slow` is 0 after 40,000 steps."""
+    def slow(self, of, x, y, parts=1):
+        """`k (of (slow + x))` and `k (of (slow + y))`, where `k` gives 0 whatever it gets, and `slow` is a sum of so many
+        numbers, each found in 40,000 steps."""
         nat = self.const("Nat")
         lit = lambda n: self.expr(natVal=str(n))
         self.definition("k", self.pi(nat, nat), self.fun(nat, lit(0)), hints=REGULAR)
         rec = self.const("Nat.rec", [self.one])
-        self.definition("slow", nat, self.of(rec, self.fun(nat, nat), lit(0), self.fun(nat, nat, self.var(0)), lit(40000)), hints=REGULAR)
+        number = lambda n: self.of(rec, self.fun(nat, nat), lit(n), self.fun(nat, nat, self.var(0)), lit(40000))
+        slow = number(0)
+        for n in range(1, parts):
+            slow = self.of("Nat.add", number(n), slow)
+        self.definition("slow", nat, slow, hints=REGULAR)
         at = lambda n: self.of("N", self.of("k", of(self.of("Nat.add", self.const("slow"), lit(n)))))
         self.axiom("n", at(x))
         self.theorem("asked", at(y), self.const("n"))
@@ -239,6 +244,13 @@ def bad_slow_power(f):
     # refuses the size of a power. Whoever loses patience before and unfolds `k` doesn't see it.
     f.nat()
     f.slow(lambda x: f.of("Nat.pow", f.expr(natVal="2"), x), 1 << 32, (1 << 32) + 1)
+
+
+@case
+def bad_slower_power(f):
+    # The same after 640,000 steps, which are more than K2 has for a declaration. Its second try unfolds `k` first.
+    f.nat()
+    f.slow(lambda x: f.of("Nat.pow", f.expr(natVal="2"), x), 1 << 32, (1 << 32) + 1, 16)
 
 
 def main(out):

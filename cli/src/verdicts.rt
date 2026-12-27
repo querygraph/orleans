@@ -65,6 +65,13 @@ fn verdicts_are_leans() {
     }
 }
 
+/// Lean computes a number here that takes more steps than K2 has, and refuses its size. K2's second try, in an order
+/// that isn't Lean's, would do without the number.
+#[test]
+fn a_second_try_passes_no_number_by() {
+    assert!(verdict(include_str!("cases/bad_slower_power.ndjson"), Kernels::K2First, 1) == Some(false));
+}
+
 /// How many declarations K2 accepts while the text is read as a file, in chunks of so many bytes, and the
 /// verdict on it. K2 is offered every declaration.
 #[unconfined]

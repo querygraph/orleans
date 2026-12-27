@@ -125,6 +125,9 @@ pub struct K2 {
     /// The fuel of a try, and how much of it went into short ways that led nowhere.
     given: u64,
     in_vain: u64,
+    /// Whether it was given up on the way to an operand of a power, a product or a shift. Lean computes that to
+    /// the end, and may then refuse the number for its size: no `short_way` may pass it by.
+    unmeasured: bool,
     /// The place of the last of the constants that K2 brings in by itself, for a literal's type
     /// or a number's constructor.
     base: u32,
@@ -288,6 +291,7 @@ impl K2 {
             second: false,
             given: 0,
             in_vain: 0,
+            unmeasured: false,
             base: 0,
             data_base: 0,
             has_data: false,
@@ -341,7 +345,7 @@ impl K2 {
         }
         // Whoever gives it a budget asks again, with all steps: the first try may then find what the
         // second would have passed by.
-        if !self.has_spent_all() || budget != 0 {
+        if !self.has_spent_all() || budget != 0 || self.unmeasured {
             return false;
         }
         // Lean's order of unfolding may have been the long way. What the first try left would take the
@@ -373,6 +377,7 @@ impl K2 {
     fn try_decl(&mut self, s: &Store, env: &Env, d: usize, place: u32) -> bool {
         self.reason = 0;
         self.in_vain = 0;
+        self.unmeasured = false;
         self.fuel = self.given;
         self.pairs.start(self.fuel);
         self.eager = false;
@@ -1661,6 +1666,15 @@ impl K2 {
         }
     }
 
+    /// An operand's `whnf`.
+    fn operand(&mut self, s: &Store, env: &Env, op: u32, at: u32, depth: u32) -> Result<u32, Stop> {
+        let r = self.whnf(s, env, self.heap.args[at as usize], depth + 1);
+        if r.is_err() && nat_may_be_huge(op - 1) {
+            self.unmeasured = true;
+        }
+        r
+    }
+
     /// `reduce_nat`: an operation on literals, each argument one after `whnf`. 0 if it isn't.
     fn operate(&mut self, s: &Store, env: &Env, op: u32, run: Run, depth: u32) -> Result<u32, Stop> {
         let want = if op == OP_SUCC || op == OP_SIZE { 1 } else { 2 };
@@ -1671,7 +1685,7 @@ impl K2 {
             // Where the arguments' `core` is known already, nothing else on the way down counts.
             return Err(self.fail(1));
         }
-        let x = self.whnf(s, env, self.heap.args[run.at as usize], depth + 1)?;
+        let x = self.operand(s, env, op, run.at, depth)?;
         if op == OP_SIZE || op == OP_GET {
             let bytes = self.heap.look(x);
             if bytes.tag() != T_BYTES {
@@ -1702,7 +1716,7 @@ impl K2 {
             }
             return Ok(self.heap.number(&v));
         }
-        let y = self.whnf(s, env, self.heap.args[run.at as usize + 1], depth + 1)?;
+        let y = self.operand(s, env, op, run.at + 1, depth)?;
         let y = self.literal(s, y);
         if y == 0 {
             return Ok(0);
@@ -2085,6 +2099,7 @@ impl K2 {
                     return Err(stop);
                 }
                 self.reason = 0;
+                self.unmeasured = false;
                 self.heap.back_to(limits.mark);
                 self.heap.leave(limits.scope);
                 Ok(false)

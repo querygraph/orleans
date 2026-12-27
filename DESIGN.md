@@ -866,7 +866,8 @@ numbers against `Nat.succ`, eta for structures, and types with one value.
    head's type says are proofs aren't compared (`proofs_of`). *Claim:* they have equal types, since the
    arguments before them are equal, and the two applications have types.
 9. **A second try.** A declaration that spends its budget is tried once more, with comparisons that unfold
-   from below within 256 steps before they go Lean's way (`short_way`).
+   from below within 256 steps before they go Lean's way (`short_way`). There is none if the steps ran out on the way to an operand of a power, a
+   product or a shift: Lean computes that to the end, and may refuse the number then (`K2::unmeasured`, `bad_slower_power`).
 
 ### 17.8 Limits, and what may differ between two runs
 
@@ -883,8 +884,8 @@ two arguments more). Lean compares two of these by their structures as they are,
 test (`perf/proj-cheap-struct`) where that is all the budget. K2 gives a declaration up if a number is over the limit, without a second try, and K0 refuses it.
 
 lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`). What is left are true equations that take Lean past a limit only after many steps:
-`[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps, and what a shorter way of a second try finds. For such a file, if it takes about as
-many steps as the budget, the answer could differ from run to run. No such file is known.
+`[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps, and what a shorter way of a second try finds before anything shows that a number is
+to come. For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. No other such file is known.
 
 ### 17.9 Sessions and the order of work
 
@@ -900,3 +901,76 @@ which alone gives a rejection, and its place.
   what differs is 29 files that redefine Lean's own constants, which Lean takes as they are, and one equation as in 17.8.
 - 451 files written against single rules (`tests/oracle/proofs.py`, `deep.py`, `numbers.py`), and `chains.py`.
 - Not done: nothing of K2 is proved. Claims 1 and 5 are the ones to prove first.
+
+## 18. Checking while the file is read (2026-12-27), for review
+
+### 18.1 Why
+
+The Arena's harness links the file from a cache volume, and nobody has read it before the run. There Orleans's eight threads were busy 5.47
+of 8 at a time (`6957560`, 616's result), on the VM here 7.9. Its disk seems to give about 1.6 GB a second, and its processors are 1.37 times as
+fast as ours. So the measurements here are made in a container with 8 CPUs, 16 GB and at most 1.2 GB a second from the disk: Mathlib took 12.3 s there
+with the file on the disk (`7b49b8a`, median of seven runs), and about 8 s with it in memory.
+
+### 18.2 What is done
+
+Only if the file has to come from a disk: `probe` reads four pieces of 256 KB, and that is so if they take more than 0.5 ms
+together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwise nothing changes.
+
+- *As many threads again do nothing but read* (`Course::fetch`), a chunk each, into places that the others empty in the file's
+  order. So the disk always has something to do, whatever the processors are busy with.
+- *A thread that decodes takes the next chunk as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
+  opaque constants that are there already (`kernel/src/early.rt`), in runs of 2,048 in the file's order, and asks after each whether the chunk has
+  come. It leaves out one with more than 8,192 rows and gives one up after 20,000 steps: the plan begins with the long ones.
+- *What K2 accepts so, the short plan leaves out* (17.9). All else is as before: what K2 gives up early, or doesn't come to, is the
+  plan's, and so are inductive blocks and all that K0 does.
+- *The store* hands out a view (`Growing::look`, `Store::so_far`): the store as it was at the end of a chunk such that all chunks up to it are done.
+  It is an ordinary `Store` over the same memory (`Pages::share`). Only the table from names to declarations is the thread's own, for the
+  reader writes to it at names that are there already.
+- *K2* takes in what the store has got since (`K2::extend`): new levels get their classes behind those that are there,
+  and a new session begins, since the parameters of a declaration are numbered from the last name on.
+
+Mathlib then takes 10.2 s in that container (median of six), and about 320,000 of 812,805 declarations are accepted before the last chunk has come.
+A checked declaration costs more this way than in the plan, whose order is by namespace: if all were checked in the file's order, the whole would take
+176 G instructions, not 166.
+
+What was tried and left:
+
+- More threads, which check while the others read: they took from the reading what they saved, at the lowest priority too.
+- Two reading threads for each of the others: 11.2 s.
+- A thread goes back to the file only when four chunks wait for it (11.1 s, with two reading threads), or the threads go back one after another (no difference).
+- Early runs ordered by namespace within the stretch of the file that is there: 1.6% fewer instructions if all is checked so, less than 1% in practice.
+
+### 18.3 Why the verdict is the same
+
+**Each numbered claim is a question for the review.**
+
+10. **A view doesn't change.** A row is written once, before its chunk is done, and the view has no row of a chunk that isn't.
+    Names, levels, lists, text and declarations are only added to, by the thread that has the shelf. A thread that wants a view needs the
+    shelf too, for as long as it takes to copy the arrays' addresses. If an array has to move, the thread that moves it has the shelf and waits till
+    nobody looks at a view. One word of a row may name another that isn't in the view: `copy`, the first of a term's copies that some thread found,
+    which may be in a later chunk. K2 uses it as a number there, and never reads that row (`Heap::of_copies`). A damaged file's chunk may claim rows
+    that are another's: before that is noticed nothing is written to them (`Rows::own`).
+11. **K2 needs no more of a file than what is before a declaration.** It looks at another declaration only through
+    `Env::pos`, and gives up at a place that isn't earlier. Here a declaration's place is the number of its record's first declaration in the file. The
+    short plan has the same order, but for the first records (what Lean replays before all else): for those an early "accepted" isn't
+    used, they are checked again. K2 has fewer steps here, and therefore no second try: that one unfolds in another order than Lean, and would find
+    equal what the plan's first try gives up, and Lean refuses, for a number's size.
+12. **The constants that K2 brings in by itself** (`Nat` for a literal and the like) count by their place too (`K2::base`). One that isn't there
+    yet comes later than every declaration that is, and a declaration that needs it is given up.
+13. **What only the whole file can say is asked of the whole file.** Whether the declarations are in order, whether a name is there twice, whether
+    `Nat.add` is Lean's own: each of these is asked when the file has been read, as before, and if the answer isn't the usual one, there is no short plan or
+    no verdict, and nothing that was found early is used. That a declaration's terms are closed has to be known before K2 evaluates them, so
+    each thread asks it for what it takes in.
+14. **Lean's order.** If a single record isn't accepted, by either kernel, the full plan checks every record again in Lean's order, the early ones too.
+
+### 18.4 Evidence
+
+- `ORLEANS_EARLY=all` offers K2 every declaration of any file, however small, and the file is read in chunks of a 2,000th of its size. That way
+  nothing changes in the Arena's 505 tests, the 114 cases with both Leans' verdicts and lojok's 3,336 files, and of 3,944 broken copies of the
+  Arena's tests none is accepted that Lean refuses.
+- `rat test`: 20 whole files, and a chain of 2,000 declarations of which one is wrong, first, in the middle or last. K2 has all the others
+  before the last line is read. With an early check that accepts everything, both tests fail.
+- A review of the first version (`965f395`) by a reader that hadn't written it found three faults, all in what claims 10 and 11 now say: the second try
+  (`bad_slow_power` in `cli/src/cases`, accepted against Lean), the row of a copy that isn't there yet, and the write to another chunk's rows. The first
+  two have tests that fail without the fix. No check that we had could see the first, because `ORLEANS_EARLY=all` gave K2 all steps. It has 20,000 now, as in use.
+- @@HEAVY@@

@@ -1339,8 +1339,8 @@ wrong. By the ranking it is 8th of the
 31 that accept `mathlib` (16th with the version before), by time 6th: pluplu 7.46 s, AITP 8.50 s,
 slean 10.80 s, rpylean 10.90 s, BLean 11.06 s, Orleans 11.42 s. Two things to learn. Its counter and
 ours agree within 0.1%, so the 1.04 above was wrong. And half the instructions of the version
-before (568.5 G) took no less time (10.71 s then, each a single run): what eight threads wait for is
-memory, and the reader made them wait for each other. There they were busy 5.94 of 8 at a time.
+before (568.5 G) took no less time (10.71 s then, each a single run). There the threads were busy 5.94 of 8 at a
+time: they waited for the file (below, "A file that isn't in memory").
 
 **Less waiting, 2026-12-27.** All of `mathlib` on 8 threads, `6dd2fb5` to the present build: 15.86 s
 to 8.58 s here, two runs of each in turn, and 234.1 G to 173.1 G instructions; `init` 1.9 s to 0.6 s and `std` 2.7 s to
@@ -1484,10 +1484,11 @@ asks Lean wherever Orleans and lojok differ. The first run found what no check o
 - *True equations taken that Lean refuses for a number's size*, in 31 files (`2 ^ 33554432 = 2 ^ (33554431 + 1)`). Both kernels
   compute closed arithmetic now before they compare its arguments (DESIGN.md 17.8), and all 52 files about limits get Lean's verdicts.
 
-What still differs is in `tests/lojok/known.tsv`: 134 files declined that Lean takes (numbers written as `1e1`, escapes in the format's own
-words, lone surrogates, blocks of format 3.1 without recursors), 453 declined that Lean refuses, and 21 refused that Lean takes, because their
+A line that Lean's own reader is sure to refuse is now rejected, no longer declined: 152 files more as Lean. What still differs is in
+`tests/lojok/known.tsv`: 134 files declined that Lean takes (numbers written as `1e1`, escapes in the format's own
+words, lone surrogates, blocks of format 3.1 without recursors), 301 declined that Lean refuses, and 21 refused that Lean takes, because their
 `Nat` or `String` isn't Lean's own. None is accepted that Lean refuses.
-`cli/src/verdicts.rt` holds 17 whole files of our own, so `rat test` now goes from bytes to a verdict with either kernel.
+`cli/src/verdicts.rt` holds 21 whole files of our own, so `rat test` now goes from bytes to a verdict with either kernel.
 
 **Seven ideas timed at once, 2026-12-27.** Sixteen builds, each with half of the seven, 67 runs on `mathlib` with 8 threads (`tools/factorial.py`): each
 effect is known to 0.3 s of 65 s of processor time, for which one build against another would need four times the runs. Looking up values
@@ -1503,14 +1504,48 @@ its variables (`orleans stat`, against an exact count). Tables of each thread's 
 spends 11 to 22% more. Even copies further back than a million rows are worth 19% of its instructions. No two closed terms differ in the names of
 their binders only: the exporter has merged those.
 
+**What the Arena measured of the next one, 2026-12-27, 08:32.** `6957560` (version 2026-12-27.2, pull request 616): `mathlib` in 165.1 G
+instructions, 8.35 s, 45.7 s of processor time, 5.00 GB; none wrong, 4 declined. By the ranking it is 6th of the 31 that accept `mathlib`, by time
+2nd: pluplu 8.30 s, Orleans 8.35 s, AITP 8.50 s, slean 10.80 s, each a single run. None of the thirteen in Rust that accept it is faster. I had
+expected 5.2 to 6.5 s, because on the VM here 7.9 of 8 threads are busy at a time. There it was 5.47, and 21 of 67 thread-seconds went into
+waiting, as many as with the version before (23.5), though the reader no longer made its threads wait for each other.
+
+**Three more ways to go wrong, closed, 2026-12-27.**
+
+- *A projection function* applied to a structure that comes last (`s.x`) is no longer unfolded before the two sides are compared: that had
+  made `perf/proj-cheap-struct` go from 12 ms to 500, which `tools/arena-slower.sh` showed. A first version left all projection functions folded, `HAdd.hAdd`
+  among them, and ten of lojok's files about limits were accepted against Lean until `tools/lojok.sh` ran.
+- *An application that grows at every unfolding*: a wrong file of 1,402 lines, a mutant of ours, made every build so far take 33 GB in 30 to 40 s before it was
+  rejected. Both kernels now count the arguments that they copy against a declaration's budget. It is rejected in 0.15 s, and K2 gives up the same 552 declarations of
+  `mathlib` as before.
+- *A key given twice* in a file's first line no longer makes it a file of the older format.
+
+**A file that isn't in memory, 2026-12-27** (DESIGN.md 18). The Arena links `mathlib` from a cache volume and nobody has read it before the
+run: that is what its eight threads waited for, a third of the time. In a container with 8 CPUs, 16 GB and 1.2 GB a second from the disk, which is to
+our processors about what the Arena's disk is to its own, `7b49b8a` takes 12.3 s, and with K2 at work while threads would wait for the disk it takes
+10.2 s (medians of seven and six runs, taken in turn). With 1.85 GB a second the few runs made show no gain. A file in memory is read as before.
+For a file of 256 MB or more, `check` now writes how long each part took to stderr, which the Arena publishes.
+
+A review of it by a reader that hadn't written it found a theorem that this early check accepted and Lean refuses (true, but past a limit on numbers),
+a read of a row that isn't there yet, and a write to another's rows. All are fixed, two with tests that fail without the fix. No check had seen
+the first, for two reasons: the mode that offers everything early gave K2 more steps than it has in use, and our own files with numbers had no
+`String`, without which there is no short plan. The same difference is older than the early check, in K2's second try: every build up to now, the Arena's
+too, accepts `bad_slower_power`, a true theorem where Lean computes for 640,000 steps and then refuses the number's size. There is no second try now for
+what ran out of steps on the way to such a number.
+
+**What K2's values are, 2026-12-27.** On `mathlib` it makes 83.7 M of them in 316 sessions: applications of definitions 35%, of inductive types
+14%, functions 10%, applications of theorems 9%, function types 8%, constants 7%. 28% are neither part of another nor anybody's type. Two thirds of
+the new applications come from evaluating types and what is unfolded, not from the proofs' own terms. So a K2 without values for proofs would
+save 1 G at most, and that idea is dropped.
+
 ### Next
 
-1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 166 G Orleans is
+1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 165 G Orleans is 6th,
    before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. 32 G are the
    reader's, 9 G K0's on inductive types, the rest K2's: 78 G to check, 57 G to compare. Time goes to
    memory that isn't in a cache: a quarter to the reader, 2 of 49 s of the checking to inductive types.
-   Next: an application's text and row in one step (lojok's way), K0's recursors compared
-   with the constructors and not generated (-2% at lojok), a set of a constant's universe parameters.
+   Next: an application's text and row in one step (lojok's way: 63 instructions each, ours 166, so about 5 G), K0's recursors compared
+   with the constructors and not generated (7.5 G for all blocks now, 5 G less perhaps), a set of a constant's universe parameters.
    A node of 16 bytes cost slean as many cycles as one of 24, so it comes last.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
@@ -1524,8 +1559,8 @@ their binders only: the exporter has merged those.
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
-6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast; and a section on K2 in
-   DESIGN.md, which has only the proposal for K1.
+6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast: `navier-stokes-euler` takes 14.8 s in the
+   Arena with K0 alone, and pluplu 2.3 s.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
