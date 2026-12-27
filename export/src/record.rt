@@ -6,7 +6,7 @@
 //! something by it; only the first line's and a metadata's own may be passed over.
 
 use crate::scan::Scan;
-use crate::usual::{ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function, function_type};
+use crate::usual::{Between, ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function, function_type};
 use orleans_term::Fault;
 
 /// Why a file was refused.
@@ -49,8 +49,8 @@ pub enum Tag {
     Sort,
     /// `a`: the name. `b`, `c`: the levels' start and count in the batch's words.
     Const,
-    /// `a`: the function. `b`: the argument. In read-ahead mode the next
-    /// `d` applications have consecutive ids and operands at `c` in `pairs`.
+    /// `a`: the function. `b`: the argument. For the reader ahead it is a run of `d` and one more
+    /// with ids in a row, whose functions and arguments are at `c` in the batch's pairs.
     App,
     /// `a`: the name. `b`: the type. `c`: the body. `d`: the binder's info.
     Lam,
@@ -95,8 +95,14 @@ pub struct Record {
 #[derive(Drop)]
 pub struct Batch {
     pub records: Vec<Record>,
-    /// Additional applications in runs. Empty for the in-order reader.
-    pub pairs: Vec<(u32, u32)>,
+    /// The applications of runs. Empty for the in-order reader.
+    pub pairs: Vec<[u32; 2]>,
+    /// How many runs these are.
+    pub runs: usize,
+    /// For the usual lines: the id of the last row, if it was one of them, and how an application
+    /// ends that comes next.
+    pub row: u64,
+    pub coming: Between,
     pub words: Vec<u32>,
     pub text: Vec<u8>,
     /// Lists, while their object is still being read.
@@ -116,12 +122,29 @@ pub struct Batch {
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), pairs: Vec::new(), words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
+        Batch { records: Vec::new(), pairs: Vec::new(), runs: 0, row: 0, coming: Between::NONE, words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
+    }
+
+    /// Makes a run of the last record if it is an application that `general` read.
+    fn run_of_one(&mut self) {
+        let at = self.pairs.len();
+        let Some(last) = self.records.last_mut() else { return };
+        if last.tag == Tag::App {
+            self.pairs.push([last.a, last.b]);
+            self.runs += 1;
+            *last = Record { tag: Tag::App, id: last.id, a: 0, b: 0, c: at as u32, d: 0 };
+        }
+    }
+
+    /// How many more lines the records are than there are records.
+    pub fn more(&self) -> usize {
+        self.pairs.len() - self.runs
     }
 
     pub fn clear(&mut self) {
         self.records.clear();
         self.pairs.clear();
+        self.runs = 0;
         self.words.clear();
         self.text.clear();
         self.lists.clear();
@@ -942,6 +965,9 @@ fn general(scan: &mut Scan, batch: &mut Batch) -> Result<(), What> {
     }
     record.id = id;
     batch.records.push(record);
+    if id_seen == 3 {
+        batch.row = id as u64;
+    }
     Ok(())
 }
 
@@ -995,7 +1021,7 @@ fn name(scan: &mut Scan, batch: &mut Batch) -> bool {
     scan.at += 7;
     let start = batch.text.len();
     // From here on the line may be of any length.
-    if !(start <= 0xffff_ffff && scan.string(&mut batch.text) && scan.text(b"}}") && scan.done()) {
+    if !(start <= 0xffff_ffff && (scan.short(&mut batch.text) || scan.string(&mut batch.text)) && scan.text(b"}}") && scan.done()) {
         batch.text.truncate(start);
         return false;
     }
@@ -1008,8 +1034,26 @@ fn name(scan: &mut Scan, batch: &mut Batch) -> bool {
     true
 }
 
-/// The rest of a constant's levels, `N,N]` or `]`, onto the batch's words.
-fn levels(scan: &mut Scan, batch: &mut Batch) -> bool {
+/// Takes `text`, of eight to sixteen bytes, if it is next. There are sixteen bytes of room.
+#[inline(always)]
+fn passes<const N: usize>(scan: &mut Scan, text: &[u8; N]) -> bool {
+    let word = |at: usize| unsafe { (text.as_ptr().add(at) as *const u64).read_unaligned() };
+    if N < 8 || N > 16 || scan.eight(0) != word(0) || scan.eight(N - 8) != word(N - 8) {
+        return false;
+    }
+    scan.at += N;
+    true
+}
+
+/// `}}` and the end of the line. Leaves the scanner at the newline.
+#[inline(always)]
+fn both_close(scan: &mut Scan) -> bool {
+    scan.eat(b'}') && closes(scan)
+}
+
+/// The rest of a list of ids, `N,N]` or `]`, onto `to`.
+#[inline(always)]
+fn list(scan: &mut Scan, to: &mut Vec<u32>) -> bool {
     if scan.eat(b']') {
         return true;
     }
@@ -1017,13 +1061,165 @@ fn levels(scan: &mut Scan, batch: &mut Batch) -> bool {
         if !scan.room(ROOM) {
             return false;
         }
-        let Some(level) = scan.quick() else { return false };
-        batch.words.push(level);
+        let Some(id) = scan.quick() else { return false };
+        to.push(id);
         if scan.eat(b',') {
             continue;
         }
         return scan.eat(b']');
     }
+}
+
+/// `{"thm":{"all":[N],"levelParams":[N,N],"name":N,"type":N,"value":N}}`, whose first eight
+/// bytes are known, or the same of a safe definition, which has its hints after `all` and its
+/// safety after its name.
+fn declaration(scan: &mut Scan, batch: &mut Batch, tag: Tag) -> bool {
+    let at = batch.words.len();
+    let taken = at <= 0xffff_ffff && declared(scan, batch, tag == Tag::Def);
+    if taken {
+        batch.records.push(Record { tag, id: 0, a: at as u32, b: 0, c: 0, d: 0 });
+    } else {
+        batch.words.truncate(at);
+    }
+    batch.lists.clear();
+    taken
+}
+
+/// The words of such a declaration. See `Tag::Axiom`.
+#[inline(always)]
+fn declared(scan: &mut Scan, batch: &mut Batch, is_def: bool) -> bool {
+    let at = batch.words.len();
+    scan.at += 7;
+    if !passes(scan, b"{\"all\":[") || !list(scan, &mut batch.lists) || !scan.room(ROOM) {
+        return false;
+    }
+    // As `value` has it: 0 for opaque, 1 for an abbreviation, or a height and 2.
+    let mut hint = 0;
+    if is_def {
+        if !passes(scan, b",\"hints\":") {
+            return false;
+        }
+        if passes(scan, b"{\"regular\":") {
+            let Some(height) = scan.quick() else { return false };
+            if height >= 0xffff_fffe || !scan.eat(b'}') {
+                return false;
+            }
+            hint = height + 2;
+        } else if passes(scan, b"\"abbrev\"") {
+            hint = 1;
+        } else if !passes(scan, b"\"opaque\"") {
+            return false;
+        }
+    }
+    batch.words.extend_from_slice(&[0, 0, 0, 0, hint, 0]);
+    if !passes(scan, b",\"levelParams\":[") || !list(scan, &mut batch.words) || !scan.room(ROOM) {
+        return false;
+    }
+    let count = batch.words.len() - at - 6;
+    if !passes(scan, b",\"name\":") {
+        return false;
+    }
+    let Some(name) = scan.quick() else { return false };
+    if is_def && !passes(scan, b",\"safety\":\"safe\"") || !passes(scan, b",\"type\":") {
+        return false;
+    }
+    let Some(ty) = scan.quick() else { return false };
+    if !passes(scan, b",\"value\":") {
+        return false;
+    }
+    let Some(value) = scan.quick() else { return false };
+    if !both_close(scan) || count > 0xffff_ffff || batch.lists.len() > 0xffff_ffff {
+        return false;
+    }
+    batch.words[at] = name;
+    batch.words[at + 1] = ty;
+    batch.words[at + 2] = value;
+    batch.words[at + 5] = count as u32;
+    batch.words.push(batch.lists.len() as u32);
+    batch.words.extend_from_slice(&batch.lists);
+    true
+}
+
+/// `{"ie":N,"letE":{"body":N,"name":N,"nondep":false,"type":N,"value":N}}` and
+/// `{"ie":N,"proj":{"idx":N,"struct":N,"typeName":N}}`, whose first six bytes are known.
+fn let_or_projection(scan: &mut Scan, batch: &mut Batch) -> bool {
+    scan.at += 6;
+    let Some(id) = scan.quick() else { return false };
+    let record = if passes(scan, b",\"letE\":{\"body\":") {
+        let Some(body) = scan.quick() else { return false };
+        if !passes(scan, b",\"name\":") {
+            return false;
+        }
+        let Some(name) = scan.quick() else { return false };
+        let tag = if passes(scan, b",\"nondep\":false") {
+            Tag::Let
+        } else if passes(scan, b",\"nondep\":true") {
+            Tag::LetNondep
+        } else {
+            return false;
+        };
+        if !passes(scan, b",\"type\":") {
+            return false;
+        }
+        let Some(ty) = scan.quick() else { return false };
+        if !passes(scan, b",\"value\":") {
+            return false;
+        }
+        let Some(value) = scan.quick() else { return false };
+        Record { tag, id, a: ty, b: value, c: body, d: name }
+    } else if passes(scan, b",\"proj\":{\"idx\":") {
+        let Some(index) = scan.quick() else { return false };
+        if !passes(scan, b",\"struct\":") {
+            return false;
+        }
+        let Some(of) = scan.quick() else { return false };
+        if !passes(scan, b",\"typeName\":") {
+            return false;
+        }
+        let Some(structure) = scan.quick() else { return false };
+        Record { tag: Tag::Proj, id, a: structure, b: index, c: of, d: 0 }
+    } else {
+        return false;
+    };
+    if !both_close(scan) {
+        return false;
+    }
+    batch.records.push(record);
+    batch.row = id as u64;
+    true
+}
+
+/// `{"il":N,"max":[N,N]}`, `{"il":N,"imax":[N,N]}` and `{"il":N,"succ":N}`, whose first six bytes
+/// are known.
+fn level(scan: &mut Scan, batch: &mut Batch) -> bool {
+    scan.at += 6;
+    let Some(id) = scan.quick() else { return false };
+    let record = if passes(scan, b",\"succ\":") {
+        let Some(of) = scan.quick() else { return false };
+        Record { tag: Tag::LevelSucc, id, a: of, b: 0, c: 0, d: 0 }
+    } else {
+        let tag = if passes(scan, b",\"max\":[") {
+            Tag::LevelMax
+        } else if passes(scan, b",\"imax\":[") {
+            Tag::LevelIMax
+        } else {
+            return false;
+        };
+        let Some(a) = scan.quick() else { return false };
+        if !scan.eat(b',') {
+            return false;
+        }
+        let Some(b) = scan.quick() else { return false };
+        if !scan.eat(b']') {
+            return false;
+        }
+        Record { tag, id, a, b, c: 0, d: 0 }
+    };
+    if !closes(scan) {
+        return false;
+    }
+    batch.records.push(record);
+    true
 }
 
 /// `{"const":{"name":N,"us":[N,N]},"ie":N}`, whose first eight bytes are known.
@@ -1038,12 +1234,13 @@ fn constant(scan: &mut Scan, batch: &mut Batch) -> bool {
     }
     scan.at += 7;
     let start = batch.words.len();
-    if start <= 0xffff_ffff && levels(scan, batch) && scan.eight(0) & SEVEN == eight(b"},\"ie\":\0") {
+    if start <= 0xffff_ffff && list(scan, &mut batch.words) && scan.eight(0) & SEVEN == eight(b"},\"ie\":\0") {
         scan.at += 7;
         if let Some(id) = scan.quick() {
             if closes(scan) {
                 let count = (batch.words.len() - start) as u32;
                 batch.records.push(Record { tag: Tag::Const, id, a: name, b: start as u32, c: count, d: 0 });
+                batch.row = id as u64;
                 return true;
             }
         }
@@ -1065,13 +1262,22 @@ fn usual(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
         return function_type(scan, batch);
     }
     if first & SIX == eight(b"{\"ie\":\0\0") {
-        return function(scan, batch);
+        return function(scan, batch) || let_or_projection(scan, batch);
     }
     if first & SIX == eight(b"{\"in\":\0\0") {
         return name(scan, batch);
     }
     if first == eight(b"{\"const\"") {
         return constant(scan, batch);
+    }
+    if first == eight(b"{\"thm\":{") {
+        return declaration(scan, batch, Tag::Thm);
+    }
+    if first == eight(b"{\"def\":{") {
+        return declaration(scan, batch, Tag::Def);
+    }
+    if first & SIX == eight(b"{\"il\":\0\0") {
+        return level(scan, batch);
     }
     false
 }
@@ -1100,17 +1306,20 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
             scan.at = start;
             scan.fault = false;
             if let Err(what) = general(&mut scan, batch) {
-                batch.line = line + batch.pairs.len();
+                batch.line = line + batch.more();
                 batch.refused = Some(what);
                 batch.fault = scan.fault;
                 if scan.dirty && batch.dirty == 0 {
-                    batch.dirty = line + batch.pairs.len() + 1;
+                    batch.dirty = line + batch.more() + 1;
                 }
                 return false;
             }
+            if runs {
+                batch.run_of_one();
+            }
         }
         if scan.dirty && batch.dirty == 0 {
-            batch.dirty = line + batch.pairs.len() + 1;
+            batch.dirty = line + batch.more() + 1;
         }
         if !scan.next_line() {
             return true;

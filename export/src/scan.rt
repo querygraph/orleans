@@ -4,6 +4,8 @@
 //! a newline, `at` is below its length, and `at` only moves past a byte that isn't a newline.
 //! JSON has no raw newline inside a value, so a scan can't leave its line.
 
+use std::simd::prelude::*;
+
 #[derive(Drop)]
 pub struct Scan<'a> {
     pub bytes: &'a [u8],
@@ -310,6 +312,30 @@ impl<'a> Scan<'a> {
             k += 1;
         }
         Some(code)
+    }
+
+    /// `string` for one of fewer than 32 bytes that are all plain ASCII, with 33 bytes of room.
+    /// Leaves everything as it was if the next isn't.
+    #[inline(always)]
+    pub fn short(&mut self, out: &mut Vec<u8>) -> bool {
+        if !self.room(33) || self.peek() != b'"' {
+            return false;
+        }
+        unsafe {
+            let bytes = (self.bytes.as_ptr().add(self.at + 1) as *const Simd<u8, 32>).read_unaligned();
+            // A byte from 0x80 on is negative here, so it is below 0x20 too.
+            let odd = bytes.simd_eq(Simd::splat(b'"')) | bytes.simd_eq(Simd::splat(b'\\')) | bytes.cast_signed().simd_lt(Simd::splat(0x20));
+            let count = odd.to_bitmask().trailing_zeros() as usize;
+            if count >= 32 || *self.bytes.get_unchecked(self.at + 1 + count) != b'"' {
+                return false;
+            }
+            out.reserve(32);
+            let end = out.len();
+            (out.as_mut_ptr().add(end) as *mut Simd<u8, 32>).write_unaligned(bytes);
+            out.set_len(end + count);
+            self.at += count + 2;
+        }
+        true
     }
 
     /// A string, appended to `out` without its escapes. A lone surrogate is refused.

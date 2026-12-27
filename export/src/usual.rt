@@ -8,6 +8,8 @@
 
 use crate::record::{Batch, Record, Tag};
 use crate::scan::Scan;
+use std::mem::transmute;
+use std::simd::prelude::*;
 
 /// More than any of these lines has up to the end of its last number, with eight bytes to spare.
 pub const ROOM: usize = 200;
@@ -71,72 +73,270 @@ unsafe fn digits(p: *const u8) -> Option<(u32, *const u8)> {
     Some((eight_digits(x << (64 - bits)) as u32, p.add((bits >> 3) as usize)))
 }
 
-/// How a line ends whose id is known, from the end of its last operand on: `},"ie":N}`.
-#[derive(Clone, Copy, Drop)]
-struct Ending {
-    /// The first bytes, those of `mask`, and in a nine-digit id's ending its first digit.
-    lead: u64,
-    mask: u64,
-    /// Where the last eight bytes start that are before the closing brace, and what they are.
-    at: usize,
-    last: u64,
-    /// The bit at which the last byte starts that `last` has of the id's first digit but one of nine.
-    low: u32,
-}
-
-/// The ending for an id of nine digits at most. For any other, one that no line has.
-#[inline(never)]
-fn ending(id: u64) -> Ending {
-    let mut rest = id;
-    let mut last = 0;
-    let mut low = 64;
-    while low > 0 && (rest != 0 || low == 64) {
-        low -= 8;
-        last |= (b'0' as u64 + rest % 10) << low;
-        rest /= 10;
-    }
-    let count = (64 - low) / 8;
-    if rest > 9 {
-        return Ending { lead: 0, mask: 0xff, at: 0, last: 0, low: 0 };
-    }
-    if rest != 0 {
-        return Ending { lead: ID | (b'0' as u64 + rest) << 56, mask: 0xffff_ffff_ffff_ffff, at: 8, last, low };
-    }
-    // Before a shorter id's digits are the last bytes of what precedes it.
-    if count < 8 {
-        last |= ID >> (8 * (count - 1));
-    }
-    Ending { lead: ID, mask: SEVEN, at: count as usize - 1, last, low }
-}
-
-/// The digits of the next number, where the last one of `last` went past 9; or 0, if it has
-/// another count of digits, or another first of nine.
-#[inline(never)]
-fn carried(last: u64, low: u32) -> u64 {
-    let mut last = last;
-    let mut at = 56;
-    while (last >> at) & 0xff == b'9' as u64 + 1 {
-        if at == low {
-            return 0;
-        }
-        last = last - (10 << at) + (1 << (at - 8));
-        at -= 8;
-    }
-    last
-}
-
-/// `{"app":{"arg":N,"fn":N`: the function, the argument, and where they end.
+/// Sixteen bytes from `p` on.
 #[inline(always)]
-unsafe fn operands(p: *const u8) -> Option<(u32, u32, *const u8)> {
-    if word(p) != eight(b"{\"app\":{") || word(p.add(6)) != eight(b":{\"arg\":") {
+unsafe fn sixteen(p: *const u8) -> Simd<u8, 16> {
+    (p as *const Simd<u8, 16>).read_unaligned()
+}
+
+/// Thirty-two bytes from `p` on.
+#[inline(always)]
+unsafe fn thirty_two(p: *const u8) -> Simd<u8, 32> {
+    (p as *const Simd<u8, 32>).read_unaligned()
+}
+
+/// For each of the 32 bytes from `p` on whether it is a digit, the first the lowest bit.
+#[inline(always)]
+unsafe fn digits_among(p: *const u8) -> u64 {
+    // The digits and 80 are the ten lowest of the signed bytes.
+    let moved = (thirty_two(p) + Simd::splat(80)).cast_signed();
+    moved.simd_lt(Simd::splat(-118)).to_bitmask()
+}
+
+/// 1 for a count of digits that a number has here, from one to nine.
+static COUNTS: [u8; 72] = counts();
+
+const fn counts() -> [u8; 72] {
+    let mut all = [0; 72];
+    let mut n = 1;
+    while n <= 9 {
+        all[n] = 1;
+        n += 1;
+    }
+    all
+}
+
+/// From `n` on, sixteen bytes that leave of a text's last sixteen only the values of `n` digits.
+static VALUES: [u8; 32] = values();
+
+const fn values() -> [u8; 32] {
+    let mut all = [0; 32];
+    let mut n = 16;
+    while n < 32 {
+        all[n] = 15;
+        n += 1;
+    }
+    all
+}
+
+/// The number that each four of these digits are.
+#[inline(always)]
+fn fours(digits: Simd<u8, 16>) -> Simd<u32, 4> {
+    let twos: Simd<u16, 8> = unsafe { transmute(digits) };
+    let twos = (twos * Simd::splat(2561)) >> Simd::splat(8);
+    let fours: Simd<u32, 4> = unsafe { transmute(twos) };
+    (fours * Simd::splat(6_553_601)) >> Simd::splat(16)
+}
+
+/// The numbers that end before `x` and before `y`, of `m` and `n` digits, nine at most: that before
+/// `y` in the low half.
+#[inline(always)]
+unsafe fn both(x: *const u8, m: usize, y: *const u8, n: usize) -> u64 {
+    let x = fours(sixteen(x.sub(16)) & sixteen(VALUES.as_ptr().add(m)));
+    let y = fours(sixteen(y.sub(16)) & sixteen(VALUES.as_ptr().add(n)));
+    let scale = Simd::from_array([0, 100_000_000, 10_000, 1]);
+    let (ends, starts) = (y * scale).interleave(x * scale);
+    let [a, b] = transmute::<Simd<u32, 4>, [u64; 2]>(ends + starts);
+    a.wrapping_add(b)
+}
+
+/// `N,"fn":N` at `p`: the function in the low half and the argument in the high one, and where
+/// they end. The sixteen bytes before the second byte are the text's too.
+#[inline(always)]
+unsafe fn operands(p: *const u8) -> Option<(u64, *const u8)> {
+    // After the 32 bytes there is none.
+    let others = !digits_among(p);
+    let m = others.trailing_zeros() as usize;
+    let n = (others >> m >> 6).trailing_zeros() as usize;
+    if COUNTS.get_unchecked(m) & COUNTS.get_unchecked(n) == 0 {
         return None;
     }
-    let Some((argument, q)) = digits(p.add(14)) else { return None };
-    if word(q) & SIX != eight(b",\"fn\":\0\0") {
+    let x = p.add(m);
+    if word(x) << 16 != eight(b"\0\0,\"fn\":") {
         return None;
     }
-    let Some((function, q)) = digits(q.add(6)) else { return None };
-    Some((function, argument, q))
+    let y = x.add(6 + n);
+    Some((both(x, m, y, n), y))
+}
+
+/// What stands between the last number of an application and the first of the next line, if that
+/// is one too: `},"ie":N}`, a newline and `{"app":{"arg":`. These are 32 bytes for nine digits.
+#[derive(Clone, Copy, Drop)]
+pub struct Between {
+    text: [u8; 32],
+    /// 1 at the last digit.
+    one: [u8; 32],
+    /// The row that ends so.
+    id: u64,
+    /// How many bytes of `text` count: 23 and the digits of `id`.
+    len: usize,
+    /// The bits of the bytes after these, and of those after the line's newline.
+    past: u64,
+    next: u64,
+}
+
+/// All bits: the texts are the same.
+const SAME: u64 = u64::MAX;
+/// The bytes of `text` before the digits, and after them.
+const BEFORE: &[u8; 7] = b"},\"ie\":";
+const AFTER: &[u8; 16] = b"}\n{\"app\":{\"arg\":";
+
+impl Between {
+    /// One that no line has: a digit doesn't follow a number.
+    pub const NONE: Between = Between { text: [b'0'; 32], one: [0; 32], id: 0, len: 32, past: 0, next: 0 };
+
+    /// For the row `id`, if that has nine digits at most.
+    #[inline(never)]
+    fn of(id: u64) -> Between {
+        let mut count = 1;
+        let mut rest = id / 10;
+        while rest != 0 {
+            rest /= 10;
+            count += 1;
+        }
+        if count > 9 {
+            return Between { id, ..Between::NONE };
+        }
+        let len = 23 + count;
+        let mut b = Between { text: [0; 32], one: [0; 32], id, len, past: SAME << len, next: SAME << (len - 14) };
+        let mut k = 0;
+        while k < 7 {
+            b.text[k] = BEFORE[k];
+            k += 1;
+        }
+        rest = id;
+        k = count;
+        while k > 0 {
+            k -= 1;
+            b.text[7 + k] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        while k < 16 {
+            b.text[7 + count + k] = AFTER[k];
+            k += 1;
+        }
+        b.one[6 + count] = 1;
+        b
+    }
+
+    /// Makes digits again of those that went past 9, by less than twenty. `id` is right already.
+    #[inline(never)]
+    fn carry(&mut self) {
+        let mut at = self.len - 17;
+        while self.text[at] > b'9' {
+            if at == 7 {
+                *self = Between::of(self.id);
+                return;
+            }
+            self.text[at] -= 10;
+            at -= 1;
+            self.text[at] += 1;
+        }
+    }
+
+    /// Goes on to the row `id`.
+    #[inline(always)]
+    fn go_to(&mut self, id: u64) {
+        let on = id.wrapping_sub(self.id);
+        self.id = id;
+        if on < 10 {
+            let at = self.len - 17;
+            let digit = unsafe { self.text.get_unchecked_mut(at) };
+            *digit += on as u8;
+            if *digit > b'9' {
+                self.carry();
+            }
+        } else {
+            *self = Between::of(id);
+        }
+    }
+
+    // The compiler makes a vector of an array lane by lane, so these go by the array's address.
+
+    #[inline(always)]
+    fn text(&self) -> Simd<u8, 32> {
+        unsafe { thirty_two(self.text.as_ptr()) }
+    }
+
+    #[inline(always)]
+    fn set_text(&mut self, text: Simd<u8, 32>) {
+        unsafe { (self.text.as_mut_ptr() as *mut Simd<u8, 32>).write_unaligned(text) }
+    }
+
+    /// A bit for each byte from `p` on that is `text`'s, the first the lowest, and those of the
+    /// bytes after the text.
+    #[inline(always)]
+    unsafe fn at(&self, p: *const u8, text: Simd<u8, 32>) -> u64 {
+        self.past | thirty_two(p).simd_eq(text).to_bitmask()
+    }
+}
+
+/// Reads rows that are applications and have the ids from `coming`'s on, each into a pair at `to`,
+/// and gives how many. `p` is the place of the first number of the first, and past the last one it
+/// is where the next line would have it. `coming` goes on to the row after them. No line is begun
+/// past `last`.
+#[inline(never)]
+unsafe fn rows(p: &mut *const u8, last: *const u8, to: *mut u64, coming: &mut Between) -> usize {
+    let first = to;
+    let mut to = to;
+    let mut at = *p;
+    let mut text = coming.text();
+    let mut one = thirty_two(coming.one.as_ptr());
+    loop {
+        let Some((pair, end)) = operands(at) else { break };
+        let mut same = coming.at(end, text);
+        if same != SAME {
+            if same | coming.next != SAME {
+                // A digit went past 9, or the row isn't right.
+                coming.set_text(text);
+                if coming.text[coming.len - 17] <= b'9' {
+                    break;
+                }
+                let id = coming.id;
+                coming.id += to.offset_from(first) as u64;
+                coming.carry();
+                coming.id = id;
+                text = coming.text();
+                one = thirty_two(coming.one.as_ptr());
+                same = coming.at(end, text);
+                if same | coming.next != SAME {
+                    break;
+                }
+            }
+            to.write_unaligned(pair);
+            to = to.add(1);
+            text = text + one;
+            at = end.add(coming.len);
+            if same != SAME || at > last {
+                break;
+            }
+            continue;
+        }
+        to.write_unaligned(pair);
+        to = to.add(1);
+        text = text + one;
+        at = end.add(coming.len);
+        if at > last {
+            break;
+        }
+    }
+    let count = to.offset_from(first) as usize;
+    coming.set_text(text);
+    coming.id += count as u64;
+    *p = at;
+    count
+}
+
+/// Makes `coming` the row that the application at `line` says it is.
+#[inline(never)]
+unsafe fn other_row(line: *const u8, coming: &mut Between) -> bool {
+    let Some((_, end)) = operands(line.add(14)) else { return false };
+    if word(end) & SEVEN != ID {
+        return false;
+    }
+    let Some((id, q)) = digits(end.add(7)) else { return false };
+    *coming = Between::of(id as u64);
+    two(q) == CLOSE
 }
 
 /// Reads `{"app":{"arg":N,"fn":N},"ie":N}`, and if `runs` also the lines after it that are
@@ -145,62 +345,74 @@ unsafe fn operands(p: *const u8) -> Option<(u32, u32, *const u8)> {
 /// newline; or where it was, and says so, if the line isn't one of these.
 #[inline(never)]
 pub fn applications(scan: &mut Scan, batch: &mut Batch, runs: bool) -> bool {
-    let bytes = scan.bytes;
-    let from = batch.pairs.len();
+    // `both` reads from the byte before the line on.
+    if scan.at == 0 {
+        return false;
+    }
     unsafe {
-        let start = bytes.as_ptr();
-        let Some((a, b, q)) = operands(start.add(scan.at)) else { return false };
-        if word(q) & SEVEN != ID {
+        let start = scan.bytes.as_ptr();
+        let line = start.add(scan.at);
+        if word(line) != eight(b"{\"app\":{") || word(line.add(6)) != eight(b":{\"arg\":") {
             return false;
         }
-        let Some((id, q)) = digits(q.add(7)) else { return false };
-        if two(q) != CLOSE {
-            return false;
-        }
-        // The newline before the line at hand.
-        let mut p = q.add(1);
-        let mut count = 0;
-        if runs && bytes.len() > ROOM {
-            let last = start.add(bytes.len() - ROOM - 1);
-            let out = batch.pairs.as_mut_ptr().add(from);
-            let mut end = ending(id as u64 + 1);
-            while p <= last {
-                let Some((a, b, q)) = operands(p.add(1)) else { break };
-                if word(q) & end.mask != end.lead || word(q.add(end.at)) != end.last || two(q.add(end.at + 8)) != CLOSE {
-                    break;
-                }
-                p = q.add(end.at + 9);
-                *out.add(count) = (a, b);
-                count += 1;
-                end.last += 1 << 56;
-                if end.last >= (b'9' as u64 + 1) << 56 {
-                    end.last = carried(end.last, end.low);
-                    if end.last == 0 {
-                        end = ending(id as u64 + 1 + count as u64);
-                    }
-                }
+        let from = batch.pairs.len();
+        let mut alone = 0u64;
+        let (last, to) = if runs {
+            (start.add(scan.bytes.len() - ROOM), batch.pairs.as_mut_ptr().add(from) as *mut u64)
+        } else {
+            (start, &mut alone as *mut u64)
+        };
+        let coming = &mut batch.coming;
+        coming.go_to(batch.row + 1);
+        let mut p = line.add(14);
+        let mut count = rows(&mut p, last, to, coming);
+        if count == 0 {
+            if !other_row(line, coming) {
+                return false;
             }
-            batch.pairs.set_len(from + count);
+            count = rows(&mut p, last, to, coming);
+            if count == 0 {
+                return false;
+            }
         }
-        let c = if runs { from as u32 } else { 0 };
-        batch.records.push(Record { tag: Tag::App, id, a, b, c, d: count as u32 });
-        scan.at = p as usize - start as usize;
+        batch.row = coming.id - 1;
+        let id = ((coming.id - count as u64) & 0xffff_ffff) as u32;
+        if runs {
+            batch.pairs.set_len(from + count);
+            batch.runs += 1;
+            batch.records.push(Record { tag: Tag::App, id, a: 0, b: 0, c: from as u32, d: (count - 1) as u32 });
+        } else {
+            batch.records.push(Record { tag: Tag::App, id, a: (alone & 0xffff_ffff) as u32, b: (alone >> 32) as u32, c: 0, d: 0 });
+        }
+        scan.at = p as usize - 15 - start as usize;
     }
     true
 }
 
-/// What `{"binderInfo":"WORD","body":N,"name":N,"type":N}` says.
+/// Where a number ends in a line, and how many digits it has.
+#[derive(Clone, Copy, Drop)]
+struct Number {
+    end: *const u8,
+    count: usize,
+}
+
+/// `both` for two of them: the first in the high half.
+#[inline(always)]
+unsafe fn numbers(high: Number, low: Number) -> u64 {
+    both(high.end, high.count, low.end, low.count)
+}
+
+/// What `{"binderInfo":"WORD","body":N,"name":N,"type":N` says.
 #[derive(Clone, Copy, Drop)]
 struct Binder {
     info: u32,
-    body: u32,
-    name: u32,
-    ty: u32,
+    body: Number,
+    name: Number,
+    ty: Number,
 }
 
-/// The object at `p`, and where it ends.
 #[inline(always)]
-unsafe fn binder(p: *const u8) -> Option<(Binder, *const u8)> {
+unsafe fn binder(p: *const u8) -> Option<Binder> {
     if word(p) != eight(b"{\"binder") || word(p.add(7)) != eight(b"rInfo\":\"") {
         return None;
     }
@@ -220,40 +432,72 @@ unsafe fn binder(p: *const u8) -> Option<(Binder, *const u8)> {
     if word(p) != eight(b",\"body\":") {
         return None;
     }
-    let Some((body, p)) = digits(p.add(8)) else { return None };
-    if word(p) != eight(b",\"name\":") {
+    // Three numbers of nine digits and the sixteen bytes between them are in these 64.
+    let p = p.add(8);
+    let others = !(digits_among(p) | digits_among(p.add(32)) << 32);
+    let k = others.trailing_zeros();
+    let others = others.wrapping_shr(k + 8);
+    let m = others.trailing_zeros();
+    let others = others.wrapping_shr(m + 8);
+    let n = others.trailing_zeros();
+    if COUNTS.get_unchecked(k as usize) & COUNTS.get_unchecked(m as usize) & COUNTS.get_unchecked(n as usize) == 0 {
         return None;
     }
-    let Some((name, p)) = digits(p.add(8)) else { return None };
-    if word(p) != eight(b",\"type\":") {
+    let body = Number { end: p.add(k as usize), count: k as usize };
+    let name = Number { end: body.end.add(8 + m as usize), count: m as usize };
+    let ty = Number { end: name.end.add(8 + n as usize), count: n as usize };
+    if word(body.end) != eight(b",\"name\":") || word(name.end) != eight(b",\"type\":") {
         return None;
     }
-    let Some((ty, p)) = digits(p.add(8)) else { return None };
-    if *p != b'}' {
+    Some(Binder { info, body, name, ty })
+}
+
+/// The number at `p`, if it has nine digits at most.
+#[inline(always)]
+unsafe fn number(p: *const u8) -> Option<Number> {
+    let count = (!digits_among(p)).trailing_zeros() as usize;
+    if *COUNTS.get_unchecked(count) == 0 {
         return None;
     }
-    Some((Binder { info, body, name, ty }, p.add(1)))
+    Some(Number { end: p.add(count), count })
+}
+
+/// Pushes the record of a function or a function type and leaves the scanner at the newline.
+#[inline(always)]
+unsafe fn push_binder(scan: &mut Scan, batch: &mut Batch, tag: Tag, id: Number, b: Binder, newline: *const u8) {
+    let first = numbers(id, b.name);
+    let second = numbers(b.body, b.ty);
+    batch.row = first >> 32;
+    batch.records.push(Record {
+        tag,
+        id: (first >> 32) as u32,
+        a: (first & 0xffff_ffff) as u32,
+        b: (second & 0xffff_ffff) as u32,
+        c: (second >> 32) as u32,
+        d: b.info,
+    });
+    scan.at = newline as usize - scan.bytes.as_ptr() as usize;
 }
 
 /// Reads `{"forallE":{..},"ie":N}`, or says that the line isn't one of these.
 #[inline(never)]
 pub fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
     unsafe {
-        let start = scan.bytes.as_ptr();
-        let p = start.add(scan.at);
+        let p = scan.bytes.as_ptr().add(scan.at);
         if word(p) != eight(b"{\"forall") || word(p.add(3)) != eight(b"orallE\":") {
             return false;
         }
-        let Some((b, p)) = binder(p.add(11)) else { return false };
-        if word(p) & SIX != eight(b",\"ie\":\0\0") {
+        let Some(b) = binder(p.add(11)) else { return false };
+        let p = b.ty.end;
+        if word(p) & SEVEN != ID {
             return false;
         }
-        let Some((id, p)) = digits(p.add(6)) else { return false };
-        if two(p) != CLOSE {
+        // `both` reads sixteen bytes before the end of a number, which are the line's.
+        let Some(id) = number(p.add(7)) else { return false };
+        if two(id.end) != CLOSE {
             return false;
         }
-        batch.records.push(Record { tag: Tag::Pi, id, a: b.name, b: b.ty, c: b.body, d: b.info });
-        scan.at = p.add(1) as usize - start as usize;
+        push_binder(scan, batch, Tag::Pi, id, b, id.end.add(1));
     }
     true
 }
@@ -261,77 +505,120 @@ pub fn function_type(scan: &mut Scan, batch: &mut Batch) -> bool {
 /// Reads `{"ie":N,"lam":{..}}`, or says that the line isn't one of these.
 #[inline(never)]
 pub fn function(scan: &mut Scan, batch: &mut Batch) -> bool {
+    // `both` reads up to nine bytes before the line.
+    if scan.at < 16 {
+        return false;
+    }
     unsafe {
-        let start = scan.bytes.as_ptr();
-        let p = start.add(scan.at);
+        let p = scan.bytes.as_ptr().add(scan.at);
         if word(p) & SIX != eight(b"{\"ie\":\0\0") {
             return false;
         }
-        let Some((id, p)) = digits(p.add(6)) else { return false };
-        if word(p) != eight(b",\"lam\":{") {
+        let Some(id) = number(p.add(6)) else { return false };
+        if word(id.end) != eight(b",\"lam\":{") {
             return false;
         }
-        let Some((b, p)) = binder(p.add(7)) else { return false };
-        if two(p) != CLOSE {
+        let Some(b) = binder(id.end.add(7)) else { return false };
+        let p = b.ty.end;
+        if *p != b'}' || two(p.add(1)) != CLOSE {
             return false;
         }
-        batch.records.push(Record { tag: Tag::Lam, id, a: b.name, b: b.ty, c: b.body, d: b.info });
-        scan.at = p.add(1) as usize - start as usize;
+        push_binder(scan, batch, Tag::Lam, id, b, p.add(2));
     }
     true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{carried, digits, ending, ID};
+    use super::{digits, function, function_type, operands, Between};
+    use crate::record::{Batch, Tag};
+    use crate::scan::Scan;
 
-    /// The bytes that `ending` says a line has from its last operand on, up to the brace.
-    fn says(id: u64) -> bool {
-        let text = format!("}},\"ie\":{}}}", id);
-        let bytes = text.as_bytes();
-        let end = ending(id);
-        let mut k = 0;
-        while k < 8 {
-            if (end.mask >> (8 * k)) & 0xff != 0 && bytes[k] != ((end.lead >> (8 * k)) & 0xff) as u8 {
-                return false;
-            }
-            if bytes[end.at + k] != ((end.last >> (8 * k)) & 0xff) as u8 {
-                return false;
-            }
-            k += 1;
-        }
-        // Every byte before the brace is one of these, and the brace is next.
-        end.at + 9 == bytes.len() && end.lead & 0xff_ffff_ffff_ffff == ID
+    /// Whether this is what a file has after the row `id`'s last number.
+    fn is_right(b: &Between, id: u64) -> bool {
+        let text = format!("}},\"ie\":{}}}\n{{\"app\":{{\"arg\":", id);
+        b.id == id && b.len == text.len() && &b.text[..b.len] == text.as_bytes()
     }
 
     #[test]
-    fn endings_are_the_lines_own() {
+    fn what_is_between_two_rows_is_the_files_own() {
         let mut ten = 1u64;
         while ten <= 100_000_000 {
             for id in [ten - 1, ten, ten + 1, ten + 9, ten * 5, ten * 9, ten * 10 - 1] {
-                assert!(says(id), "{}", id);
+                assert!(is_right(&Between::of(id), id), "{}", id);
             }
             ten *= 10;
         }
-        assert!(!says(1_000_000_000));
+        assert!(Between::of(1_000_000_000).text[0] == b'0');
     }
 
     #[test]
-    fn a_carry_gives_the_next_numbers_ending() {
+    fn going_on_gives_the_next_rows_text() {
         for from in [1u64, 95, 990, 9_985, 99_990, 999_980, 9_999_970, 99_999_960, 100_000_000, 199_999_950, 123_456_789] {
-            let mut id = from;
-            let mut end = ending(id);
-            while id < from + 200 {
-                id += 1;
-                end.last += 1 << 56;
-                if end.last >= 0x3a << 56 {
-                    end.last = carried(end.last, end.low);
-                    if end.last == 0 {
-                        end = ending(id);
-                    }
+            for step in [1u64, 2, 3, 9, 10, 11] {
+                let mut id = from;
+                let mut b = Between::of(id);
+                while id < from + 200 {
+                    id += step;
+                    b.go_to(id);
+                    assert!(is_right(&b, id), "{} by {}", id, step);
                 }
-                let new = ending(id);
-                assert!(end.last == new.last && end.lead == new.lead && end.at == new.at && end.mask == new.mask, "{}", id);
+            }
+        }
+    }
+
+    #[test]
+    fn two_numbers_at_once_are_what_each_is() {
+        let numbers = [0u64, 7, 10, 99, 123, 4_567, 89_012, 345_678, 9_012_345, 12_345_678, 99_999_999, 100_000_000, 987_654_321, 999_999_999];
+        for x in numbers {
+            for y in numbers {
+                let text = format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":1234567}}\n                                ", x, y);
+                let p = text.as_ptr();
+                let found = unsafe { operands(p.add(14)) };
+                let Some((pair, end)) = found else {
+                    assert!(false, "{}", text);
+                    return;
+                };
+                assert!(pair == x << 32 | y, "{}", text);
+                assert!(end as usize - p as usize == text.len() - 32 - 16, "{}", text);
+            }
+        }
+        for (x, y) in [("", "1"), ("1", ""), ("1234567890", "1"), ("1", "1234567890"), ("12345678901234567890", "1"), ("a", "1"), ("1", "-1"), ("1.", "1"), ("1 ", "1")] {
+            let text = format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":1234567}}\n                                ", x, y);
+            assert!(unsafe { operands(text.as_ptr().add(14)) }.is_none(), "{}", text);
+        }
+    }
+
+    #[test]
+    fn four_numbers_at_once_are_what_each_is() {
+        let numbers = [0u64, 7, 10, 99, 123, 4_567, 89_012, 345_678, 9_012_345, 12_345_678, 99_999_999, 100_000_000, 987_654_321, 999_999_999];
+        let infos = ["default", "implicit", "strictImplicit", "instImplicit"];
+        let mut seed = 1u64;
+        for info in 0..4usize {
+            let mut k = 0;
+            while k < 400 {
+                k += 1;
+                let mut four = [0u64; 4];
+                for one in &mut four {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    *one = numbers[((seed >> 40) % 14) as usize];
+                }
+                let [id, name, ty, body] = four;
+                let inner = format!("{{\"binderInfo\":\"{}\",\"body\":{},\"name\":{},\"type\":{}}}", infos[info], body, name, ty);
+                let before = "{\"bvar\":0,\"ie\":0}\n";
+                let after = "                                                                                                                                                                                                                ";
+                for lam in [false, true] {
+                    let line = if lam { format!("{{\"ie\":{},\"lam\":{}}}\n", id, inner) } else { format!("{{\"forallE\":{},\"ie\":{}}}\n", inner, id) };
+                    let text = format!("{}{}{}", before, line, after);
+                    let mut scan = Scan::new(text.as_bytes(), 0);
+                    scan.at = before.len();
+                    let mut batch = Batch::new();
+                    let taken = if lam { function(&mut scan, &mut batch) } else { function_type(&mut scan, &mut batch) };
+                    assert!(taken && scan.at == before.len() + line.len() - 1, "{}", line);
+                    let r = batch.records[0];
+                    assert!(r.tag == if lam { Tag::Lam } else { Tag::Pi }, "{}", line);
+                    assert!(r.id as u64 == id && r.a as u64 == name && r.b as u64 == ty && r.c as u64 == body && r.d as usize == info, "{}", line);
+                }
             }
         }
     }
