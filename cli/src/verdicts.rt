@@ -42,18 +42,30 @@ const CASES: [(&str, &str); 29] = [
     ("bad_value_too_large", include_str!("cases/bad_value_too_large.ndjson")),
 ];
 
+/// The same for files of format 3.1 and Lean 4.37. `tests/oracle/older/Older.lean` is where they come from.
+const OLDER: [(&str, &str); 9] = [
+    ("good_older", include_str!("cases/older/good_older.ndjson")),
+    ("bad_field", include_str!("cases/older/bad_field.ndjson")),
+    ("bad_field_of_some", include_str!("cases/older/bad_field_of_some.ndjson")),
+    ("bad_field_of_some_said_large", include_str!("cases/older/bad_field_of_some_said_large.ndjson")),
+    ("bad_quotient", include_str!("cases/older/bad_quotient.ndjson")),
+    ("bad_quotient_of_proposition", include_str!("cases/older/bad_quotient_of_proposition.ndjson")),
+    ("bad_reach", include_str!("cases/older/bad_reach.ndjson")),
+    ("bad_recursive_eta", include_str!("cases/older/bad_recursive_eta.ndjson")),
+    ("bad_recursive_eta_unsaid", include_str!("cases/older/bad_recursive_eta_unsaid.ndjson")),
+];
+
 /// Whether Orleans takes the file, asking these kernels, or nothing if it can't say.
 #[unconfined]
 fn verdict(text: &str, kernels: Kernels, threads: usize) -> Option<bool> {
     let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
-    assert!(info.lean_4_38);
-    verdict_of(&mut store, kernels, threads, &[])
+    verdict_of(&mut store, info.lean_4_38, kernels, threads, &[])
 }
 
 /// The same for what the file holds, of which K2 has accepted the declarations `early`.
 #[unconfined]
-fn verdict_of(store: &mut Store, kernels: Kernels, threads: usize, early: &[u32]) -> Option<bool> {
-    let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, early, tell: false };
+fn verdict_of(store: &mut Store, v438: bool, kernels: Kernels, threads: usize, early: &[u32]) -> Option<bool> {
+    let run = Run { v438, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, early, tell: false };
     let Ok(answer) = replay(store, &run, threads) else { return None };
     assert!(answer.disputed == 0, "K2 accepts what K0 doesn't");
     match answer.outcome {
@@ -74,6 +86,33 @@ fn verdicts_are_leans() {
     }
 }
 
+#[test]
+fn verdicts_on_older_files_are_leans() {
+    for (name, text) in OLDER {
+        let good = name.starts_with("good_");
+        // A type that says of itself wrongly that it isn't recursive: then Orleans has no verdict, and Lean refuses the file.
+        let leans = if name.ends_with("_unsaid") { None } else { Some(good) };
+        for kernels in [Kernels::K0, Kernels::K2First, Kernels::Both] {
+            for threads in [1, 3] {
+                assert!(verdict(text, kernels, threads) == leans, "{}, {} threads", name, threads);
+            }
+        }
+        let (early, answer) = verdict_after_early("orleans-older.ndjson", text, 300, 2);
+        assert!(answer == leans, "{} after an early start", name);
+        // It has 17 definitions and theorems.
+        assert!(early > 12 || !good, "K2 has accepted {} of the good ones", early);
+    }
+}
+
+/// Two values of `Unit × Unit` are equal by way of their pairs, and two functions into `Unit` by way of a third.
+/// Lean 4.37 doesn't find that, nor does K0 by its rules. K2 does (DESIGN.md 19, claim 18).
+#[test]
+fn k2_takes_equations_through_a_third_term() {
+    let text = include_str!("cases/older/units.ndjson");
+    assert!(verdict(text, Kernels::K0, 1) == Some(false));
+    assert!(verdict(text, Kernels::K2First, 1) == Some(true));
+}
+
 /// Lean computes a number here that takes more steps than K2 has, and refuses its size. K2's second try, in an order
 /// that isn't Lean's, would do without the number.
 #[test]
@@ -86,11 +125,10 @@ fn a_second_try_passes_no_number_by() {
 #[unconfined]
 fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> (usize, Option<bool>) {
     assert!(fs::write(path, text.as_bytes()).is_ok());
-    let early = Early::new(When::ToTheEnd, NAT_MAX_SIZE, false);
+    let early = Early::new(When::ToTheEnd, true, NAT_MAX_SIZE, false);
     let Ok((mut store, info)) = read_file_by(path, threads, 0, chunk, &early) else { panic!("the reader refuses it") };
-    assert!(info.lean_4_38);
     let early = early.accepted();
-    let answer = verdict_of(&mut store, Kernels::K2First, threads, &early);
+    let answer = verdict_of(&mut store, info.lean_4_38, Kernels::K2First, threads, &early);
     (early.len(), answer)
 }
 

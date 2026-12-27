@@ -260,14 +260,44 @@ pub struct Known {
     pub nat_ops: [u32; 14],
 }
 
+/// The characters of a string's literal, from the well-formed UTF-8 that the reader kept.
+pub fn code_points(bytes: &[u8]) -> Vec<u32> {
+    let mut points: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as u32;
+        let (more, mut c) = if b < 0x80 {
+            (0, b)
+        } else if b < 0xe0 {
+            (1, b & 0x1f)
+        } else if b < 0xf0 {
+            (2, b & 0x0f)
+        } else {
+            (3, b & 0x07)
+        };
+        let mut j = 0;
+        while j < more && i + 1 + j < bytes.len() {
+            c = (c << 6) | (bytes[i + 1 + j] as u32 & 0x3f);
+            j += 1;
+        }
+        points.push(c);
+        i += 1 + more;
+    }
+    points
+}
+
 impl Known {
-    /// The constants that Lean 4.38's kernel brings in though no term names them: the types of
-    /// literals, what a numeral and a byte array's literal are made of, and what `Nat.beq` and
-    /// `Nat.ble` give.
-    pub fn brought_in(&self) -> [u32; 12] {
+    /// The constants that Lean's kernel brings in though no term names them: the types of literals,
+    /// what `Nat.beq` and `Nat.ble` give, and what a numeral is made of, and a byte array's literal
+    /// in Lean 4.38 or a string's in 4.37.
+    pub fn brought_in(&self, v438: bool) -> [u32; 12] {
+        let last = if v438 {
+            [self.byte_array, self.array_mk, self.uint8, self.uint8_of_nat]
+        } else {
+            [self.char, self.char_of_nat, self.string_of_list, NONE]
+        };
         [
-            self.nat, self.nat_zero, self.nat_succ, self.string, self.byte_array, self.bool_true, self.bool_false, self.list_nil, self.list_cons, self.array_mk,
-            self.uint8, self.uint8_of_nat,
+            self.nat, self.nat_zero, self.nat_succ, self.string, self.bool_true, self.bool_false, self.list_nil, self.list_cons, last[0], last[1], last[2], last[3],
         ]
     }
 }
@@ -1680,29 +1710,7 @@ impl Checker {
         let cons = self.terms.constant(s, &self.levels, k.list_cons, &[0])?;
         let nil = self.terms.app(s, &self.levels, nil, char)?;
         let cons = self.terms.app(s, &self.levels, cons, char)?;
-        // The code points, from the well-formed UTF-8 that the reader kept.
-        let mut points: Vec<u32> = Vec::new();
-        let bytes = &s.text[t.a as usize..(t.a + t.b) as usize];
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i] as u32;
-            let (more, mut c) = if b < 0x80 {
-                (0, b)
-            } else if b < 0xe0 {
-                (1, b & 0x1f)
-            } else if b < 0xf0 {
-                (2, b & 0x0f)
-            } else {
-                (3, b & 0x07)
-            };
-            let mut j = 0;
-            while j < more && i + 1 + j < bytes.len() {
-                c = (c << 6) | (bytes[i + 1 + j] as u32 & 0x3f);
-                j += 1;
-            }
-            points.push(c);
-            i += 1 + more;
-        }
+        let points = code_points(&s.text[t.a as usize..(t.a + t.b) as usize]);
         let mut r = nil;
         let mut i = points.len();
         while i > 0 {

@@ -869,7 +869,7 @@ impl Course<'_> {
     fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
         self.touch(part);
         let mut desk = self.desk();
-        let mut hand = beside.hand();
+        let mut hand = beside.hand(self.strict);
         while !self.failed.load(Ordering::Relaxed) {
             let meanwhile = Meanwhile { course: self, at: desk.at, step: desk.step };
             if self.is_ready(desk.at, desk.step) {

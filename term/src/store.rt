@@ -831,4 +831,45 @@ impl Store {
         self.words(&rules[..at])?;
         self.declare(Decl { kind: DeclKind::Rec, flags, hint: 0, name, params: 0, ty, value: 0, more, block }, params)
     }
+
+    /// Format 3.1 doesn't say what a type offers, as 3.2 does. This works it out for the block that begins at the
+    /// declaration `first`: a type eliminates into every universe if its recursor has a parameter more than the type. Then it has
+    /// projections if it has one constructor and no indices, and eta if it isn't recursive either.
+    ///
+    /// In Lean 4.37 a type has projections and eta without large elimination too. It gets no flag here,
+    /// so K2 leaves such a term to K0. K0 goes by 4.37's own rules and not by these flags.
+    pub fn works_out_flags(&mut self, first: usize) {
+        // Types, constructors and recursors stand in the order that the file has them in.
+        let (mut own, mut its) = (0, u32::MAX);
+        let mut d = first;
+        while d < self.decls.len() {
+            let count = self.lists[self.decls[d].params as usize];
+            if self.decls[d].kind == DeclKind::Induct && count > own {
+                own = count;
+            }
+            if self.decls[d].kind == DeclKind::Rec && count < its {
+                its = count;
+            }
+            d += 1;
+        }
+        if its == u32::MAX || its <= own {
+            return;
+        }
+        d = first;
+        while d < self.decls.len() {
+            if self.decls[d].kind == DeclKind::Induct {
+                let more = self.decls[d].more as usize;
+                let constructors = self.lists[more + 4 + self.lists[more + 3] as usize];
+                let mut flags = decl::HAS_LARGE_ELIM;
+                if constructors == 1 && self.lists[more + 1] == 0 {
+                    flags |= decl::HAS_PROJECTIONS;
+                    if self.decls[d].flags & decl::IS_REC == 0 {
+                        flags |= decl::HAS_ETA;
+                    }
+                }
+                self.decls[d].flags |= flags;
+            }
+            d += 1;
+        }
+    }
 }

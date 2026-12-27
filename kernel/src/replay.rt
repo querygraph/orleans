@@ -1007,11 +1007,11 @@ fn glances(store: &Store, todo: &[u8], threads: usize) -> Vec<Glance> {
 /// walks its sets of names by `Name.quickCmp`, hash first, and so does this: the order decides
 /// what a declaration finds in the environment that it doesn't name, like `Nat` for a literal.
 ///
-/// If `short`, only what Lean 4.38 replays before all else is walked to so, and the rest is as the
+/// If `short`, only what Lean replays before all else is walked to so, and the rest is as the
 /// file has it. Nothing, if the file isn't one for that. `early` is `Run::early` for a short plan,
 /// and empty for the other.
 pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short: bool, early: &[u32], slow: bool) -> Option<Plan> {
-    if short && !(v438 && store.in_order) {
+    if short && !store.in_order {
         return None;
     }
     let began = Instant::now();
@@ -1086,12 +1086,16 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
     let mut own: Vec<u32> = Vec::new();
     if v438 {
         rec_of.resize(n, 0);
+    }
+    if v438 || short {
         for part in glances(store, &w.todo, threads) {
-            for of in part.recs.chunks(2) {
-                rec_of[(of[0] - 1) as usize] = of[1] + 1;
-            }
-            aux.extend_from_slice(&part.aux);
             own.extend_from_slice(&part.own);
+            if v438 {
+                for of in part.recs.chunks(2) {
+                    rec_of[(of[0] - 1) as usize] = of[1] + 1;
+                }
+                aux.extend_from_slice(&part.aux);
+            }
         }
     }
     // Only a rejection asks for it.
@@ -1110,7 +1114,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         if root == 3 && short {
             // From here on nobody asks for a set. Every constant that the kernels bring in by
             // themselves has to have its place by now, as it has in Lean's order then.
-            for name in known.brought_in() {
+            for name in known.brought_in(v438) {
                 if (name as usize) < store.decl_of.len() && store.decl_of[name as usize] != 0 && pos[(store.decl_of[name as usize] - 1) as usize] == NEVER {
                     return None;
                 }
@@ -1452,7 +1456,7 @@ pub struct Run<'a> {
     /// Not empty: only the declarations of this name are checked, which says nothing of the
     /// file. The caller must not report the outcome as the file's.
     pub only: &'a str,
-    /// K2 has Lean 4.38's rules only: by 4.37's all is K0's, whatever this says.
+    /// By Lean 4.37's rules K2 finds some terms equal that Lean 4.37 doesn't (DESIGN.md 19).
     pub kernels: Kernels,
     /// K2's steps for a declaration, or 0 for its own number.
     pub budget: u64,
@@ -1509,6 +1513,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
     checker.k2.has_limit(run.nat_max);
+    checker.k2.v438 = plan.v438;
     checker.k2.heap.levels.complete = plan.v438;
     checker.budget = run.budget;
     checker.tally.on = run.tell;
@@ -1632,7 +1637,6 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
 /// in the replay, whatever the other threads have done, so the answer is that of one thread.
 pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, Stop> {
     let threads = if threads == 0 { 1 } else { threads };
-    let run = &Run { kernels: if run.v438 { run.kernels } else { Kernels::K0 }, ..*run };
     let k2 = run.kernels != Kernels::K0;
     // Where K2 checks, K0 has little to do but the inductive types.
     let short = prepare(store, threads, run.kernels != Kernels::K2First, |store| {

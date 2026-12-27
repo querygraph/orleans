@@ -10,14 +10,16 @@ orleans check FILE [THREADS] [--lean=4.37|4.38|format]
 
 It exits with 0 if every declaration is accepted, 1 if one is rejected, and 2 if
 it declines the file. With `--lean=format` a file of format 3.2 is checked by the
-rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
+rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37, but it also accepts some true
+files that Lean 4.37 refuses: where two levels are always equal and that Lean misses it, or two terms are
+equal only by way of a third. `--lean=4.37` gives that Lean's own answer, and takes longer.
 
 ## How it works
 
 - The export is read by several threads into one flat store of terms, which is
   then frozen and read by every worker without locks. Terms that differ only in which
   loose variables they read share one representative, under which K2 keeps their values.
-- There are two kernels. For a file of Lean 4.38 each definition and theorem goes to
+- There are two kernels. Each definition and theorem goes to
   **K2** first (`kernel/src/k2.rt`), which works on values: every term is evaluated to
   a node that is stored once, and a thread keeps its values from one declaration to
   the next. K2 accepts a declaration or gives it up; it never rejects one.
@@ -29,7 +31,7 @@ rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37.
 - Lean refuses some numerals only because they are too large for it. Orleans's limit isn't
   exactly Lean's, so it accepts a few true equations between very large numbers that Lean
   refuses.
-- `ORLEANS_KERNELS=k0` leaves everything to K0, as for files of Lean 4.37, and
+- `ORLEANS_KERNELS=k0` leaves everything to K0, as `--lean=4.37` does, and
   `ORLEANS_KERNELS=both` has both kernels check every declaration and says whether K2 accepts
   what K0 doesn't.
 - Declarations are checked in parallel. The number of threads can change which of the two
