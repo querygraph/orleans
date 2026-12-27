@@ -752,8 +752,10 @@ the same. **Every numbered claim is a question for the review.**
 For a file of Lean 4.38, K2 sees each definition, theorem and opaque constant before K0 does. It says
 "accepted" or nothing. What it accepts is accepted, by the user's decision of 2026-12-26; what it leaves
 goes to K0, from fresh state, and only K0 rejects. Inductive blocks, the quotient and axioms are K0's
-alone. A file of Lean 4.37 never meets K2. On the Arena's `mathlib` its first version took 812,102 of
-812,805 definitions and theorems, and the present one takes more.
+alone. A file of Lean 4.37 never meets K2. On the Arena's `mathlib` it takes 812,253 of 812,805 definitions
+and theorems. Of the others 550 stand before the constants that literals are made of, and K2 checks nothing
+there; two spend its budget, and K0 needs a millisecond for each. K2 has 80 s of processor time for its share, and
+K0 alone would need 905 s for the same.
 
 So a fault of K2 can be of one kind only: it accepts what Lean refuses.
 
@@ -876,7 +878,9 @@ more than 32 bits say, and it stops where its own stack ends. A true equation ca
 K2 used to find by the arguments, while Lean computes both sides first. So both kernels compute closed arithmetic before they compare its arguments:
 a power, a shift or a product whatever it takes, and any other operation within a few steps (256 in K2, 512 in K0). Where these run out, its arguments
 are slow to compute and are compared first, which Lean doesn't do. An abbreviation at the heads of two closed values is unfolded in both before their arguments
-are looked at, as in Lean. K2 gives a declaration up if a number is over the limit, without a second try, and K0 refuses it.
+are looked at, as in Lean. One of them waits: a projection function whose last argument is the structure (`s.x`, not `x + y`, which is a field of an instance at
+two arguments more). Lean compares two of these by their structures as they are, K2's unfolding would reduce the whole structure, and the Arena has a
+test (`perf/proj-cheap-struct`) where that is all the budget. K2 gives a declaration up if a number is over the limit, without a second try, and K0 refuses it.
 
 lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`). What is left are true equations that take Lean past a limit only after many steps:
 `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps, and what a shorter way of a second try finds. For such a file, if it takes about as

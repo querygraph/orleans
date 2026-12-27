@@ -185,6 +185,23 @@ fn evals(steps: u64) -> i64 {
     if steps >> 56 == 0 { (steps * EVALS) as i64 } else { i64::MAX }
 }
 
+/// Whether so many arguments of the constant `head` make it a field of the last of them: it is a
+/// projection function, and nothing follows the structure. Lean compares two of these by their
+/// structures as they are, before it reduces either. With an argument more, as in `x + y`, which is
+/// a field of the instance at `x` and `y`, it reduces the structure first.
+fn is_field(s: &Store, head: Value, count: u32) -> bool {
+    if head.core & FIELD == 0 {
+        return false;
+    }
+    let mut term = s.decls[head.a as usize].value;
+    let mut binders = 0;
+    while kind_of(s, term) == LAM {
+        term = s.nodes[term as usize].b;
+        binders += 1;
+    }
+    binders == count
+}
+
 /// The first place, `least` or a later one, that is after all of these names' declarations.
 fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
     let mut base = least;
@@ -2200,7 +2217,7 @@ impl K2 {
             // taken: where an argument is a function, a few steps are all it gets.
             if rx.n == ry.n && rx.n > 0 {
                 if hx == hy {
-                    if left && s.decls[ux.a as usize].hint == HINT_ABBREV && (vx.top() == 0 && vy.top() == 0 || self.eager) {
+                    if left && s.decls[ux.a as usize].hint == HINT_ABBREV && (vx.top() == 0 && vy.top() == 0 || self.eager) && !is_field(s, ux, rx.n) {
                         // Lean unfolds an abbreviation on both sides without looking at its arguments.
                         x = self.unfold(s, env, x, depth + 1)?;
                         y = self.unfold(s, env, y, depth + 1)?;
