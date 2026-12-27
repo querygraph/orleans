@@ -1,3 +1,4 @@
 /.rat/
 .rat/
 .toolchain/
+.claude/worktrees/
