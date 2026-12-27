@@ -1113,10 +1113,10 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let strict = if target == 0 { first_line_is_3_2(&head) } else { target == 38 };
     let mut store = Store::new();
     store.ahead = true;
-    // About what Mathlib's file asks for, and what is left before its last chunk (`make_room`), so
-    // that nothing is copied as they grow. Room that isn't used is never touched.
+    // About what Mathlib's file asks for, and what is left before its last chunk and its longest line, of 3.4 MB
+    // (`make_room`), so that nothing is copied as they grow. Room that isn't used is never touched.
     let share = size as usize / 1024;
-    let spare = 2 * bytes;
+    let spare = 4 * bytes;
     store.names.reserve(share + spare);
     store.text.reserve(share * 5 + spare);
     store.levels.reserve(share / 16 + spare);

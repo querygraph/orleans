@@ -921,6 +921,10 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 - *A thread that decodes takes the next chunk as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
   opaque constants that are there already (`kernel/src/early.rt`), in runs of 2,048 in the file's order, and asks after each whether the chunk has
   come. It leaves out one with more than 8,192 rows and gives one up after 20,000 steps: the plan begins with the long ones.
+- *It does the same while its own chunk has to wait for others*: for its turn at the shelf, and for the rows of the chunks before it. The chunk stays
+  on the thread's desk with the `Step` that comes next, and K2 is asked until that `is_ready`. In the first version the threads span and yielded
+  there. Chunks come from a disk several at a time, as many threads decode them together, and then all but one have to wait: that took 4 to 5 s of
+  the system's time in a run on Mathlib, and more of the threads' own.
 - *What K2 accepts so, the short plan leaves out* (17.9). All else is as before: what K2 gives up early, or doesn't come to, is the
   plan's, and so are inductive blocks and all that K0 does.
 - *The store* hands out a view (`Growing::look`, `Store::so_far`): the store as it was at the end of a chunk such that all chunks up to it are done.

@@ -1536,7 +1536,9 @@ what ran out of steps on the way to such a number.
 **What K2's values are, 2026-12-27.** On `mathlib` it makes 83.7 M of them in 316 sessions: applications of definitions 35%, of inductive types
 14%, functions 10%, applications of theorems 9%, function types 8%, constants 7%. 28% are neither part of another nor anybody's type. Two thirds of
 the new applications come from evaluating types and what is unfolded, not from the proofs' own terms. So a K2 without values for proofs would
-save 1 G at most, and that idea is dropped.
+save 1 G at most, and that idea is dropped. By what they are made for: 28% are the declarations' terms as they stand, 23% types (13% those of
+checked applications), 41% come from unfolding (22% on the way to a normal form, 11% in comparisons, 8% in reductions at the head). Steps to a normal
+form that belong to nothing are 10%: not to store them would save 1 to 2% and lose what is found again, so that idea is dropped too.
 
 ### Next
 
