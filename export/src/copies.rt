@@ -254,37 +254,24 @@ impl Copies {
         let other = second.wrapping_add(1 << PART);
         let newest = if one < other { other } else { one };
         let near = ((newest >> (PART - 3)) ^ ((one ^ other) >> (PART - 1) & 6)) as usize;
-        // The allocation has TRIES additional two-word places, so even the final advance fits.
-        // Only atomic accesses are allowed until the last join.
-        let mut slot = unsafe { self.at.add(near & self.places) };
-        let mut tries = TRIES;
-        loop {
-            let place = unsafe { &*(slot as *const AtomicU64) };
-            // The second word first: hardly ever is it the same without the first.
-            let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
-            if there == 0 {
-                if let Ok(_) = place.compare_exchange(0, first | id as u64, Ordering::AcqRel, Ordering::Acquire) {
-                    unsafe { &*(slot.add(1) as *const AtomicU64) }.store(second, Ordering::Release);
-                    return id;
-                }
-                there = published(slot);
-            }
-            if there == second {
-                // Whoever published the second word had written the first.
-                let taken = place.load(Ordering::Relaxed);
-                // The same but for the id, which `first` has as 0.
-                if (taken ^ first) >> 28 == 0 {
-                    return (taken & ID) as u32;
-                }
-            }
-            slot = unsafe { slot.add(2) };
-            tries -= 1;
-            if tries == TRIES - NEAR {
-                slot = unsafe { self.at.add(anywhere(first, second) & self.places) };
-            } else if tries == 0 {
+        // The first place says all for two of three, and the callers keep what they have in
+        // registers over one look.
+        // SAFETY: the table has this place, and `TRIES` more after it.
+        let slot = unsafe { self.at.add(near & self.places) };
+        let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
+        if there == 0 {
+            if take(slot, id, first, second) {
                 return id;
             }
+            there = published(slot);
         }
+        if there == second {
+            let there = id_at(slot, first);
+            if there != 0 {
+                return there;
+            }
+        }
+        search(self.at, self.places, id, first, second, slot)
     }
 
     /// Both arguments are bytes, so the index is below the 65,536 entries
@@ -292,6 +279,59 @@ impl Copies {
     #[inline(always)]
     fn pair(&self, x: u32, y: u32) -> u64 {
         unsafe { *self.packed.add((x as usize) << 8 | y as usize) as u64 }
+    }
+}
+
+/// Takes a place that was free for a term, if no other thread has by now.
+#[inline(always)]
+fn take(slot: *mut u64, id: u32, first: u64, second: u64) -> bool {
+    // Only atomic accesses are allowed until the last join.
+    let place = unsafe { &*(slot as *const AtomicU64) };
+    if place.compare_exchange(0, first | id as u64, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    unsafe { &*(slot.add(1) as *const AtomicU64) }.store(second, Ordering::Release);
+    true
+}
+
+/// The id in a place whose second word is a term's, if its first is too, or 0.
+#[inline(always)]
+fn id_at(slot: *mut u64, first: u64) -> u32 {
+    // Whoever published the second word had written the first. It is the same but for the id, which
+    // `first` has as 0.
+    let taken = unsafe { &*(slot as *const AtomicU64) }.load(Ordering::Relaxed);
+    if (taken ^ first) >> 28 == 0 { (taken & ID) as u32 } else { 0 }
+}
+
+/// `find` after the place `slot`, which another term has.
+#[inline(never)]
+fn search(at: *mut u64, places: usize, id: u32, first: u64, second: u64, slot: *mut u64) -> u32 {
+    let mut slot = slot;
+    let mut tries = TRIES;
+    loop {
+        // There are `TRIES` places more after those that a hash can say, so even the last step
+        // stays within the table.
+        slot = unsafe { slot.add(2) };
+        tries -= 1;
+        if tries == TRIES - NEAR {
+            slot = unsafe { at.add(anywhere(first, second) & places) };
+        } else if tries == 0 {
+            return id;
+        }
+        // The second word first: hardly ever is it the same without the first.
+        let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
+        if there == 0 {
+            if take(slot, id, first, second) {
+                return id;
+            }
+            there = published(slot);
+        }
+        if there == second {
+            let there = id_at(slot, first);
+            if there != 0 {
+                return there;
+            }
+        }
     }
 }
 
