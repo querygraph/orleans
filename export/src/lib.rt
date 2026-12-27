@@ -463,6 +463,32 @@ mod tests {
     }
 
     #[test]
+    fn what_lean_is_sure_to_refuse_is_rejected() {
+        // No JSON, a value of another kind than its key's, no record, and a second header.
+        let wrong: [&str; 16] = [
+            " ", "{\"meta\":0}",
+            "{\"ie\":0,\"sort\":0}}", "{\"ie\":0,\"sort\":0", "{\"ie\":0 \"sort\":0}", "{\"ie\":0,\"sort\":00}", "{\"ie\":0,\"sort\":-1}",
+            "{\"ie\":0,\"sort\":1.5}", "{\"ie\":0,\"sort\":1e0}", "{\"ie\":0,\"sort\":\"0\"}", "{\"ie\":0,\"sort\":[0]}", "{\"ie\":0,\"const\":0}",
+            "[]", "0", "{\"axiom\":{\"isUnsafe\":0,\"levelParams\":[],\"name\":0,\"type\":0}}", "{\"ie\":0,\"mdata\":{\"data\":{\"a\":01},\"expr\":0}}",
+        ];
+        // Escapes in the format's own words, numbers past their fields, and a zero that Lean takes.
+        let odd: [&str; 4] = [
+            "{\"ie\":0,\"sort\":-0}",
+            "{\"ie\":0,\"s\\u006frt\":0}", "{\"ie\":10000000000,\"sort\":0}", "{\"in\":1,\"num\":{\"i\":18446744073709551616,\"pre\":0}}",
+        ];
+        for line in wrong {
+            let text = format!("{}\n", line);
+            assert!(malformed_3_2(text.as_bytes()).is_some(), "{}", line);
+            assert!(refusal(text.as_bytes(), 1).is_some(), "{}", line);
+        }
+        for line in odd {
+            let text = format!("{}\n", line);
+            assert!(malformed_3_2(text.as_bytes()).is_none() && malformed(text.as_bytes()).is_none(), "{}", line);
+            assert!(refusal(text.as_bytes(), 1).is_some(), "{}", line);
+        }
+    }
+
+    #[test]
     fn reads_ahead_as_it_reads_in_order() {
         let path = "orleans-ahead.ndjson";
         for meta in [META, META_3_2] {

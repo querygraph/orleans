@@ -401,7 +401,9 @@ impl Reading {
                 return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
             }
             if let Some(what) = batch.refused {
-                if strict && batch.fault || of_keys(what) {
+                // Lean's reader doesn't look at the file's first line.
+                let certain = strict && batch.fault && self.line + batch.line as u64 > 1;
+                if certain || of_keys(what) {
                     return Err(Failure::Malformed(self.line + batch.line as u64, what));
                 }
                 return Err(Failure::Refused(self.line + batch.line as u64, what));

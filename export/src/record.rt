@@ -112,7 +112,7 @@ pub struct Batch {
     /// If decoding stopped, at which of the batch's lines, from 0, and why.
     pub line: usize,
     pub refused: Option<What>,
-    /// The refused line has a string that no JSON reader takes.
+    /// Lean 4.38's reader is sure to refuse that line too, if the file is of format 3.2.
     pub fault: bool,
     /// One more than the first line with a string that Lean 4.38's reader refuses, or 0.
     pub dirty: usize,
@@ -1297,6 +1297,33 @@ pub fn decode_runs(bytes: &[u8], batch: &mut Batch) -> bool {
     bytes.len() <= 0xffff_ffff && decode_lines(bytes, batch, true)
 }
 
+/// Whether Lean 4.38's reader is sure to refuse the line at `at` too, which `general` has refused and
+/// which isn't the file's first. That reader takes standard JSON, with integers for numbers, that the format's schema
+/// decodes (`LeanExport/Scan/Scanner.lean`). Three things of it `general` doesn't do: escapes in the
+/// format's own words, numbers of any size, and `-0`. A line with none has something in it of a wrong kind.
+fn is_refused_by_lean(bytes: &[u8], at: usize) -> bool {
+    let mut scan = Scan::new(bytes, at);
+    scan.space();
+    let from = scan.at;
+    if !scan.skip(true) {
+        return true;
+    }
+    scan.space();
+    if !scan.done() {
+        return true;
+    }
+    let mut digits = 0;
+    let mut before = 0;
+    for &byte in &bytes[from..scan.at] {
+        digits = if byte >= b'0' && byte <= b'9' { digits + 1 } else { 0 };
+        if byte == b'\\' || digits > 9 || before == b'-' && byte == b'0' {
+            return false;
+        }
+        before = byte;
+    }
+    true
+}
+
 fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
     let mut scan = Scan::new(bytes, 0);
     let mut line = 0;
@@ -1312,7 +1339,7 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
                 line += batch.more() + batch.further;
                 batch.line = line;
                 batch.refused = Some(what);
-                batch.fault = scan.fault;
+                batch.fault = scan.fault || batch.strict && is_refused_by_lean(bytes, start);
                 if scan.dirty && batch.dirty == 0 {
                     batch.dirty = line + 1;
                 }
