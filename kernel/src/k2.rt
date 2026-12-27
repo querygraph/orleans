@@ -21,7 +21,7 @@
 //! as it is unless it has rule K or the premise's type has eta, and so does one whose type has no
 //! large elimination.
 
-use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
+use crate::check::{nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{Equals, Fields, Pairs};
@@ -1688,8 +1688,30 @@ impl K2 {
             let c = nat::cmp(&a, &b);
             return self.truth(s, env, if op == OP_BEQ { c == 0 } else { c <= 0 });
         }
-        let r = nat_big_op((op - 1) as usize, &a, &b, self.nat_max)?;
+        // Over Lean's limits: no second try either, for a shorter way that Lean doesn't take.
+        let Ok(r) = nat_big_op((op - 1) as usize, &a, &b, self.nat_max) else { return Err(self.fail(9)) };
         Ok(self.heap.number(&r))
+    }
+
+    /// `operate` where Lean does it before it looks at what the arguments of two operations have in
+    /// common. Lean refuses a declaration for which it computes a number past its limit, so what can
+    /// give one is computed here too, or given up. Any other gets a few steps: where its arguments
+    /// are slow to compute, it mostly is the same as the other by those.
+    fn operate_first(&mut self, s: &Store, env: &Env, op: u32, run: Run, depth: u32) -> Result<u32, Stop> {
+        if nat_may_be_huge(op - 1) || self.fuel <= PROBE {
+            return self.operate(s, env, op, run, depth);
+        }
+        let limits = self.limit(PROBE);
+        let mut v = 0;
+        let r = match self.operate(s, env, op, run, depth) {
+            Ok(of) => {
+                v = of;
+                Ok(true)
+            }
+            Err(stop) => Err(stop),
+        };
+        self.unlimit(limits, r)?;
+        Ok(v)
     }
 
     fn truth(&mut self, s: &Store, env: &Env, holds: bool) -> Result<u32, Stop> {
@@ -2178,6 +2200,29 @@ impl K2 {
             // taken: where an argument is a function, a few steps are all it gets.
             if rx.n == ry.n && rx.n > 0 {
                 if hx == hy {
+                    if left && s.decls[ux.a as usize].hint == HINT_ABBREV && (vx.top() == 0 && vy.top() == 0 || self.eager) {
+                        // Lean unfolds an abbreviation on both sides without looking at its arguments.
+                        x = self.unfold(s, env, x, depth + 1)?;
+                        y = self.unfold(s, env, y, depth + 1)?;
+                        if x == NO || y == NO {
+                            return Err(self.fail(4));
+                        }
+                        continue;
+                    }
+                    // By name, as in Lean: in a file an operation can be an axiom.
+                    let op = if ux.tag() == T_CONST { ux.core >> OP_SHIFT } else { 0 };
+                    if op != 0 && op < OP_SUCC && (vx.top() == 0 && vy.top() == 0 || self.eager) {
+                        let of_x = self.operate_first(s, env, op, rx, depth)?;
+                        if of_x != 0 {
+                            x = of_x;
+                            continue;
+                        }
+                        let of_y = self.operate_first(s, env, op, ry, depth)?;
+                        if of_y != 0 {
+                            y = of_y;
+                            continue;
+                        }
+                    }
                     let proofs = if ux.tag() == T_CONST { self.proofs_of(s, ux.a) } else { 0 };
                     let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
                     let yes = if short { self.probe(s, env, rx, ry, proofs, PROBE, depth)? } else { self.same_args(s, env, rx, ry, proofs, depth)? };

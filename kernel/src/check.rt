@@ -523,6 +523,14 @@ pub fn nat_small_op(op: usize, a: u64, b: u64) -> Option<u64> {
     }
 }
 
+/// Whether what this operation gives may be past Lean's limit on the size of a number, while its
+/// arguments are far below. Lean refuses a declaration for which it has to compute such a number, so
+/// these are computed where Lean computes them, whatever a look at the arguments could tell.
+#[inline(always)]
+pub fn nat_may_be_huge(op: u32) -> bool {
+    op == NAT_MUL_OP || op == NAT_POW_OP || op == NAT_SHIFT_OP
+}
+
 /// `NAT_OPS[op]`, but for `beq` and `ble`, on two numbers by their limbs, with Lean's limits
 /// on size.
 pub fn nat_big_op(op: usize, x: &[u32], y: &[u32], max: u64) -> Result<Vec<u32>, Stop> {
@@ -710,8 +718,13 @@ const CASES_DIRECT: bool = true;
 const NAT_WAITS: bool = true;
 /// How many comparisons of arithmetic by its arguments may be inside one another.
 const NAT_WAIT_DEPTH: u32 = 4;
-/// Where `add` is in `NAT_OPS`.
+/// How many steps such arithmetic gets before it waits.
+const NAT_SOON: u64 = 512;
+/// Where these are in `NAT_OPS`.
 const NAT_ADD_OP: u32 = 0;
+const NAT_MUL_OP: u32 = 2;
+const NAT_POW_OP: u32 = 3;
+const NAT_SHIFT_OP: u32 = 12;
 /// How many unfoldings `unfold_alike` tries.
 const PROJ_APP_STEPS: u32 = 8;
 /// Whether equal pairs of the file's closed terms are remembered from one declaration to the next.
@@ -2244,6 +2257,29 @@ impl Checker {
         Ok(Some(self.nat_value(s, w)))
     }
 
+    /// `reduce_nat` within `NAT_SOON` steps, or nothing.
+    fn reduce_nat_soon(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
+        let most = self.spent + NAT_SOON;
+        if most >= self.patience {
+            return Ok(None);
+        }
+        let (patience, depth, nat_wait, eager) = (self.patience, self.depth, self.nat_wait, self.eager);
+        self.patience = most;
+        let r = self.reduce_nat(s, env, e);
+        let ran_out = self.spent >= most;
+        self.patience = patience;
+        match r {
+            Err(Stop::Later) if ran_out && !env.is_moot(self.limit) => {
+                // Where it stopped, nothing was put back.
+                self.depth = depth;
+                self.nat_wait = nat_wait;
+                self.eager = eager;
+                Ok(None)
+            }
+            r => r,
+        }
+    }
+
     /// `check_nat_size`: `bytes` is an upper bound on a numeral's size.
     fn check_nat_size(&self, bytes: u64) -> Result<(), Stop> {
         if bytes > self.nat_max { Err(Stop::Reject(reject::NAT_TOO_BIG)) } else { Ok(()) }
@@ -3090,6 +3126,8 @@ impl Checker {
 
     /// `lazy_delta_reduction`.
     fn lazy_delta_reduction(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
+        // The arithmetic of either side that `reduce_nat_soon` found nothing for.
+        let (mut slow_t, mut slow_u) = (NONE, NONE);
         loop {
             let r = self.is_def_eq_offset(s, env, *t_n, *u_n)?;
             if r != UNDEF {
@@ -3105,8 +3143,22 @@ impl Checker {
                     // is arithmetic too, the literal is computed as in Lean.
                     let ht = self.nat_op_of(s, *t_n);
                     let hu = self.nat_op_of(s, *u_n);
-                    let wt = ht != NONE && !self.nat_ready(s, *t_n);
-                    let wu = hu != NONE && !self.nat_ready(s, *u_n);
+                    let wt = ht != NONE && !nat_may_be_huge(ht) && !self.nat_ready(s, *t_n);
+                    let wu = hu != NONE && !nat_may_be_huge(hu) && !self.nat_ready(s, *u_n);
+                    // What is soon computed is computed first, as in Lean, which refuses a number
+                    // past its limit wherever it meets one.
+                    if wt && slow_t != *t_n {
+                        if let Some(v) = self.reduce_nat_soon(s, env, *t_n)? {
+                            return Ok(if self.is_def_eq_core(s, env, v, *u_n)? { TRUE } else { FALSE });
+                        }
+                        slow_t = *t_n;
+                    }
+                    if wu && slow_u != *u_n {
+                        if let Some(v) = self.reduce_nat_soon(s, env, *u_n)? {
+                            return Ok(if self.is_def_eq_core(s, env, *t_n, v)? { TRUE } else { FALSE });
+                        }
+                        slow_u = *u_n;
+                    }
                     if wt && wu && ht == hu {
                         // Comparing the arguments is a guess, and a guess inside a guess inside a
                         // guess can go as deep as the numbers are large (`slowA` against
