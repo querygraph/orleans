@@ -1,0 +1,32 @@
+{
+  "$schema": "../firstpair/publishing/book.build.schema.json",
+  "schemaVersion": 1,
+  "bookRoot": "book",
+  "manuscript": "book/build/orleans.md",
+  "metadata": "book/metadata.yaml",
+  "css": "book/reader.css",
+  "headboardImage": "docs/blog/orleans/assets/orleans-headboard-waterfront.png",
+  "stem": "orleans",
+  "version": { "source": "file", "file": "book/VERSION" },
+  "edition": "full",
+  "dist": "book/dist",
+  "buildDir": "book/build",
+  "primaryFormat": "typst",
+  "mobi": false,
+  "pandoc": { "reader": "gfm+smart", "tocDepth": 2, "numberSections": false },
+  "pdf": {
+    "coverImage": "docs/blog/orleans/assets/orleans-cover-waterfront.png",
+    "coverWidth": "7.333333in",
+    "coverHeight": "11in",
+    "imprint": "template",
+    "args": ["--template=book/layout.typ"]
+  },
+  "epub": {
+    "coverImage": "docs/blog/orleans/assets/orleans-cover-waterfront.png",
+    "titlePage": false,
+    "includeRenderedCover": false,
+    "imprint": { "publisher": "First Pair Press", "publisherUrl": "https://firstpair.press" }
+  },
+  "html": { "splitLevel": 1 },
+  "hooks": { "prepare": "python3 -IB book/tools/assemble.py" }
+}

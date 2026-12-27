@@ -3,3 +3,5 @@
 .toolchain/
 .claude/worktrees/
 __pycache__/
+/book/build/
+/book/dist/

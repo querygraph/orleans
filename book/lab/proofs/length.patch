@@ -1,0 +1,81 @@
+diff --git a/nat/proofs/Invariants.antt b/nat/proofs/Invariants.antt
+index 02384438b8351314f97f6079540222c218727e5a..a5ffd784b7961604b3fb4d711b25b30722018a75 100644
+--- a/nat/proofs/Invariants.antt
++++ b/nat/proofs/Invariants.antt
+@@ -1,7 +1,7 @@
+ from RattleGenerated.Prelude use ThisTarget
+ mod invariants ⦃this_target : ThisTarget⦄ where
+
+-from Rattle.orleans_nat.crate.given use cmp-given, add-given, sub-given, add_at-given, pack-given, mul_school-given, mul_limbs-given, bits-given, shl-given, shr-given, divmod_slow-given, divmod-given, bitwise-given, from_decimal-given
++from Rattle.orleans_nat.crate.given use trim-given, cmp-given, add-given, sub-given, add_at-given, pack-given, mul_school-given, mul_limbs-given, bits-given, shl-given, shr-given, divmod_slow-given, divmod-given, bitwise-given, from_decimal-given
+ from Prim.Native.Nat use suc, zero
+ from RattleGenerated.Prelude use
+     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+@@ -16,6 +16,11 @@ from std.List use Perm, append-nil, append_assoc, map, reverse
+ use std.List.Perm
+ from std.Path use ap, subst, sym, ◌∙◌
+
++abbrev pub trim {𝓁} : trim-given {𝓁, _}
++trim = record {
++  shorten = λ now. length now.v.old ≤ length now.args.v.old;
++}
++
+ abbrev pub cmp {𝓁} : cmp-given {𝓁, _}
+ cmp = record {
+   loop-k = λ now. (now.k ≤ length now.a.now) × (length now.a.now ≡ length now.b.now);
+diff --git a/nat/proofs/Invariants/ForTests.antt b/nat/proofs/Invariants/ForTests.antt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0cdc8aa06c599409f16fe618c354e5e8ee28836
+--- /dev/null
++++ b/nat/proofs/Invariants/ForTests.antt
+@@ -0,0 +1,10 @@
++from RattleGenerated.Prelude use ThisTarget
++mod ForTests ⦃this_target : ThisTarget⦄ where
++
++from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌
++from Rattle.orleans_nat.crate.given use tests-limbs-given
++
++abbrev pub tests-limbs {𝓁} : tests-limbs-given {𝓁, _}
++tests-limbs = record {
++  loop-k = λ now. (length now.v ≡ now.k) × (now.k ≤ now.count);
++}
+diff --git a/nat/rat.toml b/nat/rat.toml
+index 564c0df1d7b9ad08b008cba7a9d56c78f7b5011d..adf80a1be2d57af4e547d817ea99b1a3b2c3f614 100644
+--- a/nat/rat.toml
++++ b/nat/rat.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "orleans_nat"
+-version = "0.1.0"
++version = "0.1.1"
+ description = "Natural numbers of any size as 32-bit limbs: Karatsuba multiplication, Knuth division, powers, shifts, bit operations, gcd"
+ license = "Apache-2.0"
+ repository = "https://github.com/querygraph/orleans"
+diff --git a/nat/src/lib.rt b/nat/src/lib.rt
+index 76f416ee229a36c4bc25338799a611061737a1e6..9699983f971f47bb259e46db3be4aadc6e31dc12 100644
+--- a/nat/src/lib.rt
++++ b/nat/src/lib.rt
+@@ -8,8 +8,10 @@
+
+ #![targets("x86_64-linux")]
+
+-pub fn trim(v: &mut Vec<u32>) {
+-    while v.len() > 0 && v[v.len() - 1] == 0 {
++pub fn trim(v: &mut Vec<u32>)
++    ensures { length v.new ≤ length v.old }
++{
++    'shorten: while v.len() > 0 && v[v.len() - 1] == 0 {
+         v.truncate(v.len() - 1);
+     }
+ }
+@@ -547,7 +549,9 @@ mod tests {
+
+     /// Limbs from a generator, with runs of zeros and of ones among them: the cases a division
+     /// gets wrong.
+-    fn limbs(seed: &mut u64, count: usize) -> Vec<u32> {
++    fn limbs(seed: &mut u64, count: usize) -> Vec<u32>
++        ensures { length result ≤ count }
++    {
+         let mut v: Vec<u32> = Vec::new();
+         let mut k = 0;
+         while k < count {

@@ -1,0 +1,39 @@
+checker	language	threads	version	bad_right	bad_wrong	bad_other	good_right	good_wrong	good_other	either_decided	either_other	mathlib	wall	instructions	rss
+lean-meat	Rust		jet65	234	0	0	268	0	0	12	0	accepted	55.0 s	66.6 G	13.5 GB
+bee-lean	Rust		1.1.1	233	0	1	268	0	0	12	0	accepted	65.3 s	74.0 G	10.9 GB
+diesis	C#	8	2.0.0	234	0	0	268	0	0	12	0	accepted	13.5 s	86.4 G	9.6 GB
+lojok	Mojo	8		234	0	0	268	0	0	12	0	accepted	10.6 s	98.5 G	9.4 GB
+doppio	x86-64 assembly		2026-12-24	223	0	11	267	0	1	12	0	accepted	60.7 s	99.1 G	10.7 GB
+orleans	Rattle	8	2026-12-27.2	233	0	1	267	0	1	10	2	accepted	8.35 s	165.1 G	4.7 GB
+lean-jl	Julia			234	0	0	268	0	0	12	0	accepted	1.80 min	178.7 G	12.4 GB
+pluplu	C++	8		234	0	0	268	0	0	12	0	accepted	8.30 s	197.3 G	4.4 GB
+sieve	Rust	8		234	0	0	268	0	0	12	0	accepted	13.4 s	202.1 G	3.0 GB
+aitp	Rust	8	0.1.0	234	0	0	268	0	0	12	0	accepted	8.50 s	237.6 G	815.7 MB
+nano-lean	Rust	8	0.5.3	234	0	0	267	0	1	12	0	accepted	19.9 s	336.6 G	7.4 GB
+soulgem	Lean	8	v0.2.4	234	0	0	268	0	0	12	0	accepted	19.5 s	368.2 G	763.2 MB
+gruszka	Rust	8	0.4.2	230	0	4	267	0	1	12	0	accepted	13.3 s	411.9 G	2.2 GB
+sokonanoda	Rust	8		204	0	30	267	0	1	12	0	accepted	25.0 s	457.3 G	4.9 GB
+blean	Blood	8	2026-12-26	234	0	0	268	0	0	12	0	accepted	11.1 s	467.8 G	4.9 GB
+leap-kernel	Rust	8	0.1.0	231	0	3	262	0	6	9	3	accepted	21.9 s	480.8 G	3.4 GB
+kefir	Rust	8	b1c5c6f	234	0	0	268	0	0	12	0	accepted	29.1 s	558.9 G	2.4 GB
+lean-ember	Mojo			234	0	0	268	0	0	12	0	accepted	4.92 min	922.7 G	5.0 GB
+leanox	OCaml	8	2026-12-24	234	0	0	268	0	0	12	0	accepted	21.6 s	1.1 T	4.8 GB
+kefir-wasm	Rust		b1c5c6f	234	0	0	268	0	0	12	0	accepted	2.58 min	1.4 T	2.2 GB
+pestka	Aver	8	0.4.1	231	0	3	267	0	1	12	0	accepted	1.67 min	1.6 T	3.6 GB
+official-nightly	C++		nightly-2026-12-27	207	0	27	263	0	5	12	0	accepted	7.22 min	3.3 T	5.1 GB
+con-ron	Rust	8		223	0	11	267	0	1	12	0	accepted	98.7 s	3.5 T	4.4 GB
+con-agua	x86-64 assembly	8		223	0	11	267	0	1	12	0	accepted	1.95 min	4.0 T	10.3 GB
+con-panqueque	Lean	8	0.1.2	231	0	3	267	0	1	12	0	accepted	7.52 min	5.7 T	14.2 GB
+con-leche	Lean	8		223	0	11	267	0	1	12	0	accepted	77.3 s	6.2 T	5.3 GB
+serit	Scala	11	24bcb17	207	0	27	267	0	1	12	0	accepted	1.77 min	6.5 T	8.4 GB
+official	C++		v4.38.0-rc1	207	0	27	263	0	5	12	0	accepted	10.8 min	7.2 T	5.7 GB
+metalean-unsafe-fast	Lean	8		234	0	0	261	0	7	12	0	accepted	6.03 min	10.2 T	6.6 GB
+sprigpi	Python		0.2.1	231	0	3	252	0	16	4	8	other	—	—	—
+metalean-safe-fast	Lean	8		223	0	11	240	0	28	12	0	other	—	—	—
+sedno	sed	8	2.4.0	182	0	52	215	0	53	10	2	other	—	—	—
+hyperlean	Rust	8	0.2.1	234	0	0	266	1	1	12	0	accepted	18.5 s	290.4 G	4.0 GB
+rpylean	Python		v2026.12.15	207	0	27	262	1	5	12	0	accepted	10.9 s	371.0 G	2.0 GB
+taut-lean	Taut	8		233	0	1	259	1	8	12	0	other	—	—	—
+mean	OCaml			228	0	6	242	1	25	12	0	other	—	—	—
+bean	OCaml			228	0	6	241	1	26	12	0	other	—	—	—
+slean	Rust	8	lean-4.38	233	1	0	262	1	5	12	0	accepted	10.8 s	325.8 G	3.5 GB

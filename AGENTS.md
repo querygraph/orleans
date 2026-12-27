@@ -142,3 +142,7 @@ the turn first: `mkdir ~/.bench-turn && echo "Orleans, TIME, MINUTES" >
 ~/.bench-turn/who` (it fails if another has the turn: wait, and run nothing
 in the containers meanwhile), 15 minutes at most, then `rm -r ~/.bench-turn`.
 Remove only a turn that is yours.
+
+## Book
+
+The [book](book/README.md) belongs to this repository. [FIRSTPAIR.md](FIRSTPAIR.md) describes the shared build. Edit chapters, source data and the layout. The assembled text and rendered books are generated.

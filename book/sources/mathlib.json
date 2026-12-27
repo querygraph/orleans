@@ -1,0 +1,31 @@
+{
+  "bytes": 6744548877,
+  "counts": {
+    "axiom": 4,
+    "blocks": 820355,
+    "ctors": 10822,
+    "declarations": 838926,
+    "def": 235623,
+    "inductive": 7542,
+    "lines": 118667316,
+    "opaque": 3695,
+    "quot": 4,
+    "recs": 7716,
+    "thm": 573487,
+    "types": 7575
+  },
+  "meta": {
+    "exporter": {
+      "name": "lean4export",
+      "version": "3.2.0"
+    },
+    "format": {
+      "version": "3.2.0"
+    },
+    "lean": {
+      "githash": "4b0b4e960f459d46bcc702df65fcda065cba602f",
+      "version": "4.38.0-rc1"
+    }
+  },
+  "sha256": "69b9d2463f562f5aef126a74b64629fe55922370edccbbf00540c9c25a46c290"
+}

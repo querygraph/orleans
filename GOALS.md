@@ -1571,6 +1571,13 @@ the 58% that later declarations find again.
 By function (`9c51276`, one thread, 162.5 G): the reader 29 G; K2's evaluation 70 G, 30.5 of it `eval_app` in 114 M calls; its checking and comparing 45 G; K0 10 G,
 nine of them for inductive types. No single place is left that could give 5%.
 
+**Orleans, the book, 2026-12-27.** The first manuscript on the book branch has
+sixteen chapters and [notes on the experiments](book/chapters/17-notes-and-experiments.md).
+The Arena result in it is for `6957560` at 18:50:19 UTC, second by elapsed time
+and sixth by instructions. Proof work on two private candidates for `orleans_nat`
+is kept separate from the public release. Opus was asked to review the complete draft.
+[Build instructions](FIRSTPAIR.md). No public release of the book.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 165 G Orleans is 6th,

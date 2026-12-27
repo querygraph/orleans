@@ -1,0 +1,133 @@
+diff --git a/nat/proofs/Convert.antt b/nat/proofs/Convert.antt
+new file mode 100644
+index 0000000000000000000000000000000000000000..22b6d4954051d756b63ebc0c61d123c801809153
+--- /dev/null
++++ b/nat/proofs/Convert.antt
+@@ -0,0 +1,16 @@
++from RattleGenerated.Prelude use ThisTarget
++mod Convert ⦃this_target : ThisTarget⦄ where
++
++from Rattle.orleans_nat.crate.needs use from_u64-returns-clause-number-goal, to_u64-returns-clause-number-goal
++from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or
++from native.List use elements, lengths, get_elem?-eq-get_or, get_or-eq_default
++
++pub from_u64-returns-clause-number {𝓁} : from_u64-returns-clause-number-goal {𝓁}
++from_u64-returns-clause-number known =
++    grind (known.trim.ensures.digits 0, known.trim.ensures.digits 1, elements, lengths,
++           bit_and-two-pow-sub-one 32 known.args.x)
++
++pub to_u64-returns-clause-number {𝓁} : to_u64-returns-clause-number-goal {𝓁}
++to_u64-returns-clause-number known fits =
++    grind (get_elem?-eq-get_or known.args.a.now 0, get_or-eq_default known.args.a.now 0,
++           mul-two-pow-bit_or 32 known.if-len-gt1.high known.if-len-gt0.low)
+diff --git a/nat/proofs/Invariants.antt b/nat/proofs/Invariants.antt
+index a5ffd784b7961604b3fb4d711b25b30722018a75..a767ce1c751880783fb68e7f54d26f0143d526f5 100644
+--- a/nat/proofs/Invariants.antt
++++ b/nat/proofs/Invariants.antt
+@@ -18,7 +18,8 @@ from std.Path use ap, subst, sym, ◌∙◌
+
+ abbrev pub trim {𝓁} : trim-given {𝓁, _}
+ trim = record {
+-  shorten = λ now. length now.v.old ≤ length now.args.v.old;
++  shorten = λ now. (length now.v.old ≤ length now.args.v.old)
++    × ((i : ℕ) → get_or now.v.old i 0 ≡ get_or now.args.v.old i 0);
+ }
+
+ abbrev pub cmp {𝓁} : cmp-given {𝓁, _}
+diff --git a/nat/proofs/Lib.antt b/nat/proofs/Lib.antt
+index db1218469891e939adf21d39eca5bba841ab3c67..08dc9e022e05cb4968594ddba0c464564bc87b20 100644
+--- a/nat/proofs/Lib.antt
++++ b/nat/proofs/Lib.antt
+@@ -1 +1,3 @@
+ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
++pub mod Trim
++pub mod Convert
+diff --git a/nat/proofs/Trim.antt b/nat/proofs/Trim.antt
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa9f5f13fb9a8b72e150e8139a9e98f757a15238
+--- /dev/null
++++ b/nat/proofs/Trim.antt
+@@ -0,0 +1,14 @@
++from RattleGenerated.Prelude use ThisTarget
++mod Trim ⦃this_target : ThisTarget⦄ where
++
++from Rattle.orleans_nat.crate.needs use trim-shorten-preserved-goal, trim-returns-clause-canonical-goal
++from native.List use elements, lengths, get_elem?-eq-get_or
++
++pub trim-shorten-preserved {𝓁} : trim-shorten-preserved-goal {𝓁}
++trim-shorten-preserved known =
++    (grind (lengths),
++     λ i. grind (known.shorten.invariant.1 i, elements, lengths, get_elem?-eq-get_or known.shorten.v 0))
++
++pub trim-returns-clause-canonical {𝓁} : trim-returns-clause-canonical-goal {𝓁}
++trim-returns-clause-canonical known nonempty =
++    grind (get_elem?-eq-get_or known.shorten.v 0)
+diff --git a/nat/src/lib.rt b/nat/src/lib.rt
+index 9699983f971f47bb259e46db3be4aadc6e31dc12..48a8233ebbb887f0e6970e45ea9b9ca75bc32886 100644
+--- a/nat/src/lib.rt
++++ b/nat/src/lib.rt
+@@ -8,15 +8,23 @@
+
+ #![targets("x86_64-linux")]
+
++ghost { from native.List use get_or };
++
+ pub fn trim(v: &mut Vec<u32>)
+     ensures { length v.new ≤ length v.old }
++    ensures canonical { 0 < length v.new → get_or v.new (length v.new - 1) 0 ≢ 0 }
++    ensures digits { (i : ℕ) → get_or v.new i 0 ≡ get_or v.old i 0 }
+ {
+     'shorten: while v.len() > 0 && v[v.len() - 1] == 0 {
+         v.truncate(v.len() - 1);
+     }
+ }
+
+-pub fn from_u64(x: u64) -> Vec<u32> {
++pub fn from_u64(x: u64) -> Vec<u32>
++    ensures fits { length result ≤ 2 }
++    ensures number { get_or result 0 0 + get_or result 1 0 * 2 ^ 32 ≡ x }
++    ensures canonical { 0 < length result → get_or result (length result - 1) 0 ≢ 0 }
++{
+     let mut v = Vec::new();
+     let low = (x & 0xffff_ffff) as u32;
+     let high = (x >> 32) as u32;
+@@ -26,7 +34,10 @@ pub fn from_u64(x: u64) -> Vec<u32> {
+     v
+ }
+
+-pub fn to_u64(a: &[u32]) -> Option<u64> {
++pub fn to_u64(a: &[u32]) -> Option<u64>
++    ensures number { length a.now ≤ 2 → result ≡ Some (get_or a.now 0 0 + get_or a.now 1 0 * 2 ^ 32) }
++    ensures too_many { 2 < length a.now → result ≡ None }
++{
+     if a.len() > 2 {
+         return None;
+     }
+@@ -547,6 +558,27 @@ pub fn bitwise(op: u32, a: &[u32], b: &[u32]) -> Vec<u32> {
+ mod tests {
+     use super::{add, bits, bitwise, cmp, divmod, divmod_slow, from_decimal, from_u64, gcd, mul, mul_limbs, mul_school, pow, shl, shr, sub, to_u64, trim};
+
++    // Its contract checks the two conversions together for an arbitrary word.
++    fn round_trip(x: u64) -> Option<u64>
++        ensures { result ≡ Some x }
++    {
++        to_u64(&from_u64(x))
++    }
++
++    #[test]
++    fn words_survive_both_conversions() {
++        assert!(round_trip(0) == Some(0));
++        assert!(round_trip(0xffff_ffff) == Some(0xffff_ffff));
++        assert!(round_trip(0x1_0000_0000) == Some(0x1_0000_0000));
++        assert!(round_trip(0xffff_ffff_ffff_ffff) == Some(0xffff_ffff_ffff_ffff));
++        let mut v = from_u64(1);
++        v.push(0);
++        v.push(0);
++        assert!(to_u64(&v) == None);
++        trim(&mut v);
++        assert!(to_u64(&v) == Some(1));
++    }
++
+     /// Limbs from a generator, with runs of zeros and of ones among them: the cases a division
+     /// gets wrong.
+     fn limbs(seed: &mut u64, count: usize) -> Vec<u32>

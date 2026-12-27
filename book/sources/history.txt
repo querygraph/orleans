@@ -1,0 +1,52 @@
++ sh c719498/tools/arena-build.sh /work/temp
+note: this build checks no proof, so no theorem covers it
+Built /work/temp
++ set +x
+e83d6e36607d793cd5004ef0d2294de91ea58d11dd70dd5406e7355ba9208766  temp
+accepted
+answer c719498 cases/a.ndjson 0
+rejected: ask (declaration 5 of the file), reason 11
+answer c719498 cases/b.ndjson 1
+rejected: bad (declaration 53 of the file), reason 11
+answer c719498 cases/bad_cases_keeps_ih_false.ndjson 1
+accepted
+answer c719498 cases/good_cases_keeps_ih.ndjson 0
++ sh f19ae0f/tools/arena-build.sh /work/temp
+note: this build checks no proof, so no theorem covers it
+Built /work/temp
++ set +x
+03254a317cd1cb3c303b369bf4bfa6fa20c46c876564b22f0ce3bc503d300e8e  temp
+accepted
+answer f19ae0f cases/a.ndjson 0
+rejected: ask (declaration 5 of the file), reason 11
+answer f19ae0f cases/b.ndjson 1
+accepted
+answer f19ae0f cases/bad_cases_keeps_ih_false.ndjson 0
+rejected: good (declaration 53 of the file), reason 11
+answer f19ae0f cases/good_cases_keeps_ih.ndjson 1
++ sh 3875ce1/tools/arena-build.sh /work/temp
+note: this build checks no proof, so no theorem covers it
+Built /work/temp
++ set +x
+f84b5750f86d2d7ee15fb30c6b9488848d4ee75231022d52bf67504830a05f61  temp
+accepted
+answer 3875ce1 cases/a.ndjson 0
+rejected: ask (declaration 5 of the file), reason 11
+answer 3875ce1 cases/b.ndjson 1
+rejected: bad (declaration 53 of the file), reason 11
+answer 3875ce1 cases/bad_cases_keeps_ih_false.ndjson 1
+accepted
+answer 3875ce1 cases/good_cases_keeps_ih.ndjson 0
++ sh 6957560/tools/arena-build.sh /work/temp
+note: this build checks no proof, so no theorem covers it
+Built /work/temp
++ set +x
+fe19c6a72524d98d60384cc771f4802ec01e5d44e0a3cc98728b56062cc4e268  temp
+accepted
+answer 6957560 cases/a.ndjson 0
+rejected: ask (declaration 5 of the file), reason 11
+answer 6957560 cases/b.ndjson 1
+rejected: bad (declaration 53 of the file), reason 11
+answer 6957560 cases/bad_cases_keeps_ih_false.ndjson 1
+accepted
+answer 6957560 cases/good_cases_keeps_ih.ndjson 0

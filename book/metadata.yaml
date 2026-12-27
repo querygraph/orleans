@@ -1,0 +1,10 @@
+title: Orleans
+subtitle: Lean 4 implemented in Rattle
+title_stem: orleans
+author: Alexy Khrabrov
+lang: en-US
+publisher: First Pair Press
+rights: Copyright 2026 Alexy Khrabrov.
+cover_image: docs/blog/orleans/assets/orleans-cover-waterfront.png
+headboard_image: docs/blog/orleans/assets/orleans-headboard-waterfront.png
+description: How a new Lean checker went from 60.7 to 8.35 seconds on Mathlib, and what three identical executables with different proofs taught us about Rat, the Den and continuous proving across languages.

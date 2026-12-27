@@ -1,0 +1,210 @@
+diff --git a/experiments/limbs/binary.sh b/experiments/limbs/binary.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..6f6cb7020c28691ed32c361ab5acf07faa07c6ea
+--- /dev/null
++++ b/experiments/limbs/binary.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# On x86-64 Linux, compare the published Arena build recipe with the same
++# recipe and just this checkout's arithmetic source. The script in the
++# archived tree uses RATTLE and RATTLE_LIBRARY, or obtains its pinned tools.
++set -eu
++root=$(cd "$(dirname "$0")/../.." && pwd -P)
++work=$(mktemp -d)
++trap 'rm -rf "$work"' EXIT
++pin=6957560aa5e6b66da2a521fc944f6dd0d5f791cb
++git -C "$root" archive "$pin" tools/arena-build.sh cli/src cli/orleans.profile nat/src kernel/src term/src export/src >"$work/release.tar"
++tar xf "$work/release.tar" -C "$work"
++cd "$work"
++sh tools/arena-build.sh "$work/submitted"
++mv nat/src reference
++cp -R "$root/nat/src" nat/src
++sh tools/arena-build.sh "$work/candidate"
++sha256sum submitted candidate
++cmp submitted candidate
+diff --git a/experiments/limbs/check.py b/experiments/limbs/check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..67848174927c3b73c0e9b3a3a82ac5cf3e2ee584
+--- /dev/null
++++ b/experiments/limbs/check.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""Check what breaks the guarantees on the public conversions and their caller.
++
++Run with RAT pointing to the rat review build. Each change is local to a copy
++of the library. Every proof must pass on the unmodified copy first.
++"""
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++
++LIB = Path(__file__).resolve().parents[2] / "nat"
++RAT = str(Path(shutil.which(os.environ.get("RAT", "rat")) or "rat").resolve())
++CASES = [
++    ("swap limbs", "v.push(low);\n    v.push(high);", "v.push(high);\n    v.push(low);", "Convert.antt"),
++    ("shift by 31", "Some((high << 32) | low)", "Some((high << 31) | low)", "Convert.antt"),
++    ("trim ones", "v[v.len() - 1] == 0", "v[v.len() - 1] == 1", "Trim.antt"),
++    ("leave a high zero", "v[v.len() - 1] == 0", "v[v.len() - 1] == 0 && v.len() > 1", "Trim.antt"),
++    ("change an untested word", "to_u64(&from_u64(x))", "to_u64(&from_u64(if x == 7 { 6 } else { x }))", "tests-round_trip"),
++]
++
++
++def check(root, label, expected, tests=False):
++    command = ["test", "--prove"] if tests else ["prove"]
++    p = subprocess.run([RAT, *command, "--fresh", "--locked", "--json"], cwd=root, capture_output=True, text=True)
++    if p.returncode != (1 if expected else 0):
++        raise RuntimeError(f"{label} exited {p.returncode}\n{p.stdout}\n{p.stderr}")
++    doc = json.loads(p.stdout)
++    if doc["format"] != f"rat-{command[0]}-1":
++        raise RuntimeError(f"unknown answer for {label}")
++    package, = doc["packages"]
++    proof = package
++    if tests:
++        if (len(package["tests"]) != 3 or any(t["result"] != "passed" for t in package["tests"])
++                or "tests::words_survive_both_conversions" not in {t["name"] for t in package["tests"]}):
++            raise RuntimeError(f"the runtime tests changed on {label}")
++        proof, = [t for t in package["proofs"] if t["name"] == "orleans_nat"]
++    if (proof["name"] != "orleans_nat" or proof["cached"] or
++            proof["inputs"]["scope"] != ("with-tests" if tests else "library") or
++            proof["result"] != ("failed" if expected else "proved") or
++            expected and expected not in proof["log"]):
++        raise RuntimeError(f"{label} failed to exercise the intended claim\n{proof}")
++    print(label, proof["inputs"]["scope"], proof["result"], expected or "", flush=True)
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        root = Path(tmp) / "nat"
++        shutil.copytree(LIB, root, ignore=shutil.ignore_patterns(".rat"))
++        subprocess.run([RAT, "lock"], cwd=root, check=True)
++        source = root / "src/lib.rt"
++        original = source.read_text()
++        check(root, "control", None)
++        check(root, "control", None, tests=True)
++        for label, before, after, expected in CASES:
++            if original.count(before) != 1:
++                raise ValueError(f"the source changed for {label}")
++            source.write_text(original.replace(before, after))
++            check(root, label, expected, tests=expected == "tests-round_trip")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/limbs/padding.rt b/experiments/limbs/padding.rt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebd1b5f4a485c6cfa062644e7abb5db79a9bb431
+--- /dev/null
++++ b/experiments/limbs/padding.rt
+@@ -0,0 +1,19 @@
++// A failed proof suggested x = 2^32 for a caller that appends 1 in place of 0.
++// Run both callers on that word, independently of how the prover found it.
++#![targets("x86_64-linux")]
++
++use orleans_nat::{from_u64, to_u64, trim};
++
++fn padded(x: u64, high: u32) -> Option<u64> {
++    let mut v = from_u64(x);
++    v.push(high);
++    trim(&mut v);
++    to_u64(&v)
++}
++
++fn main() {
++    let x = 4294967296u64;
++    assert!(padded(x, 0) == Some(x));
++    assert!(padded(x, 1) == None);
++    println!("At 2^32, padding with 0 round-trips and padding with 1 returns None.");
++}
+diff --git a/experiments/limbs/padding.sh b/experiments/limbs/padding.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..656ce0e6bd27ae8ade347531146e78de6a077b27
+--- /dev/null
++++ b/experiments/limbs/padding.sh
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# Run in x86-64 Linux with RATTLE and RATTLE_LIBRARY set as in tools/arena-build.sh.
++set -eu
++cd "$(dirname "$0")/../.."
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++lib=$RATTLE_LIBRARY
++"$RATTLE" build --unproved --crate-name padding --output "$tmp/padding" \
++    --library-crates core,os,access,heap,global,alloc,std \
++    "core=$lib/core/src/lib.rt" "os=$lib/os/src/lib.rt,core" \
++    "access=$lib/access/src/lib.rt,core,os" "heap=$lib/heap/src/lib.rt,core,access,os" \
++    "global=$lib/global/src/lib.rt,core" "alloc=$lib/alloc/src/lib.rt,core,global" \
++    "std=$lib/std/src/lib.rt,core,access,alloc,global,heap,os" \
++    "orleans_nat=nat/src/lib.rt,core,std" \
++    "padding=experiments/limbs/padding.rt,core,std,orleans_nat"
++chmod +x "$tmp/padding"
++"$tmp/padding"
+diff --git a/tools/nat-client/proofs/Lib.antt b/tools/nat-client/proofs/Lib.antt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a86535d56daa15db5db8528c03d6a7d8d76eb18c
+--- /dev/null
++++ b/tools/nat-client/proofs/Lib.antt
+@@ -0,0 +1,2 @@
++pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
++pub mod Padding
+diff --git a/tools/nat-client/proofs/Padding.antt b/tools/nat-client/proofs/Padding.antt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffe4b897219038b5668a8306ee85e907659739a3
+--- /dev/null
++++ b/tools/nat-client/proofs/Padding.antt
+@@ -0,0 +1,10 @@
++from RattleGenerated.Prelude use ThisTarget
++mod Padding ⦃this_target : ThisTarget⦄ where
++
++from Rattle.orleans_nat_client.crate.needs use after_padding-returns-goal
++from native.List use elements, lengths, get_or-eq_default
++
++pub after_padding-returns {𝓁} : after_padding-returns-goal {𝓁}
++after_padding-returns known =
++    grind (known.trim.ensures.digits 0, known.trim.ensures.digits 1,
++           known.trim.ensures.digits 2, elements, lengths, get_or-eq_default known.from_u64-v.result 0)
+diff --git a/tools/nat-client/rat.toml b/tools/nat-client/rat.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..472419fe8421e1c964937cc9647532d9aaab28cf
+--- /dev/null
++++ b/tools/nat-client/rat.toml
+@@ -0,0 +1,8 @@
++[package]
++name = "orleans_nat_client"
++version = "0.1.0"
++description = "An independent caller for Orleans' arithmetic checks"
++license = "Apache-2.0"
++
++[dependencies]
++orleans_nat = "0.1.0"
+diff --git a/tools/nat-client/src/lib.rt b/tools/nat-client/src/lib.rt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d340e6e4dca280ae69280a3058b47f72f8aedf60
+--- /dev/null
++++ b/tools/nat-client/src/lib.rt
+@@ -0,0 +1,23 @@
++// Compile this caller from the reviewed policy, and orleans_nat from the
++// candidate archive. A library author cannot weaken these postconditions by
++// omitting a test or modifying a proof in the archive.
++#![targets("x86_64-linux")]
++
++use orleans_nat::{from_u64, to_u64, trim};
++
++pub fn round_trip(x: u64) -> Option<u64>
++    ensures { result ≡ Some x }
++{
++    to_u64(&from_u64(x))
++}
++
++// A high zero moves a two-limb number outside the domain of the decoder.
++// Check a caller that first removes it, including x = 0.
++pub fn after_padding(x: u64) -> Option<u64>
++    ensures { result ≡ Some x }
++{
++    let mut v = from_u64(x);
++    v.push(0);
++    trim(&mut v);
++    to_u64(&v)
++}
