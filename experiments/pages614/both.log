@@ -1,0 +1,13 @@
+/work/arena/tests/init.ndjson
+Sat Dec 26 22:07:59 PST 2026
+experiment: with K1 in mode 2, every declaration passed; this is not the file's verdict
+workers 16 accepted 67324 tried 67867 disagreements 0
+/work/exports/Lean438.ndjson
+Sat Dec 26 22:08:06 PST 2026
+experiment: with K1 in mode 2, every declaration passed; this is not the file's verdict
+workers 16 accepted 219031 tried 220080 disagreements 0
+/work/big/mathlib.ndjson
+Sat Dec 26 22:08:18 PST 2026
+experiment: with K1 in mode 2, every declaration passed; this is not the file's verdict
+workers 16 accepted 811934 tried 812805 disagreements 0
+Sat Dec 26 22:10:46 PST 2026

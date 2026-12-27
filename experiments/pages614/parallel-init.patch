@@ -1,0 +1,215 @@
+--- a/term/src/pages.rt
++++ b/term/src/pages.rt
+@@ -34,17 +34,72 @@
+     mapped: usize,
+ }
+
++/// A worker owns just this range of complete huge pages until the join.
++/// The array is still empty and no reference to an element exists yet.
++#[derive(Drop)]
++struct Clear {
++    start: *mut u8,
++    bytes: usize,
++}
++
++unsafe impl Send for Clear {}
++
++impl Clear {
++    fn run(self) {
++        unsafe { self.start.write_bytes(0, self.bytes) };
++    }
++}
++
++/// Only the first page was returned by map_pages. New bytes added by
++/// remap_pages must be initialized before any slice contains them.
++#[partial]
++fn clear_more(start: *mut u8, count: usize, threads: usize) {
++    if count <= 1 {
++        return;
++    }
++    let more = count - 1;
++    if threads <= 1 || more < 8 {
++        unsafe { start.add(HUGE).write_bytes(0, more * HUGE) };
++        return;
++    }
++    let parts = if threads < more { threads } else { more };
++    std::thread::scope(|scope| {
++        let mut handles = Vec::new();
++        let mut i = 0;
++        while i < parts {
++            // Each range begins where the previous one ended, and the
++            // last ends at count. No products exceed count * HUGE.
++            let lo = 1 + more * i / parts;
++            let hi = 1 + more * (i + 1) / parts;
++            let range = Clear { start: unsafe { start.add(lo * HUGE) }, bytes: (hi - lo) * HUGE };
++            if i + 1 < parts {
++                handles.push(scope.spawn(move || range.run()));
++            } else {
++                range.run();
++            }
++            i += 1;
++        }
++        for handle in handles {
++            handle.join();
++        }
++    });
++}
++
+ impl<T: Zeroable + Drop> Pages<T> {
+-    /// `len` zeros.
++    /// Leaves pages that are only sparsely used to the ordinary allocator.
++    pub fn sparse(len: usize) -> Pages<T> {
++        Pages { items: ManuallyDrop::new(Vec::zeroed(len)), mapped: 0 }
++    }
++
+     pub fn zeros(len: usize) -> Pages<T> {
+-        let mut pages = Pages::with_room(len);
+-        if pages.mapped == 0 {
+-            return Pages { items: ManuallyDrop::new(Vec::zeroed(len)), mapped: 0 };
+-        }
+-        // SAFETY: there is room for them, and all bytes of a mapping that nobody has written are
+-        // zero, which `T` says is its zero. That holds for what `map` adds to the first page too:
+-        // Linux gives an anonymous mapping that grows nothing but zeros. Rattle's rule for
+-        // `remap_pages` doesn't say so (UPSTREAM.md).
++        Pages::zeros_by(len, 1)
++    }
++
++    pub fn zeros_by(len: usize, threads: usize) -> Pages<T> {
++        let Some(mut pages) = Pages::mapped_room(len) else { return Pages::sparse(len) };
++        clear_more(pages.items.as_mut_ptr() as *mut u8, pages.mapped, threads);
++        // The first page was zeroed on allocation. All the remaining
++        // pages have been zeroed and their workers have joined.
+         unsafe { pages.items.set_len(len) };
+         pages
+     }
+@@ -58,6 +113,13 @@
+
+     /// An empty array that has room for `count` items, and for as many more as its pages hold.
+     pub fn with_room(count: usize) -> Pages<T> {
++        if let Some(pages) = Pages::mapped_room(count) {
++            return pages;
++        }
++        Pages { items: ManuallyDrop::new(Vec::with_capacity(count)), mapped: 0 }
++    }
++
++    fn mapped_room(count: usize) -> Option<Pages<T>> {
+         let size = mem::size_of::<T>();
+         if size != 0 && count <= MOST / size && count * size >= LEAST {
+             let mapped = (count * size + HUGE - 1) / HUGE;
+@@ -67,10 +129,10 @@
+                 let items = unsafe {
+                     Vec::from_parts(NonNull::new_unchecked(start as *mut T), 0, mapped * HUGE / size)
+                 };
+-                return Pages { items: ManuallyDrop::new(items), mapped };
++                return Some(Pages { items: ManuallyDrop::new(items), mapped });
+             }
+         }
+-        Pages { items: ManuallyDrop::new(Vec::with_capacity(count)), mapped: 0 }
++        None
+     }
+
+     /// Says how many items there are.
+@@ -224,4 +286,25 @@
+             assert!(words.len() == len);
+         }
+     }
++
++    /// Simulate nonzero bytes supplied by the remapping boundary, including
++    /// the two sides of each worker's range. The first page stays untouched.
++    #[test]
++    fn clears_extended_pages() {
++        let mut words: Pages<u32> = Pages::with_room(12 * HUGE / 4);
++        if words.mapped == 0 {
++            return;
++        }
++        let start = words.items.as_mut_ptr() as *mut u8;
++        unsafe { start.write_bytes(0xa5, 12 * HUGE) };
++        super::clear_more(start, 12, 3);
++        unsafe { words.set_len(12 * HUGE / 4) };
++        assert!(words[0] == 0xa5a5_a5a5);
++        assert!(words[HUGE / 4 - 1] == 0xa5a5_a5a5);
++        let mut i = HUGE / 4;
++        while i < words.len() {
++            assert!(words[i] == 0);
++            i += 1;
++        }
++    }
+ }
+--- a/export/src/ahead.rt
++++ b/export/src/ahead.rt
+@@ -740,7 +740,7 @@
+     let mut shelf = Shelf {
+         store,
+         info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0 },
+-        nodes: Pages::zeros(count(file, size)),
++        nodes: Pages::zeros_by(count(file, size), threads),
+         rows: 0,
+         names: 1,
+     };
+@@ -755,7 +755,7 @@
+         buffers.push(Vec::new());
+     }
+     let room = shelf.nodes.len();
+-    let mut table = Table::new(room);
++    let mut table = Table::new(room, threads);
+     let copies = table.copies();
+     let rows = Rows { at: shelf.nodes.as_mut_ptr(), copies };
+     let mut next = 0;
+@@ -858,7 +858,7 @@
+     #[test]
+     fn deferred_applications_resume_at_the_right_row() {
+         let mut nodes: Vec<Node> = Vec::zeroed(9);
+-        let mut table = Table::new(nodes.len());
++        let mut table = Table::new(nodes.len(), 1);
+         let rows = Rows { at: nodes.as_mut_ptr(), copies: table.copies() };
+         let mut left = Vec::new();
+         let atom = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+--- a/export/src/copies.rt
++++ b/export/src/copies.rt
+@@ -57,7 +57,7 @@
+ impl Table {
+     /// For so many terms, each with an id below `ANY_VARIABLE`. About half of a large file's are
+     /// first copies that read variables.
+-    pub fn new(terms: usize) -> Table {
++    pub fn new(terms: usize, threads: usize) -> Table {
+         if terms >= ANY_VARIABLE as usize {
+             return Table { words: Pages::new(), packed: Vec::new() };
+         }
+@@ -76,7 +76,7 @@
+             };
+             i += 1;
+         }
+-        Table { words: Pages::zeros(2 * (places + TRIES as usize)), packed }
++        Table { words: Pages::zeros_by(2 * (places + TRIES as usize), threads), packed }
+     }
+
+     pub fn copies(&mut self) -> Copies {
+@@ -254,7 +254,7 @@
+
+     #[test]
+     fn both_masks_at_once() {
+-        let mut table = Table::new(800);
++        let mut table = Table::new(800, 1);
+         let t = table.copies();
+         let mut i = 0u32;
+         while i < 65536 {
+@@ -277,7 +277,7 @@
+         assert!(t.look(30, 4, LAM, 1, 2, 4, 0, 0) == 30);
+         assert!(t.look(31, 4, LAM, 1, 2, 4, 0, 1) == 31);
+         assert!(t.look(32, 8, LAM, 1, 2, 8, 0, 1) == 31);
+-        let mut disabled = Table::new(ANY_VARIABLE as usize);
++        let mut disabled = Table::new(ANY_VARIABLE as usize, 1);
+         assert!(disabled.copies().look(40, 1, APP, 1, 2, 1, 0, 0) == 40);
+     }
+ }
+--- a/kernel/src/check.rt
++++ b/kernel/src/check.rt
+@@ -364,7 +364,7 @@
+ /// which is a walk through all of memory, it keeps everything.
+ pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
+     let n = store.nodes.len();
+-    store.hashes = Pages::zeros(n);
++    store.hashes = Pages::sparse(n);
+     if !parents && store.bigs_known {
+         return;
+     }

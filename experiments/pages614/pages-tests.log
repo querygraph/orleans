@@ -1,0 +1,36 @@
+Ready
++ set -e
++ echo madvise
++ cat /sys/kernel/mm/transparent_hugepage/enabled
+always [madvise] never
++ sh tests-implicit/tools/arena-build.sh /work/pages-tests
+note: this build checks no proof, so no theorem covers it
+Built /work/pages-tests
++ ./pages-tests
+zeros_of_every_size passed
+a_full_array_grows passed
++ sh tests-explicit/tools/arena-build.sh /work/pages-tests
+note: this build checks no proof, so no theorem covers it
+Built /work/pages-tests
++ ./pages-tests
+zeros_of_every_size passed
+a_full_array_grows passed
+clears_extended_pages passed
++ echo never
++ cat /sys/kernel/mm/transparent_hugepage/enabled
+always madvise [never]
++ sh tests-implicit/tools/arena-build.sh /work/pages-tests
+note: this build checks no proof, so no theorem covers it
+Built /work/pages-tests
++ ./pages-tests
+zeros_of_every_size passed
+a_full_array_grows passed
++ sh tests-explicit/tools/arena-build.sh /work/pages-tests
+note: this build checks no proof, so no theorem covers it
+Built /work/pages-tests
++ ./pages-tests
+zeros_of_every_size passed
+a_full_array_grows passed
+clears_extended_pages passed
+Done 0
+[    7.968528] reboot: Power down

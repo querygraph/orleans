@@ -99,7 +99,7 @@ pub struct Memo {
 /// and a page of it that is read before it is written is first the shared page of zeros: the
 /// write that follows copies it, and takes the page away from every thread of the process,
 /// which interrupts all of their CPUs. A page that is written first is just given.
-pub fn own_u32(v: &mut Vec<u32>) {
+pub fn own_u32(v: &mut [u32]) {
     let mut k = 0;
     while k < v.len() {
         v[k] = 0;
@@ -107,7 +107,7 @@ pub fn own_u32(v: &mut Vec<u32>) {
     }
 }
 
-pub fn own_u64(v: &mut Vec<u64>) {
+pub fn own_u64(v: &mut [u64]) {
     let mut k = 0;
     while k < v.len() {
         v[k] = 0;
@@ -125,14 +125,21 @@ const SMALL_AGAIN: usize = 1 << 16;
 
 impl Memo {
     pub fn new() -> Memo {
-        Memo { slots: Vec::zeroed(2 << 10), used: Vec::new() }
+        Memo { slots: Memo::fresh(2 << 10), used: Vec::new() }
+    }
+
+    /// So many zeros, on pages of this thread's own (`own_u32`).
+    fn fresh(words: usize) -> Vec<u64> {
+        let mut slots: Vec<u64> = Vec::zeroed(words);
+        own_u64(&mut slots);
+        slots
     }
 
     pub fn clear(&mut self) {
         if self.slots.len() > 2 * SMALL_AGAIN {
             // A table that one large job grew is spread over more memory than the caches
             // hold, and every later lookup in it, of however small a job, misses them.
-            self.slots = Vec::zeroed(2 << 10);
+            self.slots = Memo::fresh(2 << 10);
             self.used = Vec::new();
             return;
         }
@@ -167,8 +174,7 @@ impl Memo {
     pub fn put(&mut self, key: u64, value: u32) {
         if (self.used.len() + 1) * 4 > self.slots.len() {
             let size = self.slots.len();
-            let mut slots: Vec<u64> = Vec::zeroed(size * 2);
-            own_u64(&mut slots);
+            let mut slots = Memo::fresh(size * 2);
             let mask = size - 1;
             let mut k = 0;
             while k < self.used.len() {

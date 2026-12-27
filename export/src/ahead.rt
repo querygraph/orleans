@@ -31,7 +31,7 @@ use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
 use crate::record::{Batch, Record, Tag, decode_runs};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
-use orleans_term::Store;
+use orleans_term::{Pages, Store};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
@@ -202,63 +202,54 @@ impl Rows {
         self.head(id).store(node.head, Ordering::Release);
     }
 
-    /// Fills in the rows of a run of applications, from `next` on: that of `first`, and those of
-    /// `more`. A row over one that isn't filled in yet goes to `left`. Gives `false` for an
-    /// operand that isn't before its row.
+    /// Fills in the rows of a run of applications, from `next` on. A row over one that isn't filled
+    /// in yet goes to `left`. Gives `false` for an operand that isn't before its row.
     #[inline(never)]
-    fn put_apps(self, next: usize, first: (u32, u32), more: &[(u32, u32)], left: &mut Vec<Left>) -> bool {
+    fn put_apps(self, next: usize, run: &[[u32; 2]], left: &mut Vec<Left>) -> bool {
         let mut id = next;
-        let mut first = first;
-        let mut more = more;
+        let mut run = run;
         loop {
-            let count = self.ready(id, first, more);
-            if count > more.len() {
+            let count = self.ready(id, run);
+            if count == run.len() {
                 return true;
             }
             id += count;
-            let (a, b) = if count == 0 { first } else { more[count - 1] };
+            let [a, b] = run[count];
             if a as usize >= id || b as usize >= id {
                 return false;
             }
             self.keep(id, a, b, 0);
             left.push(Left { id: id as u32, own: Kind::App as u32 });
-            if count == more.len() {
-                return true;
-            }
             id += 1;
-            first = more[count];
-            more = &more[count + 1..];
+            run = &run[count + 1..];
         }
     }
 
-    /// The longest prefix for which both operand rows are published.
+    /// Fills in the rows of a run as long as both operands are there: how many it filled in.
     #[inline(never)]
-    fn ready(self, next: usize, first: (u32, u32), more: &[(u32, u32)]) -> usize {
-        // Keep these addresses local throughout the run. No allocation or
-        // work on the deferred list is needed while both operands are ready.
+    fn ready(self, next: usize, run: &[[u32; 2]]) -> usize {
+        // These addresses stay in registers throughout the run: nothing is allocated here, and
+        // the list of those that wait isn't needed.
         let rows = Rows { at: self.at, copies: self.copies };
-        let (mut a, mut b) = first;
         let mut k = 0;
-        loop {
+        while k < run.len() {
             let id = next + k;
+            let [a, b] = run[k];
             if a as usize >= id || b as usize >= id {
-                return k;
+                break;
             }
             let f = rows.see(a);
             if f.is_none() {
-                return k;
+                break;
             }
             let x = rows.see(b);
             if x.is_none() {
-                return k;
+                break;
             }
             rows.put_app(id, a, b, f, x);
-            if k == more.len() {
-                return k + 1;
-            }
-            (a, b) = more[k];
             k += 1;
         }
+        k
     }
 
     fn put_binder(&self, id: usize, kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) {
@@ -433,11 +424,11 @@ impl Chunk {
                 if r.id as usize != next {
                     return false;
                 }
-                let more = &self.batch.pairs[r.c as usize..(r.c + r.d) as usize];
-                if !rows.put_apps(next, (r.a, r.b), more, left) {
+                let run = &self.batch.pairs[r.c as usize..=(r.c + r.d) as usize];
+                if !rows.put_apps(next, run, left) {
                     return false;
                 }
-                next += 1 + more.len();
+                next += run.len();
                 continue;
             }
             match r.tag {
@@ -553,7 +544,7 @@ struct Shelf {
     store: Store,
     info: Info,
     /// The store's rows, all of them from the start: a place not filled yet is `Node::NONE`.
-    nodes: Vec<Node>,
+    nodes: Pages<Node>,
     /// How many rows and names the windows taken so far have, and the anonymous name.
     rows: usize,
     names: usize,
@@ -640,7 +631,7 @@ impl Shelf {
                 }
                 k += 1;
             }
-            self.info.records += (chunk.batch.records.len() + chunk.batch.pairs.len()) as u64;
+            self.info.records += (chunk.batch.records.len() + chunk.batch.more()) as u64;
         }
         // A file that starts with a row, before any version.
         self.info.format.len() > 0
@@ -749,7 +740,7 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
     let mut shelf = Shelf {
         store,
         info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0 },
-        nodes: Vec::zeroed(count(file, size)),
+        nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
     };
@@ -873,15 +864,15 @@ mod tests {
         let atom = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
         rows.put(0, atom, 0);
         // Rows 2, 4 and 6 wait for 1 or its dependents. The others can proceed.
-        assert!(rows.put_apps(2, (0, 1), &[(0, 0), (2, 0), (3, 3), (4, 1)], &mut left));
+        assert!(rows.put_apps(2, &[[0, 1], [0, 0], [2, 0], [3, 3], [4, 1]], &mut left));
         assert!(left.len() == 3 && left[0].id == 2 && left[1].id == 4 && left[2].id == 6);
         assert!(rows.see(2).is_none() && !rows.see(3).is_none());
         assert!(rows.see(4).is_none() && !rows.see(5).is_none());
         assert!(!rows.try_put(left[0]));
         rows.put(1, atom, 1);
         assert!(rows.try_put(left[0]) && rows.try_put(left[1]) && rows.try_put(left[2]));
-        assert!(!rows.put_apps(7, (6, 0), &[(8, 0)], &mut left));
+        assert!(!rows.put_apps(7, &[[6, 0], [8, 0]], &mut left));
         assert!(!rows.see(7).is_none() && rows.see(8).is_none());
-        assert!(!rows.put_apps(8, (0, 9), &[], &mut left));
+        assert!(!rows.put_apps(8, &[[0, 9]], &mut left));
     }
 }
