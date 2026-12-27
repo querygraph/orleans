@@ -1261,10 +1261,11 @@ run checks acceptance only.
 
 **After PR 606, 2026-12-26.** In the [isolated eight-thread trials](experiments/front606/)
 the parallel reader grouped application runs into operand pairs and the
-planner sorted dependencies by their precomputed Lean ranks. On Mathlib
-the two changed 34.46 s to 31.49 s and 24.68 s to 23.23 s over `9c418c8`
-in opposite orders on the shared VM. Both runs beat local release slean.
-In the additional comparison Orleans averaged 22.72 s and the Arena build
+planner sorted dependencies by their precomputed Lean ranks. Another job
+may have overlapped the first Mathlib pass. In reverse order the candidate
+took 23.23 s against 24.68 s for `9c418c8` and 35.89 s for local release
+slean. A separate Linux guest gave 26.37 s against 28.58 s for `9c418c8`.
+Back in the shared container Orleans averaged 22.72 s and the Arena build
 of AITP 18.44 s. The remaining gap is 4.28 s. All 19 unit tests and 331
 regression comparisons passed, with zero wrong verdicts and four declines
 on 505 Arena tests. Init, Std, Lean 4.38, Mathlib and Reachability were

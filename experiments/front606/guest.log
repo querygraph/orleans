@@ -1,0 +1,34 @@
+Guest boot 1
+RUN base 326.04
+accepted
+END base 354.62
+RUN ranks 354.62
+accepted
+END ranks 380.99
+RUN aitp 380.99
+Illegal instruction
+Done 132
+
+Guest boot 2
+RUN ranks 101.35
+accepted
+END ranks 132.12
+RUN vector 132.12
+accepted
+END vector 161.20
+RUN combo18 161.20
+accepted
+END combo18 187.86
+RUN combo20 187.86
+accepted
+END combo20 222.52
+RUN base 222.52
+accepted
+END base 255.13
+RUN vector 255.13
+accepted
+END vector 285.74
+RUN ranks 285.74
+accepted
+END ranks 313.32
+Done 0

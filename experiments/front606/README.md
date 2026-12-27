@@ -45,10 +45,11 @@ result or distinguish a small change from host load.
 | AITP | 30.19 | 24.98 |
 | slean release | 35.79 | 35.89 |
 
-The candidate was 8.6% and 5.9% faster than the Orleans baseline in
-the two adjacent comparisons. It came behind AITP in the first pass
-and ahead in the reverse pass. AITP used much less memory, about
-0.8 GiB peak against 3.7 GiB for Orleans.
+The first comparison showed an 8.6% improvement, but another session
+later reported a six-core workload around the start of this window.
+Use the first pass only as a record of that run. The reverse comparison
+showed a 5.9% improvement. The order relative to AITP also reversed.
+AITP used much less memory, about 0.8 GiB peak against 3.7 GiB for Orleans.
 
 ## Correctness and alternatives
 
@@ -74,7 +75,8 @@ and ahead in the reverse pass. AITP used much less memory, about
 ## Additional comparison
 
 Once the machine had less competing work, I ran the candidate, AITP,
-AITP and the candidate again. The [second log](match.log) gives 23.70,
+AITP and the candidate again. To repeat that order in the same container,
+use `bash compare.sh CANDIDATE AITP`. The [second log](match.log) gives 23.70,
 18.91, 17.97 and 21.73 seconds respectively. Orleans took 22.72 seconds
 on average, AITP 18.44. Closing this gap requires cutting 18.8% of the
 candidate's elapsed time. A win against all Rust entries remains open.
@@ -82,3 +84,37 @@ The [binary checksums](builds.sha256) cover both experiments.
 
 The same Orleans candidate also accepted Init, Std, Lean 4.38 and
 Reachability with eight workers.
+
+## Separate eight-thread check
+
+During maintenance on the shared VM, I used an x86-64 Linux guest with
+eight virtual CPUs and 14 GiB RAM, running on the same Mac with QEMU and
+HVF. I copied the 6,744,548,877-byte input into tmpfs before starting the
+checker. Each run still opens, reads and checks the whole file. The
+baseline and candidate binaries match the checksums above. Elapsed times
+come from the guest's `/proc/uptime`.
+
+In the first guest run `9c418c8` took 28.58 s and `c0a64cb` took 26.37 s,
+a 7.7% reduction. Both accepted Mathlib. The same AITP binary exited on
+an illegal instruction in this guest. The Rust comparisons above all
+come from the original container.
+
+The [guest log](guest.log) records both boots. `base` is the submission
+and `ranks` is this branch. I used the second boot to screen two ideas
+on top of the branch, keeping the experiments separate.
+
+- `vector` identifies both application operand lengths with a 32-byte
+  digit mask. It falls back to the usual reader for longer operands.
+  A native prototype matched the ordinary parser on 2,941,364 sampled
+  applications. With 2 KiB reader chunks, the Rattle version matched the
+  branch's exit codes, digests and diagnostics on a generated file and
+  17 mutations.
+- `combo18` and `combo20` use the experimental evaluator with a session
+  limit of 262,144 and 1,048,576 values, respectively. They took 26.66 s
+  and 34.66 s. Each ran just once. Repeat with the current 65,536 limit
+  in the same session before choosing a new default.
+
+All seven checks in the second boot accepted Mathlib. The vector version
+won the first pair (29.08 s against 30.77 s) and lost the reverse pair
+(30.61 s against 27.58 s). The submission took 32.61 s between pairs.
+The branch retains the ordinary digit parser and the existing evaluator.
