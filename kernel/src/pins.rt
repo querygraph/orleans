@@ -462,6 +462,7 @@ pub fn forged(store: &Store) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::{assert, panic};
     use super::*;
 
     #[test]

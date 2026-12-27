@@ -21,6 +21,7 @@ pub use record::What;
 
 #[cfg(test)]
 mod tests {
+    use std::{assert, panic};
     use super::ahead::read_ahead;
     use super::{Failure, Info, What, read_bytes, read_file_by};
     use orleans_term::{DeclKind, Fault, Kind, Node, Set, Store};

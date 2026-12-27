@@ -347,6 +347,7 @@ impl Names {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{Names, hash_number, hash_text};
 
     #[test]

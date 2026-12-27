@@ -207,6 +207,7 @@ pub fn mdata(of: u32, e: Node) -> Node {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{alone, app, binder, binds, head, let_in, mdata, proj, INEXACT, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
 
     #[test]

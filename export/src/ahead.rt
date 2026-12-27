@@ -889,6 +889,7 @@ pub fn read_ahead(file: &File, size: u64, threads: usize, target: u32, bytes: us
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{Deep, Rows, Table};
     use orleans_term::expr::{self, Kind, Node};
 

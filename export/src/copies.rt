@@ -292,10 +292,15 @@ impl Copies {
             // whether the newest is the function. The kind of an application is 0, so `first` has
             // nothing in the bits of `second` that go there. This is never 0: some variable is read.
             let rest = if one < other { first | second & ((1 << PART) - 1) } else { second | 1 };
-            let next = (newest >> PART) as usize;
             // An application right after its newest part can have no copy before it. Any other that
             // is a copy of such a one finds it here, or if another thread hasn't come to that row
             // yet, looks in the table as if there were none.
+            //
+            // The copy of a part that a thread has read is a row of the file, or `ANY_VARIABLE`. So
+            // one more is a row, or the word after the last, or 0 for two variables. Nobody writes
+            // those two: no row has the id of the second, and none that reads variables that of the
+            // first.
+            let next = (newest >> PART) as usize;
             let there = self.after(next);
             if next == id as usize {
                 there.store(rest, Ordering::Relaxed);
@@ -435,7 +440,8 @@ fn binds(node: &Node) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ABOVE, APP, LAM, PI, Table, pairs_far};
+    use std::assert;
+    use super::{ABOVE, APP, LAM, Ordering, PI, Table, pairs_far};
     use orleans_term::Set;
     use orleans_term::expr::{ANY_VARIABLE, Kind};
 
@@ -532,5 +538,25 @@ mod tests {
         assert!(row(607, 7, 700, 1, 2) == 701 && row(608, 700, 7, 2, 4) == 606);
         let mut disabled = Table::new(ANY_VARIABLE as usize);
         assert!(disabled.copies().look(40, 1, APP, 1, 2, 1, 0, 0) == 40);
+    }
+
+    #[test]
+    fn the_first_word_and_the_one_after_the_last() {
+        let any = ANY_VARIABLE;
+        let mut table = Table::new(8);
+        let t = table.copies();
+        assert!(t.rows == 9);
+        let row = |id: u32, f: u32, x: u32, a: u32, b: u32| t.look(id, a | b, APP, f, x, a, b, 0);
+        // Two variables have no newest part, and the last row has no row after it: the table has
+        // these, and tells them apart.
+        assert!(row(1, any, any, 1, 2) == 1 && row(2, any, any, 2, 4) == 1);
+        assert!(row(3, any, any, 2, 1) == 3 && row(4, any, any, 1, 1) == 4 && row(5, any, any, 4, 4) == 4);
+        assert!(row(1, any, 7, 1, 2) == 1 && row(2, any, 7, 2, 4) == 1 && row(3, any, 7, 2, 1) == 3);
+        assert!(row(4, 7, any, 1, 2) == 4 && row(5, 7, any, 2, 4) == 4);
+        assert!(t.after(0).load(Ordering::Relaxed) == 0 && t.after(8).load(Ordering::Relaxed) == 0);
+        // One term as both parts, which read the same variables or not.
+        assert!(row(5, 4, 4, 1, 1) == 5 && row(6, 4, 4, 2, 2) == 5);
+        assert!(row(6, 4, 4, 1, 2) == 6 && row(7, 4, 4, 2, 4) == 6 && row(7, 4, 4, 2, 1) == 7);
+        assert!(t.after(5).load(Ordering::Relaxed) != 0);
     }
 }
