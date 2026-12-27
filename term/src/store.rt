@@ -38,6 +38,8 @@ pub struct Store {
     pub nodes: Vec<Node>,
     /// Lists of ids and the words that declarations add, each list after its count.
     pub lists: Vec<u32>,
+    /// For each hash, where the last list of names or levels with it is, or 0 (`list`).
+    list_at: Vec<u32>,
     pub decls: Vec<Decl>,
     /// For each name, one more than the index of its declaration, or 0.
     pub decl_of: Vec<u32>,
@@ -57,8 +59,9 @@ pub struct Store {
     pub ahead: bool,
     pub rows: usize,
     pub to_close: Vec<u32>,
-    /// Whether every constant that a term names is declared before the declarations that may have
-    /// the term, or in the record right after it, once `freeze` has said so.
+    /// Whether every declaration names only constants of the records before its own, and an
+    /// inductive type's, a constructor's or a recursor's beside those what its own record
+    /// declares, once `freeze` has said so.
     pub in_order: bool,
     /// Names that a term had as a constant before the store had a declaration of it, each with
     /// how many declarations there were.
@@ -145,6 +148,9 @@ impl Zeroable for Parents {
 
 const LIMIT: usize = 0xffff_ffff;
 
+/// Two-power of how many lists are found again.
+const LISTS: u32 = 14;
+
 /// A lowercase hexadecimal digit's value, or 16.
 fn hex_digit(byte: u8) -> u8 {
     if byte >= b'0' && byte <= b'9' {
@@ -169,6 +175,7 @@ impl Store {
             levels,
             nodes: Vec::new(),
             lists,
+            list_at: Vec::new(),
             decls: Vec::new(),
             decl_of: Vec::new(),
             blocks: 0,
@@ -207,8 +214,16 @@ impl Store {
         }
         self.in_order = true;
         for &(name, next) in &self.early {
+            // Declarations that come after the name's term may have it. That is right only if
+            // the next record declares the name, and is a block: a theorem that is all of its
+            // record would be its own proof.
             let of = self.decl_of[name as usize] as usize;
-            if of == 0 || self.decls[of - 1].block != self.decls[next as usize].block {
+            let blocks = of != 0
+                && match self.decls[of - 1].kind {
+                    DeclKind::Induct | DeclKind::Ctor | DeclKind::Rec => true,
+                    _ => false,
+                };
+            if !blocks || self.decls[of - 1].block != self.decls[next as usize].block {
                 self.in_order = false;
             }
         }
@@ -378,10 +393,36 @@ impl Store {
         for &name in names {
             self.name(name)?;
         }
+        Ok(self.list(names))
+    }
+
+    /// Where the store has this list, or puts it: the last one of its hash is found again, so
+    /// that most lists are there once, and a kernel may take one place for one list (never two
+    /// places for two lists). There is room for it, and it isn't empty.
+    fn list(&mut self, words: &[u32]) -> u32 {
+        let mut h = words.len() as u64;
+        for &word in words {
+            h = (h.rotate_left(26) ^ word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        let slot = (h >> (64 - LISTS)) as usize;
+        if self.list_at.len() == 0 {
+            self.list_at = Vec::zeroed(1 << LISTS);
+        }
+        let there = self.list_at[slot] as usize;
+        if there != 0 && self.lists[there] as usize == words.len() {
+            let mut k = 0;
+            while k < words.len() && self.lists[there + 1 + k] == words[k] {
+                k += 1;
+            }
+            if k == words.len() {
+                return there as u32;
+            }
+        }
         let at = self.lists.len() as u32;
-        self.lists.push(names.len() as u32);
-        self.lists.extend_from_slice(names);
-        Ok(at)
+        self.lists.push(words.len() as u32);
+        self.lists.extend_from_slice(words);
+        self.list_at[slot] = at;
+        at
     }
 
     // Expressions.
@@ -425,9 +466,7 @@ impl Store {
                     bits = expr::HAS_PARAM;
                 }
             }
-            at = self.lists.len() as u32;
-            self.lists.push(levels.len() as u32);
-            self.lists.extend_from_slice(levels);
+            at = self.list(levels);
         }
         self.push(Node { head: expr::head(Kind::Const, bits, 0), a: name, b: at, c: 0, mask: 0, copy: 0 })
     }

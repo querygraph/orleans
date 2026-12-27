@@ -200,6 +200,7 @@ mod tests {
             && x.lists == y.lists
             && x.text == y.text
             && x.decl_of == y.decl_of
+            && x.in_order == y.in_order
             && x.blocks == y.blocks;
         let mut k = 0;
         while same && k < x.nodes.len() {
@@ -321,5 +322,168 @@ mod tests {
             }
         }
         assert!(fs::remove_file(path).is_ok());
+    }
+
+    /// Writes what says all of a term inside another: a loose variable of the other, whose
+    /// variables are `of`, by its place among them, and a closed term by its id. The names and
+    /// the kinds of binders are left out, for a copy may have others.
+    fn shape(s: &Store, e: u32, depth: u32, of: u32, out: &mut Vec<u8>) {
+        let node = s.nodes[e as usize];
+        let variable = |i: u32, out: &mut Vec<u8>| {
+            if i < depth {
+                out.extend_from_slice(format!("b{} ", i).as_bytes());
+            } else {
+                let below = of & ((1_u32 << (i - depth)) - 1);
+                out.extend_from_slice(format!("v{} ", below.count_ones()).as_bytes());
+            }
+        };
+        if node.loose() == 0 {
+            out.extend_from_slice(format!("#{} ", e).as_bytes());
+            return;
+        }
+        match node.kind() {
+            Kind::BVar => variable(node.a, out),
+            Kind::App => {
+                out.extend_from_slice(b"(");
+                shape(s, node.a, depth, of, out);
+                shape(s, node.b, depth, of, out);
+                out.extend_from_slice(b")");
+            }
+            Kind::Lam | Kind::Pi => {
+                out.extend_from_slice(if node.kind() == Kind::Lam { b"L(" } else { b"P(" });
+                shape(s, node.a, depth, of, out);
+                shape(s, node.b, depth + 1, of, out);
+                out.extend_from_slice(b")");
+            }
+            Kind::Proj => {
+                out.extend_from_slice(format!("{}.{}(", node.a, node.b).as_bytes());
+                shape(s, node.c, depth, of, out);
+                out.extend_from_slice(b")");
+            }
+            _ => {
+                // Nobody looks for a copy of these: the term itself, and its variables.
+                out.extend_from_slice(format!("#{}[", e).as_bytes());
+                let mut i = 0;
+                while i < 31 {
+                    if node.mask >> i & 1 != 0 {
+                        variable(i, out);
+                    }
+                    i += 1;
+                }
+                out.extend_from_slice(b"]");
+            }
+        }
+    }
+
+    /// A file of terms over variables, some closed and some with a variable that no mask has.
+    fn random_terms(seed: u64, rows: u32) -> Vec<u8> {
+        let mut x = seed;
+        let mut next = |below: u32| -> u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 32) % below as u64) as u32
+        };
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META_3_2);
+        all.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n");
+        let mut i = 1u32;
+        while i < rows {
+            // Terms near by most of the time, so that they nest.
+            let mut near = || {
+                let back = if next(3) == 0 { i } else if i < 12 { i } else { 12 };
+                i - 1 - next(back)
+            };
+            let (a, b, c) = (near(), near(), near());
+            let line = match if i < 8 { 0 } else { next(12) } {
+                0 | 1 => format!("{{\"bvar\":{},\"ie\":{}}}\n", if next(20) == 0 { 30 + next(4) } else { next(7) }, i),
+                2 | 3 => format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", i, a, b),
+                4 | 5 => format!("{{\"forallE\":{{\"binderInfo\":\"implicit\",\"body\":{},\"name\":0,\"type\":{}}},\"ie\":{}}}\n", a, b, i),
+                6 => format!("{{\"ie\":{},\"proj\":{{\"idx\":{},\"struct\":{},\"typeName\":1}}}}\n", i, next(2), a),
+                7 if next(3) == 0 => format!("{{\"ie\":{},\"mdata\":{{\"data\":{{}},\"expr\":{}}}}}\n", i, a),
+                8 if next(3) == 0 => format!("{{\"ie\":{},\"letE\":{{\"body\":{},\"name\":1,\"nondep\":false,\"type\":{},\"value\":{}}}}}\n", i, a, b, c),
+                _ => format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", a, b, i),
+            };
+            all.extend_from_slice(line.as_bytes());
+            i += 1;
+        }
+        all
+    }
+
+    /// Two terms have one first copy just when they are the same but for the numbers of their
+    /// loose variables, and those come in the same order.
+    #[test]
+    fn copies_are_the_same_but_for_numbers() {
+        let path = "orleans-copies.ndjson";
+        let mut found = 0;
+        let mut seed = 1u64;
+        while seed <= 24 {
+            let all = random_terms(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 400);
+            assert!(fs::write(path, &all).is_ok());
+            for threads in [1usize, 4] {
+                let Ok(file) = File::open(path) else { panic!() };
+                let Some((s, _)) = read_ahead(&file, all.len() as u64, threads, 0, 700) else { panic!() };
+                let mut shapes: Vec<Vec<u8>> = Vec::new();
+                let mut k = 0;
+                while k < s.nodes.len() {
+                    let node = s.nodes[k];
+                    let mut text: Vec<u8> = Vec::new();
+                    let looked = match node.kind() {
+                        Kind::App | Kind::Lam | Kind::Pi | Kind::Proj => node.loose() != 0 && node.mask_is_exact(),
+                        _ => false,
+                    };
+                    if looked && node.mask.count_ones() <= 17 {
+                        shape(&s, k as u32, 0, node.mask, &mut text);
+                    } else if node.kind() == Kind::BVar {
+                        assert!(node.copy == orleans_term::expr::ANY_VARIABLE);
+                    } else {
+                        assert!(node.copy == k as u32);
+                    }
+                    shapes.push(text);
+                    k += 1;
+                }
+                k = 0;
+                while k < shapes.len() {
+                    let mut j = 0;
+                    while j < k {
+                        if shapes[k].len() > 0 && shapes[j].len() > 0 {
+                            let one = s.nodes[k].copy == s.nodes[j].copy;
+                            assert!(one == (shapes[k] == shapes[j]));
+                            found += one as usize;
+                        }
+                        j += 1;
+                    }
+                    k += 1;
+                }
+            }
+            seed += 1;
+        }
+        assert!(found > 1000);
+        assert!(fs::remove_file(path).is_ok());
+    }
+
+    /// Whether a file has each constant before what names it.
+    #[test]
+    fn says_whether_constants_come_first() {
+        const NAMES: &[u8] = b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"b\"}}\n{\"ie\":0,\"sort\":0}\n";
+        const A: &[u8] = b"{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n";
+        const NAMES_A: &[u8] = b"{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n";
+        const B: &[u8] = b"{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":1}}\n";
+        const NEVER: &[u8] = b"{\"const\":{\"name\":2,\"us\":[]},\"ie\":1}\n";
+        let cases: [(&[&[u8]], bool); 4] = [
+            (&[NAMES, A, NAMES_A, B], true),
+            // Before its own declaration, which could have the term: a theorem that is its proof.
+            (&[NAMES, NAMES_A, A, B], false),
+            (&[NAMES, NAMES_A, B, A], false),
+            (&[NAMES, NEVER, A], false),
+        ];
+        for (parts, first) in cases {
+            let mut all: Vec<u8> = Vec::new();
+            for part in parts {
+                all.extend_from_slice(part);
+            }
+            let Ok((s, _)) = read_bytes(&with_meta(&all), 1) else { panic!() };
+            assert!(s.in_order == first);
+        }
     }
 }
