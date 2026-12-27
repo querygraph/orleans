@@ -306,25 +306,31 @@ pub fn known(store: &Store) -> Known {
 /// How many terms a thread of `prepare` takes at a time.
 const STEP: usize = 1 << 16;
 
-/// One thread's part of `prepare`: tells terms of their parents, and gathers the large literals.
-fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &AtomicUsize) -> Vec<u32> {
-    let mut bigs: Vec<u32> = Vec::new();
+/// One thread's part of writing to every page of the tables before any thread reads one
+/// (`Parents::touch`): those of the terms' hashes, and of their parents if they are counted.
+fn own_pages(store: &Store, parents: &[Parents], next: &AtomicUsize) {
     let n = store.nodes.len();
-    // Every page is written before any is read (`Parents::touch`).
     loop {
         let from = next.fetch_add(STEP, Ordering::Relaxed);
         if from >= n {
-            break;
+            return;
         }
         let mut k = from;
         while k < n && k < from + STEP {
-            if k % 4096 == 0 {
+            if k % 4096 == 0 && parents.len() != 0 {
                 parents[k].touch();
             }
             store.hashes[k].touch();
             k += 1024;
         }
     }
+}
+
+/// One thread's part of `prepare`: tells terms of their parents, and gathers the large literals.
+fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &AtomicUsize) -> Vec<u32> {
+    let mut bigs: Vec<u32> = Vec::new();
+    let n = store.nodes.len();
+    own_pages(store, parents, next);
     if pages.wait().is_leader() {
         next.store(0, Ordering::Relaxed);
     }
@@ -365,12 +371,21 @@ fn count_parents(store: &Store, parents: &[Parents], pages: &Barrier, next: &Ato
 pub fn prepare(store: &mut Store, threads: usize, parents: bool) {
     let n = store.nodes.len();
     store.hashes = Pages::zeros(n);
+    let threads = if n / STEP + 1 < threads { n / STEP + 1 } else { threads };
+    let next = AtomicUsize::new(0);
     if !parents && store.bigs_known {
+        let (store, next): (&Store, &AtomicUsize) = (store, &next);
+        thread::scope(|scope| {
+            let mut k = 1;
+            while k < threads {
+                scope.spawn(move || own_pages(store, &[], next));
+                k += 1;
+            }
+            own_pages(store, &[], next);
+        });
         return;
     }
     let parents: Vec<Parents> = Vec::zeroed(n);
-    let threads = if n / STEP + 1 < threads { n / STEP + 1 } else { threads };
-    let next = AtomicUsize::new(0);
     let pages = Barrier::new(threads);
     let mut bigs: Vec<u32> = Vec::new();
     {

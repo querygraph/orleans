@@ -23,6 +23,7 @@
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
+use crate::kept::{Fields, Pairs};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
 use orleans_nat as nat;
@@ -95,14 +96,16 @@ pub struct K2 {
     pub reason: u32,
     /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
     eager: bool,
-    /// Pairs of values, the lower first: 1 if they are equal, 2 if they weren't found so.
-    pairs: Memo,
+    pairs: Pairs,
+    fields: Fields,
     /// Each value's weak-head normal form, or 0.
     full: Vec<u32>,
     recs: Vec<Rec>,
     rules: Vec<u32>,
-    /// What each declaration's type says of its applications (`info`), or 0. Never forgotten.
+    /// What each declaration's type says of its applications (`info`), or 0, and which of its
+    /// arguments are proofs (`proofs_of`), or 0. Never forgotten.
     infos: Vec<u32>,
+    proofs: Vec<u32>,
     units: Memo,
     pub counts: Vec<u64>,
     /// Whether every constant that the next declaration names is before it (`Plan::sound`).
@@ -191,6 +194,8 @@ impl K2 {
         names.push(known.byte_array_get);
         let mut infos: Vec<u32> = Vec::zeroed(s.decls.len());
         own_u32(&mut infos);
+        let mut proofs: Vec<u32> = Vec::zeroed(s.decls.len());
+        own_u32(&mut proofs);
         K2 {
             heap: Heap::new(levels, names),
             known,
@@ -198,11 +203,13 @@ impl K2 {
             fuel: 0,
             reason: 0,
             eager: false,
-            pairs: Memo::new(),
+            pairs: Pairs::new(),
+            fields: Fields::new(),
             full: Vec::new(),
             recs: Vec::new(),
             rules: Vec::new(),
             infos,
+            proofs,
             units: Memo::new(),
             counts: Vec::zeroed(16),
             sound: false,
@@ -240,12 +247,14 @@ impl K2 {
         if self.heap.vals.len() > SESSION {
             self.heap.reset();
             self.pairs.clear();
+            self.fields.clear();
             self.full.truncate(0);
             self.recs.truncate(0);
             self.rules.truncate(0);
             self.units.clear();
         }
         self.fuel = if budget != 0 { budget } else { FUEL };
+        self.pairs.start(self.fuel);
         self.eager = false;
         self.heap.next_declaration(s, env, place, evals(self.fuel));
         match self.decl_core(s, env, d) {
@@ -350,6 +359,65 @@ impl K2 {
         let r = (1 << 31) | (n << 8) | (prop << 2) | proof;
         self.infos[d as usize] = r;
         r
+    }
+
+    /// Which arguments of the declaration `d` are proofs whatever the arguments are, as its type
+    /// says: a bit for each of the first 31, the first the lowest, and the highest bit.
+    ///
+    /// Such a proof is of a proposition that the arguments before it make. So where two
+    /// applications of `d` have equal arguments but for these, they are equal: the first of them
+    /// that differ prove one proposition, and so do the next.
+    fn proofs_of(&mut self, s: &Store, d: u32) -> u32 {
+        let known = self.proofs[d as usize];
+        if known != 0 {
+            return known;
+        }
+        let mut found = 1 << 31;
+        let mut domains: Vec<u32> = Vec::new();
+        let mut t = past_mdata(s, s.decls[d as usize].ty);
+        while domains.len() < 31 && kind_of(s, t) == PI {
+            let domain = s.nodes[t as usize].a;
+            if self.is_proposition(s, domain, &domains) {
+                found |= 1 << domains.len();
+            }
+            domains.push(domain);
+            t = past_mdata(s, s.nodes[t as usize].b);
+        }
+        self.proofs[d as usize] = found;
+        found
+    }
+
+    /// Whether a term is a proposition whatever its variables are, which are of the types
+    /// `outer`, the innermost last. `false` says nothing.
+    fn is_proposition(&mut self, s: &Store, term: u32, outer: &[u32]) -> bool {
+        // `(x : A) → B` is one just when `B` is.
+        let mut end = past_mdata(s, term);
+        let mut inner = 0;
+        while kind_of(s, end) == PI {
+            end = past_mdata(s, s.nodes[end as usize].b);
+            inner += 1;
+        }
+        let (h, n) = head_of(s, end);
+        let head = s.nodes[h as usize];
+        if head.head & 15 == CONST {
+            let name = head.a as usize;
+            if name >= s.decl_of.len() || s.decl_of[name] == 0 {
+                return false;
+            }
+            let info = self.info(s, s.decl_of[name] - 1);
+            return (info >> 2) & 3 == 1 && (info >> 8) & 0xffff == n && n < 0xffff;
+        }
+        if head.head & 15 != BVAR || head.a < inner || (head.a - inner) as usize >= outer.len() {
+            return false;
+        }
+        // A predicate among the variables, at all its arguments.
+        let mut of = past_mdata(s, outer[outer.len() - 1 - (head.a - inner) as usize]);
+        let mut binders = 0;
+        while kind_of(s, of) == PI {
+            of = past_mdata(s, s.nodes[of as usize].b);
+            binders += 1;
+        }
+        kind_of(s, of) == SORT && binders == n && self.zero_or_not(s, s.nodes[of as usize].a) == 1
     }
 
     /// 1 if a level of the store is zero, 2 if it is above zero whatever its parameters are.
@@ -779,6 +847,17 @@ impl K2 {
     /// The arguments of a function of the type `ty`, each checked against its domain: the
     /// result's type.
     fn check_args(&mut self, s: &Store, env: &Env, ty: u32, run: Run, depth: u32) -> Result<u32, Stop> {
+        // Each argument by itself first, so that its type is there to look at. A function is
+        // checked against what is wanted of it.
+        let mut k = 0;
+        while k < run.n {
+            let x = self.heap.args[(run.at + k) as usize];
+            let xv = &self.heap.vals[x as usize];
+            if xv.bits & OK == 0 && xv.tag() != T_LAM && xv.tag() != T_LET && !self.is_eager(s, x) {
+                self.check_new(s, env, x, depth + 1)?;
+            }
+            k += 1;
+        }
         let mut ty = ty;
         let mut i = 0;
         while i < run.n {
@@ -789,51 +868,38 @@ impl K2 {
                 val = self.heap.look(val.a);
             }
             let want = if of_function { LAM } else { PI };
-            let mut at = Down { frame: self.heap.open_at(s, val, run, i)?, term: val.a, i };
-            loop {
-                self.heap.fitting(&mut at, want, run)?;
-                if at.i == run.n || kind_of(s, at.term) != want {
-                    break;
+            let mut at = Down { frame: self.heap.open_at(s, val, run, i)?, at: &s.nodes[val.a as usize], i, wanted: 0 };
+            while self.heap.fitting(&mut at, want, run) {
+                if at.wanted == 0 {
+                    return Err(Stop::Later);
                 }
-                let x = self.heap.args[(run.at + at.i) as usize];
-                let xv = self.heap.look(x);
-                let eager = self.is_eager(s, x);
-                if (xv.bits & OK == 0 || xv.ty == 0) && xv.tag() != T_LAM && xv.tag() != T_LET && !eager {
-                    self.check(s, env, x, depth + 1)?;
-                    let now = self.heap.look(x);
-                    if now.bits & OK != 0 && now.ty != 0 {
-                        // It fits now, as nearly always, or comes here once more.
-                        continue;
-                    }
-                }
-                let t = s.nodes[at.term as usize];
-                let dom = self.heap.eval_in(s, env, &at.frame, t.a)?;
-                if eager {
-                    // `eagerReduce _ _`: while its type is compared, numbers are computed in
-                    // terms with free variables too.
-                    let found = self.check(s, env, x, depth + 1)?;
-                    let before = self.eager;
-                    self.eager = true;
-                    let same = self.same(s, env, found, dom, depth + 1);
-                    self.eager = before;
-                    if !same? {
-                        return Err(self.fail(7));
-                    }
-                } else {
-                    self.check_against(s, env, x, dom, depth + 1)?;
-                }
-                self.heap.bind(&mut at.frame, x);
-                at.term = t.b;
-                at.i += 1;
+                self.check_arg(s, env, self.heap.args[(run.at + at.i) as usize], at.wanted, depth)?;
+                self.heap.pass(&mut at, run);
             }
             i = at.i;
-            ty = self.heap.eval_in(s, env, &at.frame, at.term)?;
+            ty = self.heap.eval_at(&at)?;
             self.heap.close(at.frame);
             if of_function {
                 ty = self.type_of(s, env, ty, depth + 1)?;
             }
         }
         Ok(ty)
+    }
+
+    /// An argument that isn't of the wanted type as it stands, or isn't checked yet.
+    #[inline(never)]
+    fn check_arg(&mut self, s: &Store, env: &Env, x: u32, wanted: u32, depth: u32) -> Result<(), Stop> {
+        if !self.is_eager(s, x) {
+            return self.check_against(s, env, x, wanted, depth + 1);
+        }
+        // `eagerReduce _ _`: while its type is compared, numbers are computed in terms with free
+        // variables too.
+        let found = self.check(s, env, x, depth + 1)?;
+        let before = self.eager;
+        self.eager = true;
+        let same = self.same(s, env, found, wanted, depth + 1);
+        self.eager = before;
+        if same? { Ok(()) } else { Err(self.fail(7)) }
     }
 
     fn is_eager(&self, s: &Store, x: u32) -> bool {
@@ -1156,7 +1222,13 @@ impl K2 {
             return Ok(0);
         }
         let of = self.heap.args[(run.at + n - 1) as usize];
-        let f = self.field(s, env, of, t.a, t.b, depth + 1)?;
+        let mut f = if self.eager { 0 } else { self.fields.get(of, t.a, t.b) };
+        if f == 0 {
+            f = self.field(s, env, of, t.a, t.b, depth + 1)?;
+            if f != 0 && !self.eager {
+                self.fields.put(of, t.a, t.b, f);
+            }
+        }
         if f == 0 || n == run.n {
             return Ok(f);
         }
@@ -1577,16 +1649,15 @@ impl K2 {
 
     fn same_pair(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
         let pair = if a < b { key(a, b) } else { key(b, a) };
-        if let Some(r) = self.pairs.get(pair) {
-            if r == 1 || !self.eager {
-                return Ok(r == 1);
-            }
+        let found = self.pairs.get(pair, self.fuel);
+        if found == 1 || found == 2 && !self.eager {
+            return Ok(found == 1);
         }
         self.counts[SAME] += 1;
         self.step(depth)?;
         let r = self.same_new(s, env, a, b, depth)?;
         if r || !self.eager {
-            self.pairs.put(pair, if r { 1 } else { 2 });
+            self.pairs.put(pair, if r { 1 } else { 2 }, self.fuel);
         }
         Ok(r)
     }
@@ -1638,7 +1709,7 @@ impl K2 {
             } else if vx.c == vy.c {
                 // One function at other values: equal if the values are.
                 let run = self.heap.captured(s, vx);
-                if self.probe(s, env, run, Run { at: vy.b, n: run.n }, PROBE, depth)? {
+                if self.probe(s, env, run, Run { at: vy.b, n: run.n }, 0, PROBE, depth)? {
                     return Ok(true);
                 }
             }
@@ -1694,14 +1765,15 @@ impl K2 {
         self.same(s, env, bx, by, depth + 1)
     }
 
-    /// Two runs of arguments of one length, the last first.
-    fn same_args(&mut self, s: &Store, env: &Env, x: Run, y: Run, depth: u32) -> Result<bool, Stop> {
+    /// Two runs of arguments of one length, the last first, but for those that `proofs_of` the
+    /// head says are proofs: `proofs` is that, or 0.
+    fn same_args(&mut self, s: &Store, env: &Env, x: Run, y: Run, proofs: u32, depth: u32) -> Result<bool, Stop> {
         let mut k = x.n;
         while k > 0 {
             k -= 1;
             let a = self.heap.args[(x.at + k) as usize];
             let b = self.heap.args[(y.at + k) as usize];
-            if a != b && !self.same(s, env, a, b, depth + 1)? {
+            if a != b && !(k < 31 && (proofs >> k) & 1 != 0) && !self.same(s, env, a, b, depth + 1)? {
                 return Ok(false);
             }
         }
@@ -1709,10 +1781,10 @@ impl K2 {
     }
 
     /// `same_args` within `most` steps: running out says nothing, and the caller unfolds.
-    fn probe(&mut self, s: &Store, env: &Env, x: Run, y: Run, most: u64, depth: u32) -> Result<bool, Stop> {
+    fn probe(&mut self, s: &Store, env: &Env, x: Run, y: Run, proofs: u32, most: u64, depth: u32) -> Result<bool, Stop> {
         let before = self.fuel;
         if before <= most {
-            return self.same_args(s, env, x, y, depth);
+            return self.same_args(s, env, x, y, proofs, depth);
         }
         let left = self.heap.left;
         let mark = self.heap.mark();
@@ -1721,7 +1793,7 @@ impl K2 {
         let own = evals < left;
         self.fuel = most;
         self.heap.left = if own { evals } else { left };
-        let r = self.same_args(s, env, x, y, depth);
+        let r = self.same_args(s, env, x, y, proofs, depth);
         let used = most - self.fuel;
         self.fuel = before - used;
         let ran_out = own && self.heap.left < 0;
@@ -1792,10 +1864,9 @@ impl K2 {
                 x = nx;
                 y = ny;
                 let pair = if x < y { key(x, y) } else { key(y, x) };
-                if let Some(r) = self.pairs.get(pair) {
-                    if r == 1 || !self.eager {
-                        return Ok(r == 1);
-                    }
+                let found = self.pairs.get(pair, self.fuel);
+                if found == 1 || found == 2 && !self.eager {
+                    return Ok(found == 1);
                 }
                 let shape = self.same_shape(s, env, x, y, depth)?;
                 if shape != 0 {
@@ -1821,13 +1892,14 @@ impl K2 {
             // taken: where an argument is a function, a few steps are all it gets.
             if rx.n == ry.n && rx.n > 0 {
                 if hx == hy {
+                    let proofs = if ux.tag() == T_CONST { self.proofs_of(s, ux.a) } else { 0 };
                     let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
-                    let yes = if short { self.probe(s, env, rx, ry, PROBE, depth)? } else { self.same_args(s, env, rx, ry, depth)? };
+                    let yes = if short { self.probe(s, env, rx, ry, proofs, PROBE, depth)? } else { self.same_args(s, env, rx, ry, proofs, depth)? };
                     if yes {
                         return Ok(true);
                     }
                 } else if ux.tag() == T_PROJ && uy.tag() == T_PROJ && ux.a == uy.a && ux.b == uy.b {
-                    if self.same(s, env, ux.c, uy.c, depth + 1)? && self.same_args(s, env, rx, ry, depth)? {
+                    if self.same(s, env, ux.c, uy.c, depth + 1)? && self.same_args(s, env, rx, ry, 0, depth)? {
                         return Ok(true);
                     }
                 }
@@ -1916,7 +1988,7 @@ impl K2 {
             if uv.tag() != T_APP || ov.tag() != T_APP || uv.a != ov.a || ov.c != 1 {
                 return Ok(false);
             }
-            return self.same_args(s, env, Run { at: uv.b, n: 1 }, Run { at: ov.b, n: 1 }, depth);
+            return self.same_args(s, env, Run { at: uv.b, n: 1 }, Run { at: ov.b, n: 1 }, 0, depth);
         }
         if self.eta_structure(s, env, x, y, depth)? || self.eta_structure(s, env, y, x, depth)? {
             return Ok(true);

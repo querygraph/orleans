@@ -184,6 +184,15 @@ impl Eight {
         (self.lo.simd_eq(other.lo) & self.hi.simd_eq(other.hi)).to_bitmask() == 0xffff
     }
 
+    /// The greatest of the words.
+    #[inline(always)]
+    pub fn most(self) -> u32 {
+        let (lo, hi): (Simd<u32, 4>, Simd<u32, 4>) = unsafe { (mem::transmute(self.lo), mem::transmute(self.hi)) };
+        let four = lo.simd_max(hi);
+        let two = four.simd_max(simd_swizzle!(four, [2, 3, 0, 1]));
+        two.simd_max(simd_swizzle!(two, [1, 0, 3, 2])).to_array()[0]
+    }
+
     /// Two numbers that depend on every word. Words are below 2^23, so the second half's are moved
     /// up by as many bits as they have to spare: a word that comes twice doesn't cancel.
     #[inline(always)]

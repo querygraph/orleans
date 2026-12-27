@@ -101,7 +101,7 @@ pub const OP_SHIFT: u32 = 8;
 /// `Value::unfold` of what doesn't.
 pub const NO: u32 = 0xffff_ffff;
 
-/// A place of the index: a value's number, and above it nine bits of its hash.
+/// A place of `close` and `far`: a value's number, and above it nine bits of its hash.
 const ID_BITS: u32 = 23;
 const ID: u32 = (1 << ID_BITS) - 1;
 
@@ -109,23 +109,26 @@ const ID: u32 = (1 << ID_BITS) - 1;
 const MOST: usize = 6_000_000;
 /// How many terms a comparison without evaluation looks at before it is left.
 const ROOM: u32 = 256;
-/// The index starts, and starts again, at this many places.
-const INDEX: usize = 1 << 12;
+/// `far` starts, and starts again, at this many places.
+const FAR: usize = 1 << 12;
 /// Two-power of how many values are copied for the price of an argument evaluated.
 const COPIED: u32 = 1;
-/// The index of a session that grew it past this is given back.
-const INDEX_KEPT: usize = 1 << 19;
+/// The arrays of a session that grew them past so many values are given back.
+const KEPT: usize = 1 << 19;
 
 /// How many levels are kept from one session to the next, beside the store's.
 const LEVELS: usize = 1 << 16;
 /// How many steps the canonical form of a level may take.
 const CANONICAL: u64 = 10_000;
 
-const CLOSED_BITS: u32 = 14;
-const HEAD_BITS: u32 = 15;
-const NEAR_BITS: u32 = 14;
-const SEEN_BITS: u32 = 14;
-const WIDE_BITS: u32 = 14;
+/// The tables of what was evaluated take half a megabyte together. On Mathlib, with 8 threads on
+/// CPUs with a megabyte of their own, four times as much saves half a percent of the instructions
+/// and takes 4% longer.
+const CLOSED_BITS: u32 = 12;
+const HEAD_BITS: u32 = 12;
+const NEAR_BITS: u32 = 12;
+const SEEN_BITS: u32 = 11;
+const WIDE_BITS: u32 = 11;
 const OPEN_BITS: u32 = 10;
 const LIST_BITS: u32 = 10;
 /// Frames are counted anew, with `opens` empty, once a thread has used this many: a declaration
@@ -140,6 +143,10 @@ const STACK: usize = 1 << 18;
 
 /// Room for the values of nearly every session, so that they seldom move.
 const VALUES: usize = 3 << 16;
+/// So many places are tried for a value that is looked for next to its newest part, from one on
+/// that its hash tells among so many, a power of two.
+const TRIED: usize = 6;
+const SPREAD: usize = 256;
 /// No frame goes above this: `copy` writes eight words at once.
 const ROOF: usize = STACK - EIGHT;
 const EIGHT: usize = 8;
@@ -194,13 +201,14 @@ pub struct Frame {
     sub: u32,
 }
 
-/// A place on the way down the binders of a term: the term there, the frame that it stands in, and
-/// how many arguments are spent.
+/// A place on the way down the binders of a function's type: the binder there, the frame that it
+/// stands in, how many arguments are spent, and what the binder wants of the next.
 #[derive(Drop)]
 pub struct Down {
     pub frame: Frame,
-    pub term: u32,
+    pub at: *const Node,
     pub i: u32,
+    pub wanted: u32,
 }
 
 /// What a closed term evaluated to: `key` is the term and its levels.
@@ -254,7 +262,19 @@ pub struct Heap {
     env: *const Env,
     pub vals: Pages<Value>,
     pub args: Pages<u32>,
-    index: Pages<u32>,
+    /// Where values are found by what they are made of. A place has a value's number, and above
+    /// it nine bits of its hash; no value has the number 0. No place is given up in a session.
+    ///
+    /// A value is mostly looked for soon after the newest of its parts was made or found. So one
+    /// whose newest part is `n` has its place in `close` a little after `2 * n`, where the caches
+    /// still have what was used with that part: the first that was free of `TRIED` places. If none
+    /// was, it is in `far`, by its hash alone, with the values of long runs and those that have no
+    /// parts. `in_far` says how many are there.
+    close: Pages<u32>,
+    far: Pages<u32>,
+    in_far: usize,
+    /// There is room for the values below this number, for their runs and in `close`.
+    room_for: usize,
     bigs: Vec<u32>,
     /// The types of the open scopes' variables.
     scopes: Vec<u32>,
@@ -440,7 +460,10 @@ impl Heap {
             env: ptr::null(),
             vals: Pages::with_room(VALUES),
             args: stack(),
-            index: Pages::zeros(INDEX),
+            close: Pages::new(),
+            far: Pages::zeros(FAR),
+            in_far: 0,
+            room_for: 0,
             bigs: Vec::new(),
             sp: EIGHT,
             top: 0,
@@ -485,22 +508,30 @@ impl Heap {
 
     /// Forgets everything.
     pub fn reset(&mut self) {
-        if self.vals.len() > INDEX_KEPT {
+        if self.room_for > KEPT {
             // One large declaration made it: its memory is spread over more than the caches
             // hold, and it is one of sixteen threads'.
             self.vals = Pages::with_room(VALUES);
             self.vals.push(NOTHING);
             self.args = stack();
+            self.close = Pages::new();
+            self.room_for = 0;
         } else {
+            let mut k = 0;
+            while k < 2 * self.vals.len() + SPREAD + TRIED {
+                self.close[k] = 0;
+                k += 1;
+            }
             self.vals.truncate(1);
             self.args.truncate(STACK);
         }
-        if self.index.len() > INDEX_KEPT {
-            self.index = Pages::zeros(INDEX);
+        self.in_far = 0;
+        if self.far.len() > KEPT {
+            self.far = Pages::zeros(FAR);
         } else {
             let mut k = 0;
-            while k < self.index.len() {
-                self.index[k] = 0;
+            while k < self.far.len() {
+                self.far[k] = 0;
                 k += 1;
             }
         }
@@ -604,18 +635,40 @@ impl Heap {
     fn add(&mut self, slot: usize, v: Value) -> u32 {
         // Below 2^23: `eval` and `k2::step` stop a declaration at `most`.
         let id = self.vals.len() as u32;
-        self.index[slot] = ((v.kind >> (HASH_SHIFT + 15)) << ID_BITS) | id;
         self.vals.push(v);
-        if self.vals.len() * 2 > self.index.len() {
-            self.grow();
+        self.put_far(slot, v.kind, id);
+        if self.vals.len() >= self.room_for {
+            self.make_room(0);
         }
         id
     }
 
-    /// Makes room for every value that the index takes before it grows and for a run of eight
-    /// words with each, and for `words` words besides, so that `add_eight` has to ask for none.
+    /// Puts a value at the free place `slot` of `far`.
+    #[inline(always)]
+    fn put_far(&mut self, slot: usize, kind: u32, id: u32) {
+        self.far[slot] = ((kind >> (HASH_SHIFT + 15)) << ID_BITS) | id;
+        self.in_far += 1;
+        if self.in_far * 2 > self.far.len() {
+            self.grow();
+        }
+    }
+
+    /// Makes room for more values if there is none, and for a run of eight words with each value
+    /// that there is room for, and for `words` words besides: `add_eight` has to ask for nothing.
+    #[inline(never)]
     fn make_room(&mut self, words: usize) {
-        let more = self.index.len() / 2 + 1 - self.vals.len();
+        if self.vals.len() >= self.room_for {
+            self.room_for = if self.room_for == 0 { VALUES } else { 2 * self.room_for };
+            let mut close: Pages<u32> = Pages::zeros(2 * self.room_for + SPREAD + TRIED);
+            own_u32(&mut close);
+            let mut k = 0;
+            while k < self.close.len() {
+                close[k] = self.close[k];
+                k += 1;
+            }
+            self.close = close;
+        }
+        let more = self.room_for + 1 - self.vals.len();
         self.vals.reserve(more);
         self.args.reserve((more + 2) * EIGHT + words);
         self.set_top(self.top);
@@ -630,32 +683,33 @@ impl Heap {
 
     #[inline(never)]
     fn grow(&mut self) {
-        let size = self.index.len() * 2;
-        let mut index: Pages<u32> = Pages::zeros(size);
-        own_u32(&mut index);
+        let size = self.far.len() * 2;
+        let mut far: Pages<u32> = Pages::zeros(size);
+        own_u32(&mut far);
         let mask = size - 1;
-        let mut id = 1;
-        while id < self.vals.len() {
-            let h = self.vals[id].kind >> HASH_SHIFT;
-            let mut slot = h as usize & mask;
-            while index[slot] != 0 {
-                slot = (slot + 1) & mask;
+        let mut k = 0;
+        while k < self.far.len() {
+            let there = self.far[k];
+            if there != 0 {
+                let mut slot = (self.vals[(there & ID) as usize].kind >> HASH_SHIFT) as usize & mask;
+                while far[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                far[slot] = there;
             }
-            index[slot] = ((h >> 15) << ID_BITS) | id as u32;
-            id += 1;
+            k += 1;
         }
-        self.index = index;
-        self.make_room(0);
+        self.far = far;
     }
 
     /// The value of this content, which is all in its three words.
     pub fn make(&mut self, tag: u32, a: u32, b: u32, c: u32, top: u32) -> u32 {
         let h = top24(mix(mix(tag as u64, key(a, c)), b as u64));
-        let mask = self.index.len() - 1;
+        let mask = self.far.len() - 1;
         let mark = (h >> 15) << ID_BITS;
         let mut slot = h as usize & mask;
         loop {
-            let there = self.index[slot];
+            let there = self.far[slot];
             if there == 0 {
                 break;
             }
@@ -705,10 +759,10 @@ impl Heap {
         if there != 0 { there } else { self.add_run(slot, kind, a, c, from, n, values) }
     }
 
-    /// The same if it is there, or 0; then where in the index it goes, and its `Value::kind`.
+    /// The same if it is there, or 0; then where in `far` it goes, and its `Value::kind`.
     ///
     /// The raw reads here and in `add_run` are of words of `args` below its length, which whoever
-    /// calls answers for, and of values that the index has.
+    /// calls answers for, and of values that `far` has.
     #[inline(always)]
     fn find_run(&self, tag: u32, a: u32, c: u32, from: usize, n: usize) -> (usize, u32, u32) {
         let words = self.args.as_ptr();
@@ -725,11 +779,11 @@ impl Heap {
         let h = top24(h);
         let kind = tag | (h << HASH_SHIFT);
         let vals = self.vals.as_ptr();
-        let index = self.index.as_ptr();
-        let mask = self.index.len() - 1;
+        let far = self.far.as_ptr();
+        let mask = self.far.len() - 1;
         let mut slot = h as usize & mask;
         loop {
-            let there = unsafe { *index.add(slot) };
+            let there = unsafe { *far.add(slot) };
             if there == 0 {
                 return (slot, kind, 0);
             }
@@ -752,7 +806,7 @@ impl Heap {
         }
     }
 
-    /// The value that `find_run` didn't find, at the free place `slot` of the index.
+    /// The value that `find_run` didn't find, at the free place `slot` of `far`.
     #[inline(never)]
     fn add_run(&mut self, slot: usize, kind: u32, a: u32, c: u32, from: usize, n: usize, values: bool) -> u32 {
         self.make_room(n);
@@ -786,32 +840,69 @@ impl Heap {
         let [x, y] = run.folded();
         let h = top24(mix(mix(mix(tag as u64, key(a, c)), x), y));
         let kind = tag | (h << HASH_SHIFT);
-        let mask = self.index.len() - 1;
-        let mut slot = h as usize & mask;
-        loop {
-            // In bounds as in `find_run`; and eight words from the start of a run on are.
-            let there = unsafe { *self.index.as_ptr().add(slot) };
-            if there == 0 {
-                return self.add_eight(slot, tag, kind, a, c, run, n, values);
-            }
-            if (there >> ID_BITS) == h >> 15 {
-                let v = unsafe { &*self.vals.as_ptr().add((there & ID) as usize) };
-                if v.kind == kind && v.a == a && v.c == c && run.is(&unsafe { Eight::start(self.args.as_ptr().add(v.b as usize), n) }) {
+        let newest = if !values { 0 } else if tag == T_APP { larger(a, run.most()) } else { run.most() } as usize;
+        if newest != 0 {
+            let mut place = 2 * newest + (h as usize & (SPREAD - 1));
+            let end = place + TRIED;
+            while place < end {
+                // In bounds: `make_room` has made the places of every value that there is.
+                let there = unsafe { *self.close.as_ptr().add(place) };
+                if there == 0 {
+                    let id = self.add_eight(tag, kind, a, c, run, n, values);
+                    unsafe { *self.close.as_mut_ptr().add(place) = ((kind >> (HASH_SHIFT + 15)) << ID_BITS) | id };
+                    if self.vals.len() >= self.room_for {
+                        self.make_room(0);
+                    }
+                    return id;
+                }
+                if (there >> ID_BITS) == h >> 15 && self.is_eight(there & ID, kind, a, c, run, n) {
                     return there & ID;
                 }
+                place += 1;
+            }
+        }
+        self.make_far(tag, kind, a, c, run, n, values)
+    }
+
+    /// Whether a value is of this content.
+    #[inline(always)]
+    fn is_eight(&self, v: u32, kind: u32, a: u32, c: u32, run: Eight, n: usize) -> bool {
+        // In bounds as in `find_run`; and eight words from the start of a run on are.
+        let v = unsafe { &*self.vals.as_ptr().add(v as usize) };
+        v.kind == kind && v.a == a && v.c == c && run.is(&unsafe { Eight::start(self.args.as_ptr().add(v.b as usize), n) })
+    }
+
+    /// The same for a value that isn't next to its newest part.
+    #[inline(never)]
+    fn make_far(&mut self, tag: u32, kind: u32, a: u32, c: u32, run: Eight, n: usize, values: bool) -> u32 {
+        let h = kind >> HASH_SHIFT;
+        let mask = self.far.len() - 1;
+        let mut slot = h as usize & mask;
+        loop {
+            let there = unsafe { *self.far.as_ptr().add(slot) };
+            if there == 0 {
+                let id = self.add_eight(tag, kind, a, c, run, n, values);
+                self.put_far(slot, kind, id);
+                if self.vals.len() >= self.room_for {
+                    self.make_room(0);
+                }
+                return id;
+            }
+            if (there >> ID_BITS) == h >> 15 && self.is_eight(there & ID, kind, a, c, run, n) {
+                return there & ID;
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    /// The value that `make_eight` didn't find, at the free place `slot` of the index.
+    /// A new value of this content, which nobody finds yet.
     #[inline(always)]
-    fn add_eight(&mut self, slot: usize, tag: u32, kind: u32, a: u32, c: u32, run: Eight, n: usize, values: bool) -> u32 {
+    fn add_eight(&mut self, tag: u32, kind: u32, a: u32, c: u32, run: Eight, n: usize, values: bool) -> u32 {
         // Below 2^23, as in `add`.
         let id = self.vals.len();
         let b = self.args.len();
-        // In bounds: the index has a free place, so `make_room` has left room for this value and
-        // for eight words more than its run has.
+        // In bounds: `make_room` has left room for this value and for eight words more than its run
+        // has.
         unsafe {
             let vals = self.vals.as_mut_ptr();
             let words = self.args.as_mut_ptr().add(b);
@@ -826,12 +917,8 @@ impl Heap {
                     most = larger(most, most_bits(vals, words.add(4)));
                 }
             }
-            *self.index.as_mut_ptr().add(slot) = ((kind >> (HASH_SHIFT + 15)) << ID_BITS) | id as u32;
             *vals.add(id) = Value { kind, a, b: b as u32, c, ty: 0, core: 0, unfold: 0, bits: most & !((1 << TOP_SHIFT) - 1) };
             self.vals.set_len(id + 1);
-        }
-        if (id + 1) * 2 > self.index.len() {
-            self.grow();
         }
         id as u32
     }
@@ -951,11 +1038,11 @@ impl Heap {
             k += 1;
         }
         let h = top24(h);
-        let mask = self.index.len() - 1;
+        let mask = self.far.len() - 1;
         let mark = (h >> 15) << ID_BITS;
         let mut slot = h as usize & mask;
         loop {
-            let there = self.index[slot];
+            let there = self.far[slot];
             if there == 0 {
                 break;
             }
@@ -1331,27 +1418,25 @@ impl Heap {
     }
 
     /// Goes down the binders of the kind `want` at `at` with a run of arguments, from its `i`th on,
-    /// as long as each was checked before and has the binder's type as its own, which is nearly
-    /// always. The place that it came to: a term in the frame, which has the arguments up to the
-    /// new `i`.
+    /// as long as each was checked before and has the wanted type as its own, which is nearly
+    /// always. Whether one doesn't, which is then the `i`th: `wanted` is what the binder wants of
+    /// it, or 0 if the declaration has to be given up.
     #[inline(never)]
-    pub fn fitting(&mut self, at: &mut Down, want: u32, run: Run) -> Result<(), Stop> {
-        let mut t = self.node(at.term);
+    pub fn fitting(&mut self, at: &mut Down, want: u32, run: Run) -> bool {
+        let mut t = unsafe { &*at.at };
         let mut x = (run.at + at.i) as usize;
         let end = (run.at + run.n) as usize;
         self.enter(at.frame.top, at.frame.sub, 0);
+        let mut stopped = false;
         while x < end && t.head & 15 == want {
             let arg = unsafe { *self.args.as_ptr().add(x) };
             let v = unsafe { &*self.vals.as_ptr().add(arg as usize) };
-            let ty = v.ty;
-            if v.bits & OK == 0 || ty == 0 {
-                break;
-            }
-            let domain = self.eval(t.a);
-            if domain != ty {
-                if domain == 0 {
-                    return Err(Stop::Later);
-                }
+            // One that isn't checked may have a type too.
+            let ty = if v.bits & OK != 0 { v.ty } else { 0 };
+            let wanted = self.eval_as(t.a, ty);
+            if wanted != ty || ty == 0 {
+                at.wanted = wanted;
+                stopped = true;
                 break;
             }
             // In bounds: the frame has room for the whole run.
@@ -1363,9 +1448,24 @@ impl Heap {
             x += 1;
         }
         at.frame.top = self.top;
-        at.term = self.number_of(t);
+        at.at = t;
         at.i = x as u32 - run.at;
-        Ok(())
+        stopped
+    }
+
+    /// The value of the term that a walk came to.
+    pub fn eval_at(&mut self, at: &Down) -> Result<u32, Stop> {
+        self.enter(at.frame.top, at.frame.sub, 0);
+        let v = self.eval(self.number_of(unsafe { &*at.at }));
+        if v != 0 { Ok(v) } else { Err(Stop::Later) }
+    }
+
+    /// Goes on with the next argument, which was found to fit.
+    pub fn pass(&mut self, at: &mut Down, run: Run) {
+        let x = self.args[(run.at + at.i) as usize];
+        self.bind(&mut at.frame, x);
+        at.at = self.node(unsafe { &*at.at }.b);
+        at.i += 1;
     }
 
     /// Whether a term's value in a frame is `v`, found with no value made for the term: most
@@ -1378,7 +1478,7 @@ impl Heap {
             return Ok(true);
         }
         self.room = ROOM;
-        self.is(s, env, term, v)
+        Ok(self.is(self.node(term), v))
     }
 
     /// What an application that reads variables evaluated to, as it stands or not, if a table has
@@ -1419,88 +1519,111 @@ impl Heap {
         (unsafe { self.end.sub(below as usize) }, (mask >> below) as usize)
     }
 
-    fn is(&mut self, s: &Store, env: &Env, term: u32, v: u32) -> Result<bool, Stop> {
-        let t = s.nodes[term as usize];
-        let kind = t.head & 15;
+    /// Whether a term's value in the frame in force is `v`, with none made for what reads
+    /// variables. `false` also if that isn't found within `room` terms, or if something has to be
+    /// given up, as it will be again by whoever evaluates it then.
+    fn is(&mut self, t: &Node, v: u32) -> bool {
+        let head = t.head;
+        let kind = head & 15;
         if kind == BVAR {
-            return Ok(self.args[self.top - 1 - t.a as usize] == v);
+            return unsafe { *self.end.offset(!(t.a as isize)) } == v;
         }
-        if t.head >> expr::LOOSE_SHIFT == 0 {
-            let there = self.eval(term);
-            return if there != 0 { Ok(there == v) } else { Err(Stop::Later) };
+        if head >> expr::LOOSE_SHIFT == 0 {
+            return self.eval_more(t, head) == v;
         }
+        // A term may be reached by very many ways, and this keeps no account of them.
         if self.room == 0 {
-            // A term may be reached by very many ways, and this keeps no account of them.
-            return Ok(false);
+            return false;
         }
         self.room -= 1;
-        let val = self.vals[v as usize];
-        let tag = val.kind & TAG;
+        let val = self.look(v);
+        let tag = val.tag();
         if kind == APP {
-            if tag != T_APP {
-                return Ok(false);
-            }
-            let at = val.b as usize;
-            let mut k = val.c as usize;
-            let mut rest = term;
-            loop {
-                let h = s.nodes[rest as usize];
-                if h.head & 15 != APP {
-                    break;
-                }
-                if k == 0 {
-                    return Ok(false);
-                }
-                k -= 1;
-                let part = self.args[at + k];
-                if !self.is(s, env, h.b, part)? {
-                    return Ok(false);
-                }
-                rest = h.a;
-            }
-            if k == 0 {
-                return self.is(s, env, rest, val.a);
-            }
-            // The head's value is an application itself, of the first `k`.
-            let h = self.eval(rest);
-            if h == 0 {
-                return Err(Stop::Later);
-            }
-            let hv = self.vals[h as usize];
-            if hv.kind & TAG != T_APP || hv.a != val.a || hv.c as usize != k {
-                return Ok(false);
-            }
-            while k > 0 {
-                k -= 1;
-                if self.args[hv.b as usize + k] != self.args[at + k] {
-                    return Ok(false);
-                }
-            }
-            return Ok(true);
+            return tag == T_APP && self.is_app(t, val);
         }
         if kind == LAM || kind == PI || kind == LET {
             let want = if kind == LAM { T_LAM } else if kind == PI { T_PI } else { T_LET };
             let sub = if t.has_param() { self.sub() } else { 0 };
-            if tag != want || val.a != t.copy || val.c != sub {
-                return Ok(false);
-            }
-            let mut at = val.b as usize;
-            let mut i = t.loose() as usize;
-            while i > 0 {
-                i -= 1;
-                if !t.mask_is_exact() || (t.mask >> (i as u32)) & 1 != 0 {
-                    if self.args[at] != self.args[self.top - 1 - i] {
-                        return Ok(false);
-                    }
-                    at += 1;
-                }
-            }
-            return Ok(true);
+            return tag == want && val.a == t.copy && val.c == sub && self.holds(t, val.b as usize);
         }
         if kind == PROJ {
-            return if tag == T_PROJ && val.a == t.a && val.b == t.b { self.is(s, env, t.c, val.c) } else { Ok(false) };
+            return tag == T_PROJ && val.a == t.a && val.b == t.b && self.is(self.node(t.c), val.c);
         }
-        if kind == MDATA { self.is(s, env, t.a, v) } else { Ok(false) }
+        kind == MDATA && self.is(self.node(t.a), v)
+    }
+
+    /// Whether the variables that a term reads have the values in `args` from `at` on.
+    fn holds(&self, t: &Node, at: usize) -> bool {
+        let mut at = at;
+        let mut i = t.loose() as usize;
+        while i > 0 {
+            i -= 1;
+            if !t.mask_is_exact() || (t.mask >> (i as u32)) & 1 != 0 {
+                if self.args[at] != self.args[self.top - 1 - i] {
+                    return false;
+                }
+                at += 1;
+            }
+        }
+        true
+    }
+
+    /// `is` for an application and one of values.
+    #[inline(always)]
+    fn is_app(&mut self, t: &Node, val: Value) -> bool {
+        let n = t.c >> expr::SPINE_SHIFT;
+        if n > val.c {
+            return false;
+        }
+        let head = t.c & (expr::SPINE_LIMIT - 1);
+        let its = self.node(head);
+        let by_name = n == val.c && its.head & 15 == CONST;
+        // The head first: it says most often that they aren't the same.
+        if by_name && self.eval_head(head, its) != val.a {
+            return false;
+        }
+        let first = val.b as usize;
+        let mut k = val.c as usize;
+        let mut rest = t;
+        loop {
+            if k == 0 {
+                return false;
+            }
+            k -= 1;
+            let part = unsafe { *self.args.as_ptr().add(first + k) };
+            let arg = self.node(rest.b);
+            let same = if arg.head & 15 == BVAR {
+                unsafe { *self.end.offset(!(arg.a as isize)) == part }
+            } else if arg.head >> expr::LOOSE_SHIFT == 0 {
+                self.eval_more(arg, arg.head) == part
+            } else {
+                self.is(arg, part)
+            };
+            if !same {
+                return false;
+            }
+            let next = self.node(rest.a);
+            if next.head & 15 != APP {
+                break;
+            }
+            rest = next;
+        }
+        if k == 0 {
+            return by_name || self.is(self.node(rest.a), val.a);
+        }
+        // The head's value is an application itself, of the first `k`.
+        let h = self.eval(rest.a);
+        let h = self.look(h);
+        if h.tag() != T_APP || h.a != val.a || h.c as usize != k {
+            return false;
+        }
+        while k > 0 {
+            k -= 1;
+            if self.args[h.b as usize + k] != self.args[first + k] {
+                return false;
+            }
+        }
+        true
     }
 
     /// The values that a closure holds.
@@ -1594,6 +1717,17 @@ impl Heap {
         self.eval_more(t, t.head)
     }
 
+    /// The same of a term whose value is probably `like`, if that isn't 0: it is looked at before
+    /// anything is made, which is cheaper.
+    #[inline(always)]
+    fn eval_as(&mut self, term: u32, like: u32) -> u32 {
+        let t = self.node(term);
+        if t.head & 15 == BVAR {
+            return unsafe { *self.end.offset(!(t.a as isize)) };
+        }
+        if t.head >> expr::LOOSE_SHIFT != 0 { self.eval_like(t, like) } else { self.eval_more(t, t.head) }
+    }
+
     /// The same of a term that is no variable, and has this head.
     #[inline(always)]
     fn eval_more(&mut self, t: &Node, head: u32) -> u32 {
@@ -1643,9 +1777,28 @@ impl Heap {
     /// variables that it reads make of it, so it is looked up by their values.
     #[inline(never)]
     fn eval_open(&mut self, t: &Node) -> u32 {
+        self.open_like(t, 0)
+    }
+
+    #[inline(never)]
+    fn eval_like(&mut self, t: &Node, like: u32) -> u32 {
+        self.open_like(t, like)
+    }
+
+    #[inline(always)]
+    fn open_like(&mut self, t: &Node, like: u32) -> u32 {
         let head = t.head;
         if head & (15 | expr::INEXACT) != APP {
-            return if head & 15 == APP { self.eval_far(t) } else { self.eval_other(t) };
+            if head & 15 == APP {
+                return self.eval_far(t, like);
+            }
+            if like != 0 {
+                self.room = ROOM;
+                if self.is(t, like) {
+                    return like;
+                }
+            }
+            return self.eval_other(t);
         }
         let (end, set) = self.row(t.mask);
         let k = self.key_of(t.copy, head);
@@ -1657,14 +1810,14 @@ impl Heap {
             if there.key == k && there.read.is(&read) {
                 return there.v as u32;
             }
-            let v = self.eval_app(t);
+            let v = self.new_app(t, like);
             if v != 0 {
                 self.near[slot] = Near { read, key: k, v: v as u64 };
             }
             return v;
         }
         if set >= 256 {
-            return self.eval_far(t);
+            return self.eval_far(t, like);
         }
         let read = unsafe { Eight::among(end, set) };
         let slot = seen_slot(k, read);
@@ -1673,7 +1826,7 @@ impl Heap {
         if there.key == k && there.read.is(&read) {
             return there.v;
         }
-        let v = self.eval_app(t);
+        let v = self.new_app(t, like);
         if v != 0 {
             self.seen[slot] = Seen { read, key: k, v };
         }
@@ -1683,7 +1836,7 @@ impl Heap {
     /// The value of an application that `seen` has no room for. One that `wide` has none for
     /// either is kept for its frame.
     #[inline(never)]
-    fn eval_far(&mut self, t: &Node) -> u32 {
+    fn eval_far(&mut self, t: &Node, like: u32) -> u32 {
         let head = t.head;
         if head & expr::INEXACT == 0 && t.mask.count_ones() <= 12 {
             let k = self.key_of(t.copy, head);
@@ -1694,7 +1847,7 @@ impl Heap {
             if there.key == k && there.read.is(&read) {
                 return there.v as u32;
             }
-            let v = self.eval_app(t);
+            let v = self.new_app(t, like);
             if v != 0 {
                 self.wide[slot] = Wide { read, key: k, v: v as u64 };
             }
@@ -1711,11 +1864,23 @@ impl Heap {
         if there.a == term && there.b == self.ctx {
             return there.v;
         }
-        let v = self.eval_app(t);
+        let v = self.new_app(t, like);
         if v != 0 {
             self.opens[slot] = Cell { a: term, b: self.ctx, v, age: 0 };
         }
         v
+    }
+
+    /// An application whose value no table has.
+    #[inline(always)]
+    fn new_app(&mut self, t: &Node, like: u32) -> u32 {
+        if like != 0 {
+            self.room = ROOM;
+            if self.is(t, like) {
+                return like;
+            }
+        }
+        self.eval_app(t)
     }
 
     /// An application: the values of its head and arguments put together, and a function that

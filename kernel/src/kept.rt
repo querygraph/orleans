@@ -1,0 +1,190 @@
+//! Small tables that forget: what was found last is mostly asked for again soon, and a table that
+//! fits a processor's own cache answers in less time than one that has everything.
+
+use crate::term::Memo;
+
+const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Pairs of values that were compared, the lower first, each with what was found: 1 if they are
+/// equal, 2 if they weren't found so.
+///
+/// Only the last ones are kept, until a declaration has taken `MANY` steps: from there on it keeps
+/// all of its own, since terms that share much would be compared again and again.
+#[derive(Drop)]
+pub struct Pairs {
+    last: Vec<u64>,
+    all: Memo,
+    /// Below so much fuel all are kept.
+    keep: u64,
+}
+
+const PAIR_BITS: u32 = 12;
+const MANY: u64 = 1 << 14;
+
+impl Pairs {
+    pub fn new() -> Pairs {
+        let mut last = Vec::new();
+        last.resize(1 << PAIR_BITS, 0);
+        Pairs { last, all: Memo::new(), keep: 0 }
+    }
+
+    /// A declaration starts, with this much fuel.
+    pub fn start(&mut self, fuel: u64) {
+        self.keep = fuel.saturating_sub(MANY);
+    }
+
+    #[inline(always)]
+    fn slot(pair: u64) -> usize {
+        (pair.wrapping_mul(SPREAD) >> (64 - PAIR_BITS)) as usize
+    }
+
+    /// What was found of a pair, or 0. A value's number is below 2^23, so a pair has two bits free
+    /// at its top.
+    #[inline(always)]
+    pub fn get(&self, pair: u64, fuel: u64) -> u32 {
+        let there = self.last[Pairs::slot(pair)];
+        if there >> 2 == pair {
+            return (there & 3) as u32;
+        }
+        if fuel < self.keep {
+            if let Some(found) = self.all.get(pair) {
+                return found;
+            }
+        }
+        0
+    }
+
+    #[inline(always)]
+    pub fn put(&mut self, pair: u64, found: u32, fuel: u64) {
+        self.last[Pairs::slot(pair)] = (pair << 2) | found as u64;
+        if fuel < self.keep {
+            self.all.put(pair, found);
+        }
+    }
+
+    /// Forgets everything: the values' numbers are given anew.
+    pub fn clear(&mut self) {
+        let mut k = 0;
+        while k < self.last.len() {
+            self.last[k] = 0;
+            k += 1;
+        }
+        self.all.clear();
+    }
+}
+
+/// What projection functions made of structures: an instance is asked for the same field again and
+/// again, at other arguments each time.
+#[derive(Drop)]
+pub struct Fields {
+    last: Vec<Field>,
+}
+
+/// The field `index` of the value `of`, whose type is the structure `name`.
+#[derive(Clone, Copy, Drop)]
+struct Field {
+    of: u32,
+    name: u32,
+    index: u32,
+    value: u32,
+}
+
+/// No value has the number 0.
+const NO_FIELD: Field = Field { of: 0, name: 0, index: 0, value: 0 };
+const FIELD_BITS: u32 = 12;
+
+impl Fields {
+    pub fn new() -> Fields {
+        let mut last = Vec::new();
+        last.resize(1 << FIELD_BITS, NO_FIELD);
+        Fields { last }
+    }
+
+    #[inline(always)]
+    fn slot(of: u32, index: u32) -> usize {
+        ((((of as u64) << 32) | index as u64).wrapping_mul(SPREAD) >> (64 - FIELD_BITS)) as usize
+    }
+
+    /// The field's value, or 0 if it isn't kept.
+    #[inline(always)]
+    pub fn get(&self, of: u32, name: u32, index: u32) -> u32 {
+        let there = &self.last[Fields::slot(of, index)];
+        if there.of == of && there.index == index && there.name == name { there.value } else { 0 }
+    }
+
+    #[inline(always)]
+    pub fn put(&mut self, of: u32, name: u32, index: u32, value: u32) {
+        self.last[Fields::slot(of, index)] = Field { of, name, index, value };
+    }
+
+    /// Forgets everything: the values' numbers are given anew.
+    pub fn clear(&mut self) {
+        let mut k = 0;
+        while k < self.last.len() {
+            self.last[k] = NO_FIELD;
+            k += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fields, Pairs, MANY};
+
+    #[test]
+    fn a_pair_is_kept_until_another_takes_its_place() {
+        let mut pairs = Pairs::new();
+        pairs.start(1 << 20);
+        let fuel = 1 << 20;
+        let n = 1u64 << 15;
+        let mut k = 1;
+        while k <= n {
+            pairs.put(k << 32 | (k + 7), 1 + (k & 1) as u32, fuel);
+            assert!(pairs.get(k << 32 | (k + 7), fuel) == 1 + (k & 1) as u32);
+            k += 1;
+        }
+        // Whatever is there still is right, and not all is.
+        let mut there = 0;
+        k = 1;
+        while k <= n {
+            let found = pairs.get(k << 32 | (k + 7), fuel);
+            assert!(found == 0 || found == 1 + (k & 1) as u32);
+            there += (found != 0) as u32;
+            k += 1;
+        }
+        assert!(there > 0 && there <= 1 << super::PAIR_BITS);
+        pairs.clear();
+        assert!(pairs.get(n << 32 | (n + 7), fuel) == 0);
+    }
+
+    #[test]
+    fn a_long_declaration_keeps_all_pairs() {
+        let mut pairs = Pairs::new();
+        pairs.start(1 << 20);
+        let late = (1 << 20) - MANY - 1;
+        let mut k = 1u64;
+        while k <= 1 << 15 {
+            pairs.put(k << 32 | (k + 1), 2, late);
+            k += 1;
+        }
+        k = 1;
+        while k <= 1 << 15 {
+            assert!(pairs.get(k << 32 | (k + 1), late) == 2);
+            k += 1;
+        }
+        // The next declaration starts with the last ones only.
+        pairs.start(1 << 20);
+        pairs.put(5 << 32 | 6, 1, 1 << 20);
+        assert!(pairs.get(5 << 32 | 6, 1 << 20) == 1);
+    }
+
+    #[test]
+    fn a_field_is_of_one_structure() {
+        let mut fields = Fields::new();
+        fields.put(9, 4, 0, 77);
+        assert!(fields.get(9, 4, 0) == 77);
+        assert!(fields.get(9, 5, 0) == 0 && fields.get(9, 4, 1) == 0 && fields.get(8, 4, 0) == 0);
+        fields.clear();
+        assert!(fields.get(9, 4, 0) == 0);
+    }
+}
