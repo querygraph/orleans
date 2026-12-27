@@ -304,14 +304,20 @@ impl K2 {
         if self.try_decl(s, env, d, place) {
             return true;
         }
-        if self.reason != 1 && self.reason != 10 {
+        if !self.has_spent_all() {
             return false;
         }
-        // Its budget is spent: Lean's order of unfolding may have been the long way. What the
-        // first try left would take the room of the second.
+        // Lean's order of unfolding may have been the long way. What the first try left would take the
+        // room of the second.
         self.new_session();
         self.second = true;
         self.try_decl(s, env, d, place)
+    }
+
+    /// Whether it gave the last declaration up because its budget was spent, and not because it met
+    /// something that it leaves to K0.
+    pub fn has_spent_all(&self) -> bool {
+        self.reason == 1 || self.reason == 10
     }
 
     /// Starts a new session.

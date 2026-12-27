@@ -697,6 +697,8 @@ pub struct Checker {
     /// may.
     pub spent: u64,
     pub patience: u64,
+    /// Whether what K2 spends its budget on is left for later, and K0 not asked about it.
+    pub k2_alone: bool,
 }
 
 /// How many lookups in `whnf_core`'s table a declaration makes before the table is for shared
@@ -786,6 +788,7 @@ impl Checker {
             missing: false,
             spent: 0,
             patience: u64::MAX,
+            k2_alone: false,
         })
     }
 
@@ -3396,6 +3399,11 @@ impl Checker {
         if yes && self.kernels == Kernels::K2First {
             self.tally.accept(took, 0, true);
             return Ok(());
+        }
+        if !yes && self.k2_alone && self.k2.has_spent_all() {
+            self.tally.give_up(self.k2.reason, took, 0);
+            self.spent = self.patience;
+            return Err(Stop::Later);
         }
         let start = self.tally.start();
         let r = self.check_plain_k0(s, env, d);

@@ -837,6 +837,9 @@ pub struct Plan {
     sound: Vec<u8>,
     /// For another order.
     uses: Option<Uses>,
+    /// The declarations, in order, that the short plan left for later. In Lean's order they are K0's, with all the
+    /// time that it needs.
+    long: Vec<u32>,
 }
 
 impl Plan {
@@ -1375,7 +1378,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         Sets::All(uses) => Some(uses),
         _ => None,
     };
-    Some(Plan { units, heavy: first, is_heavy, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses })
+    Some(Plan { units, heavy: first, is_heavy, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses, long: Vec::new() })
 }
 
 /// What a replay found.
@@ -1440,6 +1443,8 @@ const HEAVY: usize = 512;
 /// left so is checked once more when all others are done, those left in the replay's order: by
 /// then either one before it has failed, and nobody asks, or it takes as long as it takes Lean.
 const PATIENCE: u64 = 1 << 18;
+/// Fewer records than this are checked again in no time: 0.3 s on one thread, if they are like Mathlib's.
+const FEW: usize = 1 << 12;
 
 /// The places that a pass over the plan checks: `heavy` one at a time, and then runs of `light`,
 /// which may still be made. `total` is how many there are of both.
@@ -1449,6 +1454,9 @@ struct Pass<'a> {
     light: &'a OnceLock<Vec<u32>>,
     total: usize,
     patience: u64,
+    /// Whether the pass is over with the first record that K2 spends its budget on, or K0 its patience,
+    /// and K0 isn't asked about the former.
+    k2_alone: bool,
 }
 
 /// Checks places of `pass` until none is left. Those that K0 leaves for later go to `later`.
@@ -1469,6 +1477,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
     checker.tally.names = run.slow;
     checker.rules(plan.v438);
     checker.patience = pass.patience;
+    checker.k2_alone = pass.k2_alone;
     // What is checked once more is what K2 left to K0.
     checker.kernels = if pass.patience == u64::MAX && run.kernels == Kernels::K2First { Kernels::K0 } else { run.kernels };
     let (total, heavy) = (pass.total, pass.heavy.len());
@@ -1515,6 +1524,10 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
             if only.len() > 0 && name_text(store, store.decls[d].name) != only {
                 continue;
             }
+            if pass.patience != u64::MAX && plan.long.binary_search(&(d as u32)).is_ok() {
+                later.push(place as u32);
+                continue;
+            }
             checker.limit = place as u32;
             checker.k2.sound = run.kernels != Kernels::K0 && plan.is_sound(d, place);
             found.checked += 1;
@@ -1532,6 +1545,13 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
                 checker.check_block(store, &plan.env, from, to)
             };
             if checked != Ok(()) && checker.spent >= checker.patience {
+                if pass.k2_alone {
+                    if plan.env.is_moot(place as u32) {
+                        // K0 stops for that too, with an inductive type.
+                        continue;
+                    }
+                    plan.env.failed.fetch_min(0, Ordering::Relaxed);
+                }
                 later.push(place as u32);
                 continue;
             }
@@ -1582,19 +1602,25 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, St
     });
     let store: &Store = store;
     let mut disputed = 0;
+    let mut long = Vec::new();
     if let Some(plan) = short {
-        let answer = check_all(store, &plan, run, threads);
+        let (answer, left) = check_all(store, &plan, run, threads);
         if answer.outcome == Outcome::Accepted {
             return Ok(answer);
         }
         disputed = answer.disputed;
+        for &place in &left {
+            long.push(plan.units[place as usize]);
+        }
+        long.sort_unstable();
         if run.slow {
             eprintln!("phase: not all pass in the file's order");
         }
     }
     match plan(store, threads, run.v438, k2, false, run.slow) {
-        Some(plan) => {
-            let answer = check_all(store, &plan, run, threads);
+        Some(mut plan) => {
+            plan.long = long;
+            let (answer, _) = check_all(store, &plan, run, threads);
             Ok(Answer { disputed: disputed + answer.disputed, ..answer })
         }
         // Only a short plan is ever refused.
@@ -1633,8 +1659,11 @@ fn go_over(store: &Store, plan: &Plan, pass: Pass, run: &Run, threads: usize, al
     later
 }
 
-/// Checks every record of the plan.
-fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Answer {
+/// Checks every record of the plan. The second result is the places that were left for later.
+///
+/// Whatever fails in a short plan is checked once more in Lean's order. So where that takes no time, a short plan ends
+/// with the first record that needs long, and nobody waits twice for K0.
+fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, Vec<u32>) {
     let trace = run.trace;
     // A thread costs its tables: a small file is done before many have started.
     let threads = if plan.units.len() / 256 + 1 < threads { plan.units.len() / 256 + 1 } else { threads };
@@ -1648,14 +1677,19 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Answer {
     let mut all: Vec<Found> = Vec::new();
     // To compare the kernels K0 has to have the time for it.
     let patience = if run.kernels == Kernels::Both { u64::MAX } else { PATIENCE };
-    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience };
+    let k2_alone = run.kernels == Kernels::K2First && plan.short && plan.units.len() < FEW;
+    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.units.len(), patience, k2_alone };
     let mut later = go_over(store, plan, pass, run, threads, &mut all);
+    if later.len() > 0 && k2_alone {
+        let first = plan.units[later[0] as usize] as usize;
+        return (Answer { outcome: Outcome::Declined(first, Stop::Later), checked: 0, disputed: 0 }, later);
+    }
     if later.len() > 0 {
         if run.slow {
             eprintln!("phase: {} records once more, in the replay's order", later.len());
         }
         later.sort_unstable();
-        let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX };
+        let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX, k2_alone: false };
         go_over(store, plan, pass, run, threads, &mut all);
     }
     let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0, disputed: 0 };
@@ -1687,5 +1721,5 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> Answer {
     } else {
         Outcome::Accepted
     };
-    Answer { outcome, checked, disputed }
+    (Answer { outcome, checked, disputed }, later)
 }
