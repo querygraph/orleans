@@ -50,6 +50,8 @@ Rattle.
   with Lean 4.38.0-rc2, asks Lean about each, and compares Orleans with both.
 - `tools/arena-expected.sh` runs Orleans as the Arena does against the Arena's own expected
   outcomes (`tests/arena/expected.tsv`): the check that counts for `bad-prelude/`, where Lean is no guide.
+- `tools/arena-slower.sh OLD NEW` names the Arena's tests that a new build takes much longer for than an old
+  one. The other checks look only at verdicts.
 - `tools/bench.sh sync` builds slean and Gruszka in the container
   `orleans-bench`; `tools/bench.sh read` builds Orleans, copies it there and
   times all three on `/work/exports/Lean.ndjson`.

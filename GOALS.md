@@ -1374,11 +1374,29 @@ files and 2 thousand with their declarations moved, where Lean refuses nothing t
 thousand damaged files, read alike by both builds; `init` and Lean 4.38 with sessions that end at every
 declaration; Mathlib by Lean 4.37's rules, 78 s on 16 threads, 12.5 GB.
 
-*Known and open.* `perf/ite-taken-branch` and `perf/short-circuit-and` take 6 s and 7.5 s where they took
-0.04 s and 0.4 s: K2 used to stop at rules of Lean's that it didn't have, by chance on the short way.
-Now it follows Lean's order until its budget is spent, and K0 after it (Lean itself takes 12 s and
-13 s there). A broken copy of `nat-lit-open-op` runs out of stack in K0 and ends without a verdict, as
-in the build before; Lean gives none in 30 s.
+*Open in it*, and closed by what follows: `perf/ite-taken-branch` and `perf/short-circuit-and` took 6 s and
+7.5 s where they had taken 0.04 s and 0.4 s. K2 used to stop at rules of Lean's that it didn't have, by
+chance on the short way; with them it follows Lean's order until its budget is spent, and K0 after it
+(Lean itself takes 12 s and 13 s there). No check noticed, for the checks look at verdicts. And a broken copy of
+`nat-lit-open-op` ran out of stack in K0 and ended without a verdict, as in the build before.
+
+**A second way to try, 2026-12-27.**
+
+- *A declaration that spends K2's budget is tried once more the other way round*: of two unlike heads the
+  lower is unfolded first, for 256 steps a pair and only while that isn't in vain too often. The two tests
+  above take 0.5 s and 1.0 s on one thread. It says "equal" where the usual comparison of what came out does,
+  so nothing is accepted by a new rule.
+- *K0 counts its depth in `whnf`*, through which every way round goes. The broken copy is declined in
+  1.9 s, where Lean 4.38.0-rc2 gives no answer in 100 s.
+- *Half of the reader's table is an array* (`export/src/copies.rt`): 35 of 87 million applications that
+  read variables come right after the newest of their parts, and 29 million more are copies of such a one.
+  Each term has a word for the row after it, which the threads come to in the file's order. The reader
+  takes 1.73 s for 1.87 s on 8 threads, and 160 MB less at the peak.
+
+*Tried and left*, four runs of each in turn on 8 threads against 8.28 s: a second table for constants alone, of
+2^14 places 8.46 s, of 2^16 8.75 s; values looked for within 64 or 128 places next to their newest part
+and not 256, 8.24 s, 8.27 s and 8.40 s, which is no difference by such times (one build's differ by 0.4 s);
+chunks of 2 MB as of 1 MB, and smaller ones slower.
 
 ### Next
 
@@ -1399,7 +1417,7 @@ in the build before; Lean gives none in 30 s.
    complete comparison comes with format 3.2); next the checker that follows `type_checker.cpp`, each
    declaration from nothing, fresh variables always. Fast paths come after,
    may only say "equal", and each needs its proof.
-5. **Tools before tricks**: a build that computes every memo hit again; both projects'
+5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
 6. **K2 for Lean 4.37's rules**, so that files of format 3.1 are as fast; and DESIGN.md
    section 16, which proposed K1 for the place that K2 has now, written again.
