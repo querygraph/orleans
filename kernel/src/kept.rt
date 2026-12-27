@@ -74,8 +74,9 @@ impl Pairs {
 }
 
 /// Which values were found equal, by classes. Two values that were each found equal to a third
-/// needn't be compared, however many ways there are to write one thing. Lean's kernel has the
-/// same (`equiv_manager`).
+/// needn't be compared, however many ways there are to write one thing. Lean's kernel had the
+/// same (`equiv_manager`) until 4.33 and gave it up, because it didn't find everything equal that
+/// is equal through a third. By the rules of Lean 4.38, the only ones K2 is for, it does: DESIGN.md, 17.4.
 #[derive(Drop)]
 pub struct Equals {
     /// For each value that isn't the first of its class, another that is before it there; 0 for

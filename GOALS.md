@@ -99,16 +99,16 @@ conclusions, and its negative results too (`~/src/leanox/ARCHITECTURE.md`,
 | --- | --- |
 | A frozen term store, five 32-bit words a term (head, three operands, support mask), read by every thread with no lock | `orleans_term` (done) |
 | Records parsed in place; workers decode batches while one coordinator resolves the previous batch in file order | `orleans_export` (decoding is parallel; resolving is in order on one thread, and not yet beside the next decode) |
-| Evaluation instead of substitution; values, environments and levels hash-consed per worker; what is known of a value stored beside it | to take, in slean's present form: lazy values, a memo beside each, one key per term |
-| Closures keep only the slots their term reads, so equal closures are one value | to take, with the exact set of variables (slean FR10: a "maybe" decides nothing) |
+| Evaluation instead of substitution; values, environments and levels hash-consed per worker; what is known of a value stored beside it | taken in K2 (DESIGN.md, 17) |
+| Closures keep only the slots their term reads, so equal closures are one value | taken in K2, with the exact set of variables (slean FR10: a "maybe" decides nothing) |
 | Environments as runs in a slot pool; a push at the top copies nothing | to take; compare with slean's runs of six over frames |
-| Small direct-mapped caches for `eval` and `infer`; exact tables for conversion | to take only where Lean's own tables allow: within one declaration, keyed as Lean keys |
-| The 512 largest bodies first, then chunks of 64 neighbours, with stealing | open: slean went to file order from one counter and gained on 64 threads; the verdict must be the first wrong declaration in the file either way |
+| Small direct-mapped caches for `eval` and `infer`; exact tables for conversion | taken in K2: the small tables save work and decide nothing |
+| The 512 largest bodies first, then chunks of 64 neighbours, with stealing | taken: the 512 largest, then runs of up to 1,024; the first wrong declaration is then found in Lean's order |
 | `latest`: the last declaration a term names, so visibility is one comparison | open: slean deleted its table (428 MB on Mathlib) and checks in file order |
-| Workers reuse facts across declarations; sessions of 2^16 to 2^17 values | **not to take**: each declaration starts from an empty checker (slean FR85) |
-| Free variables reused under a binder of the same type | **not to take**: this is the family that proved `False` in slean |
-| An argument that the codomain doesn't mention is never evaluated; a spine checked in one pass over the Pi chain | **not to take without a proof**: slean deleted its argument masks as verdict-changing |
-| Congruence probe within a step budget before unfolding; reductions that meet stop early | **not to take**: Lean compares arguments first only for two regular definitions of one height |
+| Workers reuse facts across declarations; sessions of 2^16 to 2^17 values | K0: **not to take**, each declaration starts from an empty checker (slean FR85). K2: taken, sessions of 2^18, for declarations that name only what is before them (`Plan::is_sound`; DESIGN.md, 17.2) |
+| Free variables reused under a binder of the same type | K0: **not to take**, this is the family that proved `False` in slean. K2: taken, with a number that no variable of that type in scope has (DESIGN.md, 17.2, the first claim to review) |
+| An argument that the codomain doesn't mention is never evaluated; a spine checked in one pass over the Pi chain | the first **not to take without a proof**: slean deleted its argument masks as verdict-changing. K2 goes over the chain once, and evaluates and checks every argument |
+| Congruence probe within a step budget before unfolding; reductions that meet stop early | K0: **not to take**, Lean compares arguments first only for two regular definitions of one height. K2: taken, for by 4.38's rules what it finds equal Lean finds equal, but for limits (DESIGN.md, 17.4 and 17.8) |
 | Interleaved runs, minimum and median; bound an idea before building it | `tools/bench.sh` (no instruction counts: the VM has no counters) |
 | Tried and dropped: derived rules (2–4% for 675 lines), frames of 32, larger lossy caches | not to be repeated without a new reason |
 
@@ -1349,7 +1349,8 @@ to 8.58 s here, two runs of each in turn, and 234.1 G to 173.1 G instructions; `
 - *What the kernel evaluates.* A term is matched with the value it probably has before one is made;
   a value lies next to the newest of its parts, where the cache still has them; numbers in open terms are
   computed as Lean 4.38's `whnf` does; proofs aren't compared field by field; functions known to
-  be of a type have it; values found equal are one class, as in Lean's `equiv_manager`.
+  be of a type have it; values found equal are one class (Lean had such classes until 4.33;
+  why they are right by 4.38's rules is in DESIGN.md, 17.4).
 - *The reader without windows* (`export/src/ahead.rt`). A thread takes a chunk through all its
   steps, and nobody waits at a barrier: 2.65 s to 1.95 s.
 - *Sets of variables for every term* (`term/src/deep.rt`). A term with a loose variable of 32 or more

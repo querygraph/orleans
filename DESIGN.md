@@ -740,3 +740,152 @@ d. Point 12 and 13 throughout, not at the end: every step is run in mode 2 on al
 Not proposed: a budget on comparing arguments, proofs left uncompared, a proof reduced as a
 major premise. Profile-guided builds and huge pages stood here too, as things that Rattle can't do.
 Both were wrong, and Orleans has both since: `tools/profile.sh`, and `Pages` in `term/src/pages.rt`.
+
+## 17. K2 as built (2026-12-27), for review
+
+K2 (`kernel/src/k2.rt`, `heap.rt`, `eight.rt`, `kept.rt`) grew out of experiments between two reviews,
+and no section above describes it. This one does, and says for each shortcut why Lean's answer would be
+the same. **Every numbered claim is a question for the review.**
+
+### 17.1 Its place
+
+For a file of Lean 4.38, K2 sees each definition, theorem and opaque constant before K0 does. It says
+"accepted" or nothing. What it accepts is accepted, by the user's decision of 2026-12-26; what it leaves
+goes to K0, from fresh state, and only K0 rejects. Inductive blocks, the quotient and axioms are K0's
+alone. A file of Lean 4.37 never meets K2. On the Arena's `mathlib` its first version took 812,102 of
+812,805 definitions and theorems, and the present one takes more.
+
+So a fault of K2 can be of one kind only: it accepts what Lean refuses.
+
+### 17.2 Values
+
+A **value** is a term's meaning with every variable and level parameter filled in, up to nothing but β
+where a function meets its arguments. It is found by its content, so equal content is one number, and a
+memo of a value is a field of its record: its type (`ty`), its weak-head form without unfolding (`core`),
+its one-step unfolding (`unfold`), and bits: checked (`OK`), known to be a proof or data.
+
+| Value | Content |
+| --- | --- |
+| application | a head that is no application, and a run of values |
+| function, function type, `let` | the first copy of the term, the levels, and the values of just the variables that the term reads |
+| the type of a function | the function: its domain, and the type of its body, are asked for when needed |
+| variable | its type and a number |
+| constant | its declaration and its levels |
+| sort, literal, projection | what they are made of |
+
+1. **Variables.** A variable is its type `T` and the lesser of two numbers: one more than any variable's in
+   the values that its binder is opened in, and how many scopes of the type `T` are open (`Heap::fresh`).
+   Both are above the number of every variable of that type in those values, so the new one is none of them,
+   and two binders opened at different places often share a variable, and with it all that is known of the body. *Claim:* no fact kept about a value mentions a variable of a scope that is closed, other than
+   as a part of that value.
+2. **Levels.** Each universe has one number, by its canonical form (`Levels::canonical`), and the
+   parameters of the declaration at hand are the session's own, by their place. *Claim:* by 4.38's rules
+   two levels are equal just if their canonical forms are; where the form costs too much a level stands for itself,
+   and is found equal to less.
+3. **Constants.** A constant becomes a value only if `Env` has it before the declaration at hand, and
+   with as many levels as it has parameters. What is kept is good for another declaration if whatever is reachable from
+   that one's terms is before it too: `Plan::is_sound` asks that of the names in its terms, and what a
+   name stands for was asked the same.
+
+### 17.3 Evaluation
+
+`eval` puts values in the places of variables and gives the number of the result. It never reduces, but
+for β where a function that was just put in meets its arguments. A term that is still to be checked is
+evaluated **as it stands**, without that β, so that the check sees each application that Lean sees
+(`AS_IS`, a bit of the keys below).
+
+What a closed term, a head, or an application evaluated to is kept by the term's first copy, its levels
+and the values of the variables it reads, in small tables that forget (4, 8 or 12 variables).
+*Claim 4:* such a key determines the value, whatever the frame and the declaration.
+
+### 17.4 The claim that the shortcuts rest on
+
+Section 5.2 forbids an equivalence manager for Lean 4.37, and section 7 lists more that K1 may never do,
+because 4.37's `is_def_eq` isn't transitive. `tests/oracle/chains.py` shows it with 18 files about one
+proposition whose recursor computes at a proof written as a constructor's application and at no other:
+4.37 accepts `A = B` and `B = C` and refuses `A = C`.
+
+Lean 4.38 has taken away what made that possible:
+
+- a proposition eliminates into data only if it is empty, has eta or has rule K
+  (`inductive.cpp`, `check_large_elim`): its recursor computes at every proof, or at none;
+- `Quot` of a proposition is data (`Sort (max 1 u)`), so `Quot.mk a` isn't equal to any other of its type;
+- levels are compared completely.
+
+*Claim 5:* by 4.38's rules no reduction tells two equal values apart. So what is equal through a third value
+is equal, a value may stand for an equal one anywhere, and Lean, which in the end unfolds and compares everything,
+finds what K2 finds by a shorter way, unless it meets one of its limits (17.8).
+
+What K2 does by this claim, and what it would have to give up without it:
+
+| Shortcut | Without the claim |
+| --- | --- |
+| classes of values found equal (`Equals`) | plain pairs |
+| the arguments of two applications of an abbreviation are compared before it is unfolded | only for a definition of a regular height, as Lean does |
+| two functions of one term are equal if what they hold is | down the binders |
+| a function is checked against the wanted type, and keeps that as its type | the function's own type is made and compared |
+| a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
+
+All 18 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
+
+### 17.5 Checking
+
+`check` finds a value's type and sets `OK` once every part is checked as Lean's `infer_type_core` does.
+`check_against` checks a value to have a type: a function goes down its binders and the wanted type's
+together (section 16.3, point 3), and a domain that is the wanted one as a value isn't checked again.
+
+6. **Arguments.** Each argument is checked by itself first; then `fitting` walks the function's type and
+   needs one comparison of numbers for an argument whose type is the wanted one, found without making the
+   wanted type where the argument's type has the same content.
+7. **What stays checked.** `OK` lasts for the session. It holds for another declaration because level
+   parameters are by place (2), an undeclared parameter never gets into a value, and constants are
+   as in 3.
+
+### 17.6 Reduction
+
+`core` is `whnf_core`, `whnf` adds unfolding, `unfold` is one step of it. The rules are Lean 4.38's:
+
+- a recursor of a type without large elimination has no rules; with rule K the major premise becomes the constructor if their types
+  are equal; a premise that is a proof isn't reduced, and with eta it is the constructor at its projections;
+- `Quot.lift` and `Quot.ind` at `Quot.mk`, whose premise is reduced first;
+- the operations on literals, on closed values, or under `eagerReduce` on any; `whnf` alone also computes an open one whose
+  arguments reduce to literals;
+- a projection function's application goes straight to the field, and a field of a definition whose body is a
+  constructor's application is evaluated without the others. Both are what the steps one by one give.
+
+### 17.7 Comparison
+
+In order: one number, or a pair or a class already known; two binders, down both; two sorts or literals;
+two proofs, by their types; a closed value against `Bool.true`, by `whnf`; then `core` of both, eta for
+functions, the arguments if the heads are one, and unfolding by Lean's hints, both sides if those say nothing. In the end
+numbers against `Nat.succ`, eta for structures, and types with one value.
+
+8. **Proofs.** Whether a value is a proof is read off its head's declared type (`info`), else inferred. Arguments that the
+   head's type says are proofs aren't compared (`proofs_of`). *Claim:* they have equal types, since the
+   arguments before them are equal, and the two applications have types.
+9. **A second try.** A declaration that spends its budget is tried once more, with comparisons that unfold
+   from below within 256 steps before they go Lean's way (`short_way`).
+
+### 17.8 Limits, and what may differ between two runs
+
+A declaration has 500,000 steps, 32 evaluated arguments for each, 6 million values, and a depth of 20,000. Whether K2 stays within
+them may depend on what the session holds, so on the threads. The answer doesn't, as long as K0 accepts whatever K2 does.
+
+It doesn't always. Lean stops at a number over its limits, at an exponent past 32 bits, and where its own stack ends; K2 may compare arguments there and be
+done (`2 ^ 33554432 = 2 ^ (33554431 + 1)`; `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps). All cases
+found are true equations. For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. No such file is known.
+
+### 17.9 Sessions and the order of work
+
+A thread's values last until there are 2^18 when a declaration begins; then all go together. For
+a file in which every record comes after what it names (`Store.in_order`), the records are checked in no order that
+matters: the 512 largest first, then runs of up to 1,024 of one namespace. Anything that isn't accepted there is checked again in Lean's order of replay,
+which alone gives a rejection, and its place.
+
+### 17.10 Evidence
+
+- Both kernels on every declaration of the Arena's 505 tests, `init`, `std`, `Lean438` and `mathlib`: none that K2 accepts and K0 doesn't.
+- 51,958 broken copies of the Arena's tests, and 1,927 with their declarations in another order, Lean asked about whatever Orleans accepts:
+  what differs is 29 files that redefine Lean's own constants, which Lean takes as they are, and one equation as in 17.8.
+- 451 files written against single rules (`tests/oracle/proofs.py`, `deep.py`, `numbers.py`), and `chains.py`.
+- Not done: nothing of K2 is proved. Claims 1 and 5 are the ones to prove first.
