@@ -46,18 +46,50 @@ class Case(proofs.Case):
             "recs": list(recs)}})
 
     def nat(self):
-        """The numbers and their powers, which Lean computes by the name."""
+        """The numbers and their powers, which Lean computes by the name, and a `String` made of one: what a file's
+        `String` needs, Lean takes first, and only if that has all of `Nat` is there a short plan (`replay::plan`)."""
         nat = self.const("Nat")
-        self.block("Nat", [("zero", nat, 0), ("succ", self.pi(nat, nat), 1)], recursive=True)
-        for op in ("add", "pow"):
-            self.axiom("Nat." + op, self.pi(nat, nat, nat))
+        self.block("Nat", [("zero", nat, 0), ("succ", self.pi(nat, nat), 1)], recursive=True, recs=[self.nat_rec(nat)])
+        x, y, lit = self.var(1), self.var(0), lambda n: self.expr(natVal=str(n))
+        # Under the recursor's own two: what it gives for the number before, and `x`.
+        for op, zero, succ in (("add", x, lambda ih, x: self.of("Nat.succ", ih)),
+                               ("mul", lit(0), lambda ih, x: self.of("Nat.add", ih, x)),
+                               ("pow", lit(1), lambda ih, x: self.of("Nat.mul", ih, x))):
+            by = self.of(self.const("Nat.rec", [self.one]), self.fun(nat, nat), zero, self.fun(nat, nat, succ(self.var(0), self.var(3))), y)
+            self.definition("Nat." + op, self.pi(nat, nat, nat), self.fun(nat, nat, by), hints=REGULAR)
+        self.block("String", [("mk", self.pi(nat, self.const("String")), 1)])
         self.axiom("N", self.pi(nat, self.prop))
+
+    def nat_rec(self, nat):
+        """The recursor of the numbers, as Lean writes it."""
+        u = self.name("u")
+        v = self.var
+        motive, zero = self.pi(nat, self.sort(self.level(param=u))), self.of(v(0), self.const("Nat.zero"))
+        succ = self.pi(nat, self.of(v(2), v(0)), self.of(v(3), self.of("Nat.succ", v(1))))
+        again = self.of(self.const("Nat.rec", [self.l]), v(3), v(2), v(1), v(0))
+        rules = [("Nat.zero", 0, self.fun(motive, zero, succ, v(1))),
+                 ("Nat.succ", 1, self.fun(motive, zero, succ, nat, self.of(v(1), v(0), again)))]
+        return {"all": [self.name("Nat")], "isUnsafe": False, "k": False, "levelParams": [u], "name": self.name("Nat.rec"),
+                "numIndices": 0, "numMinors": 2, "numMotives": 1, "numParams": 0,
+                "rules": [{"ctor": self.name(c), "nfields": n, "rhs": rhs} for c, n, rhs in rules],
+                "type": self.pi(motive, zero, succ, nat, self.of(v(3), v(0)))}
 
     def power(self, exponent, x, y):
         """A proof of `N (2 ^ (x + y))` as one of `N (2 ^ exponent)`."""
         lit = lambda n: self.expr(natVal=str(n))
         self.axiom("n", self.of("N", self.of("Nat.pow", lit(2), self.of("Nat.add", lit(x), lit(y)))))
         self.theorem("asked", self.of("N", self.of("Nat.pow", lit(2), lit(exponent))), self.const("n"))
+
+    def slow(self, of, x, y):
+        """`k (of (slow + x))` and `k (of (slow + y))`, where `k` gives 0 whatever it gets, and `slow` is 0 after 40,000 steps."""
+        nat = self.const("Nat")
+        lit = lambda n: self.expr(natVal=str(n))
+        self.definition("k", self.pi(nat, nat), self.fun(nat, lit(0)), hints=REGULAR)
+        rec = self.const("Nat.rec", [self.one])
+        self.definition("slow", nat, self.of(rec, self.fun(nat, nat), lit(0), self.fun(nat, nat, self.var(0)), lit(40000)), hints=REGULAR)
+        at = lambda n: self.of("N", self.of("k", of(self.of("Nat.add", self.const("slow"), lit(n)))))
+        self.axiom("n", at(x))
+        self.theorem("asked", at(y), self.const("n"))
 
     def sum(self, exponent):
         """A proof of `N (2 ^ exponent + 1)` as one of `N (2 ^ exponent + (0 + 1))`."""
@@ -193,6 +225,20 @@ def bad_sum_too_large(f):
     # True by its arguments, and Lean refuses to compute one of them.
     f.nat()
     f.sum(1 << 40)
+
+
+@case
+def good_slow_sum(f):
+    f.nat()
+    f.slow(lambda x: f.of("Nat.add", x, f.expr(natVal="7")), 5, 6)
+
+
+@case
+def bad_slow_power(f):
+    # True, for `k` has no use for what it gets. Lean computes that first, which takes 40,000 steps, and then
+    # refuses the size of a power. Whoever loses patience before and unfolds `k` doesn't see it.
+    f.nat()
+    f.slow(lambda x: f.of("Nat.pow", f.expr(natVal="2"), x), 1 << 32, (1 << 32) + 1)
 
 
 def main(out):

@@ -34,7 +34,7 @@ const LARGE: usize = 1 << 13;
 #[derive(Drop)]
 pub struct Early {
     /// For a file of Lean 4.38 that is large enough. With `ToTheEnd` K2 is offered every declaration of
-    /// any such file, and has the steps that it has in the plan.
+    /// any such file, however large.
     when: When,
     /// `Run::nat_max`.
     nat_max: u64,
@@ -203,7 +203,7 @@ impl Hand {
     }
 
     /// Goes on with the run till the thread is wanted. `store` is what was taken in last. If `any`, large
-    /// declarations are for it too, with all steps.
+    /// declarations are for it too.
     fn go_through<G: Growing>(&mut self, store: Store, growing: &G, any: bool) {
         let mut store = store;
         store.decl_of = mem::replace(&mut self.decl_of, Vec::new());
@@ -228,7 +228,7 @@ impl Hand {
             return;
         }
         self.offered += 1;
-        if k2.decl(s, &self.env, d, place, if any { 0 } else { BUDGET }) {
+        if k2.decl(s, &self.env, d, place, BUDGET) {
             self.accepted.push(d as u32);
         } else if k2.has_spent_all() {
             self.spent += 1;

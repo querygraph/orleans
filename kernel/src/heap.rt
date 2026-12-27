@@ -272,6 +272,8 @@ pub struct Heap {
     /// of them outlive the checking. The evaluator calls itself with a term and nothing else.
     store: *const Store,
     nodes: *const Node,
+    /// How many terms the store has.
+    rows: usize,
     sets: Sets,
     env: *const Env,
     pub vals: Pages<Value>,
@@ -474,6 +476,7 @@ impl Heap {
         let mut heap = Heap {
             store: ptr::null(),
             nodes: ptr::null(),
+            rows: 0,
             sets: Sets::none(),
             env: ptr::null(),
             vals: Pages::with_room(VALUES),
@@ -621,6 +624,7 @@ impl Heap {
     pub fn next_declaration(&mut self, s: &Store, env: &Env, place: u32, limit: i64) {
         self.store = s;
         self.nodes = s.nodes.as_ptr();
+        self.rows = s.nodes.len();
         self.sets = s.deep.sets();
         self.env = env;
         self.sp = EIGHT;
@@ -2326,6 +2330,13 @@ impl Heap {
         Ok(list)
     }
 
+    /// The term that a closure has for `t`: the one that it is a copy of. While others still read the file,
+    /// that may be a later one than this thread sees, and not be there yet. Then it is `t` itself.
+    #[inline(always)]
+    fn of_copies(&self, t: &Node) -> u32 {
+        if (t.copy as usize) < self.rows { t.copy } else { self.number_of(t) }
+    }
+
     /// The values of the variables that a term reads, the outermost first, and the levels if it
     /// names a parameter.
     fn closure(&mut self, tag: u32, t: &Node) -> u32 {
@@ -2336,17 +2347,17 @@ impl Heap {
         }
         let mut mask = t.mask;
         if mask == 0 {
-            return self.make_eight(tag, t.copy, sub, Eight::none(), 0, true);
+            return self.make_eight(tag, self.of_copies(t), sub, Eight::none(), 0, true);
         }
         let n = mask.count_ones() as usize;
         let (end, set) = self.row(mask);
         if set < 256 {
             let read = unsafe { Eight::among(end, set) };
-            return self.make_eight(tag, t.copy, sub, read, n, true);
+            return self.make_eight(tag, self.of_copies(t), sub, read, n, true);
         }
         if set & (set + 1) == 0 {
             // They are a run as they lie.
-            return self.make_run(tag, t.copy, sub, self.top - loose, n, true);
+            return self.make_run(tag, self.of_copies(t), sub, self.top - loose, n, true);
         }
         let from = self.sp;
         if from + 32 > STACK {
@@ -2362,7 +2373,7 @@ impl Heap {
             to += 1;
             mask ^= 0x8000_0000 >> k;
         }
-        self.make_run(tag, t.copy, sub, from, to - from, true)
+        self.make_run(tag, self.of_copies(t), sub, from, to - from, true)
     }
 
     /// `closure` for a term that reads a variable past the mask.
@@ -2372,7 +2383,7 @@ impl Heap {
             // All that it may read, which are the frame's own last places.
             let loose = t.loose() as usize;
             self.left -= loose as i64 >> COPIED;
-            return self.make_run(tag, t.copy, sub, self.top - loose, loose, true);
+            return self.make_run(tag, self.of_copies(t), sub, self.top - loose, loose, true);
         };
         let n = set.count() as usize;
         self.left -= n as i64 >> COPIED;
@@ -2388,7 +2399,7 @@ impl Heap {
             to += 1;
             set = rest;
         }
-        self.make_run(tag, t.copy, sub, from, n, true)
+        self.make_run(tag, self.of_copies(t), sub, from, n, true)
     }
 
     /// A function at runs of arguments: down its binders with as many as there are, and what is

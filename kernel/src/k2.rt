@@ -339,7 +339,9 @@ impl K2 {
         if self.try_decl(s, env, d, place) {
             return true;
         }
-        if !self.has_spent_all() {
+        // Whoever gives it a budget asks again, with all steps: the first try may then find what the
+        // second would have passed by.
+        if !self.has_spent_all() || budget != 0 {
             return false;
         }
         // Lean's order of unfolding may have been the long way. What the first try left would take the
@@ -2468,5 +2470,48 @@ impl K2 {
         }
         self.heap.leave(mark);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::K2;
+    use crate::check::{Env, NEVER, known};
+    use crate::level::Levels;
+    use orleans_term::{DeclKind, Store};
+    use std::sync::atomic::AtomicUsize;
+    use std::{assert, panic};
+
+    /// An axiom, `def same (x : Prop) : Prop := (fun x => x) x`, and the same with a wrong type.
+    fn three() -> Store {
+        let mut s = Store::new();
+        let (Ok(x), Ok(a), Ok(same), Ok(wrong)) = (s.name_text(0, b"x"), s.name_text(0, b"a"), s.name_text(0, b"same"), s.name_text(0, b"wrong")) else { panic!() };
+        let (Ok(prop), Ok(var)) = (s.sort(0), s.bvar(0)) else { panic!() };
+        let Ok(id) = s.binder(true, 0, x, prop, var) else { panic!() };
+        let Ok(of) = s.app(id, var) else { panic!() };
+        let (Ok(value), Ok(ty)) = (s.binder(true, 0, x, prop, of), s.binder(false, 0, x, prop, prop)) else { panic!() };
+        assert!(s.plain(DeclKind::Axiom, 0, 0, a, &[], prop, 0, &[], 0).is_ok());
+        assert!(s.plain(DeclKind::Def, 0, 1, same, &[], ty, value, &[same], 1).is_ok());
+        assert!(s.plain(DeclKind::Def, 0, 1, wrong, &[], prop, value, &[wrong], 2).is_ok());
+        s.freeze();
+        s
+    }
+
+    /// While others still read a file, a function may be the copy of a later term that isn't there yet.
+    #[test]
+    fn a_copy_that_is_not_there_yet_is_passed_over() {
+        let mut s = three();
+        let rows = s.nodes.len();
+        for later in [0, rows as u32] {
+            for id in 0..rows {
+                s.nodes[id].copy += later;
+            }
+            let env = Env { pos: Vec::from([0, 1, 2]), quot: NEVER, rec_of: Vec::new(), aux: Vec::new(), failed: AtomicUsize::new(usize::MAX) };
+            let Ok(levels) = Levels::new(&s) else { panic!() };
+            let mut k2 = K2::new(&s, levels, known(&s));
+            k2.sound = true;
+            assert!(k2.decl(&s, &env, 1, 1, 0), "copies {} rows later: given up for reason {}", later, k2.reason);
+            assert!(!k2.decl(&s, &env, 2, 2, 0), "copies {} rows later: a wrong type is taken", later);
+        }
     }
 }

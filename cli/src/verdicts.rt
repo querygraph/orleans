@@ -10,10 +10,11 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 18] = [
+const CASES: [(&str, &str); 20] = [
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
@@ -25,6 +26,7 @@ const CASES: [(&str, &str); 18] = [
     ("bad_power", include_str!("cases/bad_power.ndjson")),
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
     ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
+    ("bad_slow_power", include_str!("cases/bad_slow_power.ndjson")),
     ("bad_sum_too_large", include_str!("cases/bad_sum_too_large.ndjson")),
     ("bad_theorem", include_str!("cases/bad_theorem.ndjson")),
     ("bad_theorem_of_data", include_str!("cases/bad_theorem_of_data.ndjson")),
@@ -79,15 +81,15 @@ fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> 
 /// The same if K2 begins while the file is read, by small pieces.
 #[test]
 fn an_early_start_changes_no_verdict() {
-    let mut accepted = 0;
     for (name, text) in CASES {
+        let good = name.starts_with("good_");
         for chunk in [300, 4000] {
             let (early, answer) = verdict_after_early("orleans-early.ndjson", text, chunk, 2);
-            accepted += early;
-            assert!(answer == Some(name.starts_with("good_")), "{}, chunks of {}", name, chunk);
+            assert!(answer == Some(good), "{}, chunks of {}", name, chunk);
+            // A file of one chunk is read as ever.
+            assert!(early > 0 || chunk > 300 || !good, "{}: K2 has accepted nothing early", name);
         }
     }
-    assert!(accepted > 4, "{} accepted", accepted);
 }
 
 /// `count` definitions `d k : A := d (k - 1)`, the first of them `a`, and with each a theorem `t k : P (d k)` that a

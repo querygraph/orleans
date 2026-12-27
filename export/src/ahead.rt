@@ -127,6 +127,12 @@ impl Rows {
         unsafe { &*(&raw const (*self.at.add(id)).head as *const AtomicU32) }
     }
 
+    /// Makes the page of a row's head, by a write that changes nothing.
+    #[inline(always)]
+    fn own(&self, id: usize) {
+        let _ = self.head(id).compare_exchange(0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// What a row made of this one needs of it, or `Node::NONE` if it isn't filled in yet: its
     /// head, its spine's summary, its mask and what it is a copy of.
     #[inline(always)]
@@ -468,17 +474,17 @@ impl Chunk {
         // The pages of its rows are made here, by a write to each. A thread that looked at a row
         // in a page never written to would have the system map a page of zeros there, and take it
         // back from every processor at the first write, which is a hundred times as slow. The
-        // rows are 0 already. A chunk whose first id isn't its place spoils other rows here, and
-        // the file is refused for that id before anything is made of them.
+        // rows are 0 already, and stay as they are if a chunk's first id isn't its place: they may
+        // be another chunk's then, and somebody may look at them before the file is refused.
         if first_id < room && self.rows <= room - first_id {
             let end = first_id + self.rows;
             let mut id = first_id;
             while id < end {
-                rows.head(id).store(0, Ordering::Relaxed);
+                rows.own(id);
                 id += PAGE;
             }
             if self.rows > 0 {
-                rows.head(end - 1).store(0, Ordering::Relaxed);
+                rows.own(end - 1);
             }
         }
         true
