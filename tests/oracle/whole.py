@@ -14,6 +14,8 @@ import make
 import proofs
 
 REGULAR = {"regular": 1}
+# An exponent for which Lean computes no power.
+HUGE = 1 << 40
 
 
 class Case(proofs.Case):
@@ -102,6 +104,28 @@ class Case(proofs.Case):
         power = self.of("Nat.pow", lit(2), lit(exponent))
         self.axiom("n", self.of("N", self.of("Nat.add", power, self.of("Nat.add", lit(0), lit(1)))))
         self.theorem("asked", self.of("N", self.of("Nat.add", power, lit(1))), self.const("n"))
+
+    def number(self, n):
+        return self.expr(natVal=str(n))
+
+    def huge(self, exponent=None):
+        """`2 ^ HUGE`, or that power with another term for the exponent."""
+        return self.of("Nat.pow", self.number(2), exponent or self.number(HUGE))
+
+    def huge_sum(self):
+        """The same number, with a sum for the exponent."""
+        return self.huge(self.of("Nat.add", self.number(HUGE - 1), self.number(1)))
+
+    def by(self, given, asked):
+        """A proof of `asked` as one of `given`."""
+        self.axiom("n", given)
+        self.theorem("asked", asked, self.const("n"))
+
+    def forgets(self):
+        """`f x` is `u` for every number `x`."""
+        nat = self.const("Nat")
+        self.axiom("u", nat)
+        self.definition("f", self.pi(nat, nat), self.fun(nat, self.const("u")), hints=REGULAR)
 
 
 CASES = {}
@@ -251,6 +275,100 @@ def bad_slower_power(f):
     # The same after 640,000 steps, which are more than K2 has for a declaration. Its second try unfolds `k` first.
     f.nat()
     f.slow(lambda x: f.of("Nat.pow", f.expr(natVal="2"), x), 1 << 32, (1 << 32) + 1, 16)
+
+
+# In what follows two terms are equal, and are found so without the power that is in both. Lean computes it before it
+# looks for anything else, and refuses its size.
+
+
+@case
+def bad_name_too_large(f):
+    f.nat()
+    f.definition("g", f.const("Nat"), f.huge(), hints={"regular": 2})
+    f.by(f.of("N", f.huge()), f.of("N", f.const("g")))
+
+
+@case
+def bad_slow_sum_too_large(f):
+    # The power is an argument of a sum, and takes 40,000 steps before its exponent is a number.
+    f.nat()
+    nat, number = f.const("Nat"), f.number
+    slow = f.of(f.const("Nat.rec", [f.one]), f.fun(nat, nat), number(0), f.fun(nat, nat, f.var(0)), number(40000))
+    f.definition("slow", nat, slow, hints=REGULAR)
+    power = f.huge(f.of("Nat.add", f.const("slow"), number(HUGE)))
+    f.by(f.of("N", f.of("Nat.add", power, f.of("Nat.add", number(0), number(1)))), f.of("N", f.of("Nat.add", power, number(1))))
+
+
+@case
+def bad_value_too_large(f):
+    # `(fun x => x) HUGE` has the value of `HUGE`.
+    f.nat()
+    f.by(f.of("N", f.huge(f.of(f.fun(f.const("Nat"), f.var(0)), f.number(HUGE)))), f.of("N", f.huge()))
+
+
+@case
+def bad_held_too_large(f):
+    # `N 0 → N (2 ^ x)` at two terms for `x`.
+    f.nat()
+    says = lambda x: f.of(f.fun(f.const("Nat"), f.pi(f.of("N", f.number(0)), f.of("N", f.huge(f.var(1))))), x)
+    f.by(says(f.number(HUGE)), says(f.of("Nat.add", f.number(HUGE - 1), f.number(1))))
+
+
+@case
+def bad_proofs_too_large(f):
+    # Two proofs of one proposition, which has the power in it.
+    f.nat()
+    f.forgets()
+    f.axiom("D", f.pi(f.const("Nat"), f.of("N", f.var(0)), f.prop))
+    f.axiom("one", f.of("N", f.of("f", f.huge())))
+    f.axiom("other", f.of("N", f.of("f", f.huge_sum())))
+    f.by(f.of("D", f.const("u"), f.const("one")), f.of("D", f.const("u"), f.const("other")))
+
+
+@case
+def bad_classes_too_large(f):
+    # `N u` is found equal to two propositions, and then these to each other.
+    f.nat()
+    f.forgets()
+    one, other = f.of("N", f.of("f", f.huge())), f.of("N", f.of("f", f.huge_sum()))
+    f.axiom("r", f.of("N", f.const("u")))
+    f.axiom("q", one)
+    f.axiom("c", f.pi(one, other, other, f.Pb))
+    f.theorem("asked", f.Pb, f.of("c", f.const("r"), f.const("r"), f.const("q")))
+
+
+@case
+def bad_unit_too_large(f):
+    # All terms of a structure without fields are equal.
+    f.nat()
+    nat, unit = f.const("Nat"), f.const("U")
+    f.block("U", [("mk", unit, 0)], eta=True)
+    f.axiom("c", f.pi(nat, nat, unit))
+    f.axiom("Q", f.pi(unit, f.prop))
+    f.by(f.of("Q", f.of("c", f.huge(), f.number(0))), f.of("Q", f.of("c", f.huge_sum(), f.number(1))))
+
+
+def field(f, exponent):
+    # `Pow.pow inst 2 exponent`, where `inst` is `⟨Nat.pow⟩`.
+    nat, of = f.const("Nat"), f.const("Pow")
+    op = f.pi(nat, nat, nat)
+    f.block("Pow", [("mk", f.pi(op, of), 1)], eta=True)
+    f.definition("Pow.pow", f.pi(of, op), f.fun(of, f.expr(proj={"typeName": f.name("Pow"), "idx": 0, "struct": f.var(0)})), hints="abbrev")
+    f.definition("inst", of, f.of("Pow.mk", f.const("Nat.pow")), hints="abbrev")
+    power = lambda e: f.of("Pow.pow", f.const("inst"), f.number(2), e)
+    f.by(f.of("N", power(f.number(exponent))), f.of("N", power(f.of("Nat.add", f.number(exponent - 1), f.number(1)))))
+
+
+@case
+def good_field(f):
+    f.nat()
+    field(f, 100)
+
+
+@case
+def bad_field_too_large(f):
+    f.nat()
+    field(f, HUGE)
 
 
 def main(out):

@@ -665,6 +665,8 @@ pub struct Checker {
     core_asked: u64,
     /// How many comparisons of `Nat`'s arithmetic by its arguments are open (`NAT_WAITS`).
     nat_wait: u32,
+    /// Whether `reduce_nat` stopped at an operand of a power, a product or a shift, before it was a number.
+    unmeasured: bool,
     core_found: u64,
     /// K2, which sees a definition, a theorem or an opaque constant first where `kernels` says so,
     /// and the steps that it may take for one, if not its own number.
@@ -780,6 +782,7 @@ impl Checker {
             cases: Memo::new(),
             core_asked: 0,
             nat_wait: 0,
+            unmeasured: false,
             core_found: 0,
             k2,
             kernels: Kernels::K0,
@@ -2263,7 +2266,17 @@ impl Checker {
         Ok(Some(self.nat_value(s, w)))
     }
 
-    /// `reduce_nat` within `NAT_SOON` steps, or nothing.
+    /// `whnf` for an argument of the operation `op`.
+    fn nat_operand(&mut self, s: &Store, env: &Env, op: u32, e: u32) -> Result<u32, Stop> {
+        let r = self.whnf(s, env, e);
+        if r.is_err() && nat_may_be_huge(op) {
+            self.unmeasured = true;
+        }
+        r
+    }
+
+    /// `reduce_nat` within `NAT_SOON` steps, or nothing. If they end on the way to a number that may be too large for
+    /// Lean, it goes on as Lean does.
     fn reduce_nat_soon(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
         let most = self.spent + NAT_SOON;
         if most >= self.patience {
@@ -2271,6 +2284,7 @@ impl Checker {
         }
         let (patience, depth, nat_wait, eager) = (self.patience, self.depth, self.nat_wait, self.eager);
         self.patience = most;
+        self.unmeasured = false;
         let r = self.reduce_nat(s, env, e);
         let ran_out = self.spent >= most;
         self.patience = patience;
@@ -2280,7 +2294,7 @@ impl Checker {
                 self.depth = depth;
                 self.nat_wait = nat_wait;
                 self.eager = eager;
-                Ok(None)
+                if self.unmeasured { self.reduce_nat(s, env, e) } else { Ok(None) }
             }
             r => r,
         }
@@ -2353,11 +2367,11 @@ impl Checker {
         if op == NONE as usize {
             return Ok(None);
         }
-        let xw = self.whnf(s, env, f.b)?;
+        let xw = self.nat_operand(s, env, op as u32, f.b)?;
         if !self.is_nat_lit_ext(s, xw) {
             return Ok(None);
         }
-        let yw = self.whnf(s, env, t.b)?;
+        let yw = self.nat_operand(s, env, op as u32, t.b)?;
         if !self.is_nat_lit_ext(s, yw) {
             return Ok(None);
         }

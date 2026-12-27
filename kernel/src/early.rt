@@ -196,7 +196,7 @@ impl Hand {
         }
         let Ok(levels) = Levels::new(store) else { return false };
         let mut k2 = K2::new(store, levels, known);
-        k2.nat_max = nat_max;
+        k2.has_limit(nat_max);
         k2.sound = true;
         self.k2 = Some(k2);
         true

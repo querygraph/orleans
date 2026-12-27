@@ -10,7 +10,8 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 20] = [
+const CASES: [(&str, &str); 29] = [
+    ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
@@ -18,19 +19,27 @@ const CASES: [(&str, &str); 20] = [
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
+    ("bad_classes_too_large", include_str!("cases/bad_classes_too_large.ndjson")),
+    ("bad_field_too_large", include_str!("cases/bad_field_too_large.ndjson")),
     ("bad_grows", include_str!("cases/bad_grows.ndjson")),
+    ("bad_held_too_large", include_str!("cases/bad_held_too_large.ndjson")),
     ("bad_later_one", include_str!("cases/bad_later_one.ndjson")),
     ("bad_missing", include_str!("cases/bad_missing.ndjson")),
+    ("bad_name_too_large", include_str!("cases/bad_name_too_large.ndjson")),
     ("bad_negative", include_str!("cases/bad_negative.ndjson")),
     ("bad_nested_negative", include_str!("cases/bad_nested_negative.ndjson")),
     ("bad_power", include_str!("cases/bad_power.ndjson")),
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
+    ("bad_proofs_too_large", include_str!("cases/bad_proofs_too_large.ndjson")),
     ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
     ("bad_slow_power", include_str!("cases/bad_slow_power.ndjson")),
+    ("bad_slow_sum_too_large", include_str!("cases/bad_slow_sum_too_large.ndjson")),
     ("bad_sum_too_large", include_str!("cases/bad_sum_too_large.ndjson")),
     ("bad_theorem", include_str!("cases/bad_theorem.ndjson")),
     ("bad_theorem_of_data", include_str!("cases/bad_theorem_of_data.ndjson")),
+    ("bad_unit_too_large", include_str!("cases/bad_unit_too_large.ndjson")),
     ("bad_universe", include_str!("cases/bad_universe.ndjson")),
+    ("bad_value_too_large", include_str!("cases/bad_value_too_large.ndjson")),
 ];
 
 /// Whether Orleans takes the file, asking these kernels, or nothing if it can't say.

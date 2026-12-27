@@ -1508,7 +1508,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, next: &AtomicUsize, run: &Run, t
     checker.has_stack(STACK);
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
-    checker.k2.nat_max = run.nat_max;
+    checker.k2.has_limit(run.nat_max);
     checker.k2.heap.levels.complete = plan.v438;
     checker.budget = run.budget;
     checker.tally.on = run.tell;

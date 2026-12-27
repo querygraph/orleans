@@ -866,8 +866,8 @@ numbers against `Nat.succ`, eta for structures, and types with one value.
    head's type says are proofs aren't compared (`proofs_of`). *Claim:* they have equal types, since the
    arguments before them are equal, and the two applications have types.
 9. **A second try.** A declaration that spends its budget is tried once more, with comparisons that unfold
-   from below within 256 steps before they go Lean's way (`short_way`). There is none if the steps ran out on the way to an operand of a power, a
-   product or a shift: Lean computes that to the end, and may refuse the number then (`K2::unmeasured`, `bad_slower_power`).
+   from below within 256 steps before they go Lean's way (`short_way`). *Claim:* what the first try may find, the second may find too, since
+   whatever either accepts is measured afterwards (17.8).
 
 ### 17.8 Limits, and what may differ between two runs
 
@@ -878,14 +878,26 @@ It doesn't always. Lean refuses a declaration for which it has to compute a numb
 more than 32 bits say, and it stops where its own stack ends. A true equation can so be refused: `2 ^ 33554432 = 2 ^ (33554431 + 1)`, which
 K2 used to find by the arguments, while Lean computes both sides first. So both kernels compute closed arithmetic before they compare its arguments:
 a power, a shift or a product whatever it takes, and any other operation within a few steps (256 in K2, 512 in K0). Where these run out, its arguments
-are slow to compute and are compared first, which Lean doesn't do. An abbreviation at the heads of two closed values is unfolded in both before their arguments
+are slow to compute and are compared first, which Lean doesn't do; but K0 goes on as Lean does if they ran out inside a power, a product or a shift.
+An abbreviation at the heads of two closed values is unfolded in both before their arguments
 are looked at, as in Lean. One of them waits: a projection function whose last argument is the structure (`s.x`, not `x + y`, which is a field of an instance at
 two arguments more). Lean compares two of these by their structures as they are, K2's unfolding would reduce the whole structure, and the Arena has a
 test (`perf/proj-cheap-struct`) where that is all the budget. K2 gives a declaration up if a number is over the limit, without a second try, and K0 refuses it.
 
-lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`). What is left are true equations that take Lean past a limit only after many steps:
-`[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps, and what a shorter way of a second try finds before anything shows that a number is
-to come. For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. No other such file is known.
+That alone isn't enough. A review found eleven forms of true equations that K2 accepts without a look at the number: two terms with one value, two names
+that unfold to one, proofs, which nobody compares, terms of a type with one value, and more. So K2 keeps a list of every power, product and
+shift without variables that it makes (`Heap::grown`), and before it accepts a declaration it computes those (`K2::measure`). If one is larger than a fourth of Lean's limit,
+or takes more steps than are left, the declaration is K0's. *Claim:* a sum gets past the limit only from numbers near it. On Mathlib that costs nothing that
+can be measured, and K2 leaves as many declarations to K0 as before, 552.
+
+lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and so do nine new ones in `cli/src/cases` (`bad_…_too_large`). Known to be left, all of them true equations
+that Lean refuses for a number's size:
+
+- two abbreviations with a variable in them, of which Lean unfolds both before it looks at their arguments, and then has a power without variables; K2 compares the arguments;
+- a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
+- `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps.
+
+For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. K0 alone refuses the first two.
 
 ### 17.9 Sessions and the order of work
 
@@ -953,16 +965,19 @@ What was tried and left:
     shelf too, for as long as it takes to copy the arrays' addresses. If an array has to move, the thread that moves it has the shelf and waits till
     nobody looks at a view. One word of a row may name another that isn't in the view: `copy`, the first of a term's copies that some thread found,
     which may be in a later chunk. K2 uses it as a number there, and never reads that row (`Heap::of_copies`). A damaged file's chunk may claim rows
-    that are another's: before that is noticed nothing is written to them (`Rows::own`).
-11. **K2 needs no more of a file than what is before a declaration.** It looks at another declaration only through
-    `Env::pos`, and gives up at a place that isn't earlier. Here a declaration's place is the number of its record's first declaration in the file. The
+    that are another's: before that is noticed nothing is written to them (`Rows::own`). The table of the sets of variables (`Deep`) is the one exception to
+    the shelf: threads that fill in rows add to it at any time. It never moves, and a set is written before the head of the row that names it.
+11. **K2 needs no more of a file than what is before a declaration.** Before it uses another declaration it asks `Env::pos`, and gives up at a place that
+    isn't earlier. Where it only asks what kind of thing a name is (`info`, `is_proposition`, `shape`), it reads the record without that question; what it reads there is
+    the same later, and a file that names something before its place has no short plan. Whether K2 accepts within its steps also depends on what its session holds, so on
+    the threads. That decides who checks a declaration, not whether it is right. Here a declaration's place is the number of its record's first declaration in the file. The
     short plan has the same order, but for the first records (what Lean replays before all else): for those an early "accepted" isn't
     used, they are checked again. K2 has fewer steps here, and therefore no second try: that one unfolds in another order than Lean, and would find
     equal what the plan's first try gives up, and Lean refuses, for a number's size.
 12. **The constants that K2 brings in by itself** (`Nat` for a literal and the like) count by their place too (`K2::base`). One that isn't there
     yet comes later than every declaration that is, and a declaration that needs it is given up.
-13. **What only the whole file can say is asked of the whole file.** Whether the declarations are in order, whether a name is there twice, whether
-    `Nat.add` is Lean's own: each of these is asked when the file has been read, as before, and if the answer isn't the usual one, there is no short plan or
+13. **What only the whole file can say is asked of the whole file.** Whether the declarations are in order, whether a name is there twice, and with
+    `--lean=format`, as the Arena runs it, whether `Nat.add` is Lean's own (Lean's kernel doesn't ask that, and nor does `--lean=4.38`): each of these is asked when the file has been read, as before, and if the answer isn't the usual one, there is no short plan or
     no verdict, and nothing that was found early is used. That a declaration's terms are closed has to be known before K2 evaluates them, so
     each thread asks it for what it takes in.
 14. **Lean's order.** If a single record isn't accepted, by either kernel, the full plan checks every record again in Lean's order, the early ones too.

@@ -125,9 +125,6 @@ pub struct K2 {
     /// The fuel of a try, and how much of it went into short ways that led nowhere.
     given: u64,
     in_vain: u64,
-    /// Whether it was given up on the way to an operand of a power, a product or a shift. Lean computes that to
-    /// the end, and may then refuse the number for its size: no `short_way` may pass it by.
-    unmeasured: bool,
     /// The place of the last of the constants that K2 brings in by itself, for a literal's type
     /// or a number's constructor.
     base: u32,
@@ -291,11 +288,15 @@ impl K2 {
             second: false,
             given: 0,
             in_vain: 0,
-            unmeasured: false,
             base: 0,
             data_base: 0,
             has_data: false,
         }
+    }
+
+    /// Takes in Lean's limit on the size of a number, in bytes. K2 goes to a fourth of it.
+    pub fn has_limit(&mut self, nat_max: u64) {
+        self.nat_max = nat_max / 4;
     }
 
     /// Starts a new session, for a store that has got more names, levels and declarations. `known` is
@@ -334,8 +335,9 @@ impl K2 {
             return false;
         }
         // Where one of the constants of a literal's data isn't declared yet, Lean doesn't see
-        // through it, and a session that has made such data knows more.
-        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base {
+        // through it, and a session that has made such data knows more. What the last declaration left in
+        // `grown` nobody has measured, and this one would take it for measured.
+        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base || self.heap.grown.len() > 0 {
             self.new_session();
         }
         self.second = false;
@@ -343,9 +345,8 @@ impl K2 {
         if self.try_decl(s, env, d, place) {
             return true;
         }
-        // Whoever gives it a budget asks again, with all steps: the first try may then find what the
-        // second would have passed by.
-        if !self.has_spent_all() || budget != 0 || self.unmeasured {
+        // Whoever gives it a budget asks again, with all steps.
+        if !self.has_spent_all() || budget != 0 {
             return false;
         }
         // Lean's order of unfolding may have been the long way. What the first try left would take the
@@ -377,12 +378,14 @@ impl K2 {
     fn try_decl(&mut self, s: &Store, env: &Env, d: usize, place: u32) -> bool {
         self.reason = 0;
         self.in_vain = 0;
-        self.unmeasured = false;
         self.fuel = self.given;
         self.pairs.start(self.fuel);
         self.eager = false;
         self.heap.next_declaration(s, env, place, evals(self.fuel));
-        let r = self.decl_core(s, env, d);
+        let r = match self.decl_core(s, env, d) {
+            Ok(()) => self.measure(s, env),
+            r => r,
+        };
         self.counts[EVAL] += self.heap.evaluated();
         match r {
             Ok(()) => true,
@@ -419,6 +422,27 @@ impl K2 {
         }
         let value = self.heap.eval_closed(s, env, decl.value, sub, true)?;
         self.check_against(s, env, value, ty, 0)
+    }
+
+    /// Whether every power, product and shift without variables that K2 has met is far below Lean's limit on
+    /// the size of a number, as far as it is one. Lean refuses a declaration for which it computes a larger one, and it
+    /// computes them before it unfolds anything or compares arguments; K2 finds two equal in many ways without that.
+    /// So whatever is too large, or takes too long to say, is for K0, which goes in Lean's order.
+    ///
+    /// A sum gets past the limit only from numbers near it, for which it would take as many sums as they have bits.
+    fn measure(&mut self, s: &Store, env: &Env) -> Result<(), Stop> {
+        let mut k = 0;
+        while k < self.heap.grown.len() {
+            let v = self.heap.grown[k];
+            if self.unfold(s, env, v, 0).is_err() {
+                // No second try: it would come here too.
+                self.reason = 9;
+                return Err(Stop::Later);
+            }
+            k += 1;
+        }
+        self.heap.grown.truncate(0);
+        Ok(())
     }
 
     /// What it has done so far, for `Tally`.
@@ -1666,15 +1690,6 @@ impl K2 {
         }
     }
 
-    /// An operand's `whnf`.
-    fn operand(&mut self, s: &Store, env: &Env, op: u32, at: u32, depth: u32) -> Result<u32, Stop> {
-        let r = self.whnf(s, env, self.heap.args[at as usize], depth + 1);
-        if r.is_err() && nat_may_be_huge(op - 1) {
-            self.unmeasured = true;
-        }
-        r
-    }
-
     /// `reduce_nat`: an operation on literals, each argument one after `whnf`. 0 if it isn't.
     fn operate(&mut self, s: &Store, env: &Env, op: u32, run: Run, depth: u32) -> Result<u32, Stop> {
         let want = if op == OP_SUCC || op == OP_SIZE { 1 } else { 2 };
@@ -1685,7 +1700,7 @@ impl K2 {
             // Where the arguments' `core` is known already, nothing else on the way down counts.
             return Err(self.fail(1));
         }
-        let x = self.operand(s, env, op, run.at, depth)?;
+        let x = self.whnf(s, env, self.heap.args[run.at as usize], depth + 1)?;
         if op == OP_SIZE || op == OP_GET {
             let bytes = self.heap.look(x);
             if bytes.tag() != T_BYTES {
@@ -1716,7 +1731,7 @@ impl K2 {
             }
             return Ok(self.heap.number(&v));
         }
-        let y = self.operand(s, env, op, run.at + 1, depth)?;
+        let y = self.whnf(s, env, self.heap.args[run.at as usize + 1], depth + 1)?;
         let y = self.literal(s, y);
         if y == 0 {
             return Ok(0);
@@ -2099,7 +2114,6 @@ impl K2 {
                     return Err(stop);
                 }
                 self.reason = 0;
-                self.unmeasured = false;
                 self.heap.back_to(limits.mark);
                 self.heap.leave(limits.scope);
                 Ok(false)

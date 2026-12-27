@@ -31,7 +31,7 @@
 //!   and with as many levels as its declaration has parameters.
 //! - a level is taken into a value only if each parameter it names is one of its declaration's.
 
-use crate::check::Env;
+use crate::check::{nat_may_be_huge, Env};
 use crate::eight::{Eight, Four, Twelve};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BIGNAT, BVAR, BYTES, CONST, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
@@ -77,6 +77,8 @@ pub const OK: u32 = 1;
 /// Known to be a proof, and known not to be one.
 pub const PROOF: u32 = 2;
 pub const DATA: u32 = 4;
+/// Of a constant alone: one of the three operations whose results may be past Lean's limit on the size of a number.
+const GROWS: u32 = 8;
 /// From here on: one more than the highest number of a variable in it, or 0.
 const TOP_SHIFT: u32 = 20;
 /// And between: how many of the open scopes are of this type.
@@ -294,6 +296,8 @@ pub struct Heap {
     bigs: Vec<u32>,
     /// The types of the open scopes' variables.
     scopes: Vec<u32>,
+    /// The applications of `GROWS` without variables that nobody has computed yet (`K2::measure`).
+    pub grown: Vec<u32>,
     /// The first free place of the stack.
     sp: usize,
     /// Of the frame in force the top, also as an address in `args`; the levels, as `held` has
@@ -492,6 +496,7 @@ impl Heap {
             held: [0; 3],
             as_is: 0,
             scopes: Vec::new(),
+            grown: Vec::new(),
             ctx: 0,
             frames: 0,
             closed: Pages::filled(1 << CLOSED_BITS, Closed(0)),
@@ -544,6 +549,7 @@ impl Heap {
             self.vals.truncate(1);
             self.args.truncate(STACK);
         }
+        self.grown.truncate(0);
         self.in_far = 0;
         if self.far.len() > KEPT {
             self.far = Pages::zeros(FAR);
@@ -945,7 +951,8 @@ impl Heap {
             run.write(words);
             self.args.set_len(b + n);
             // The top is above the other bits, so that the most of them has it.
-            let mut most = if tag == T_APP { (*vals.add(a as usize)).bits } else { 0 };
+            let head = if tag == T_APP { (*vals.add(a as usize)).bits } else { 0 };
+            let mut most = head;
             // Four at a time: past the run's end are zeros, and value 0 has no bits.
             if values && n > 0 {
                 most = larger(most, most_bits(vals, words));
@@ -955,8 +962,17 @@ impl Heap {
             }
             *vals.add(id) = Value { kind, a, b: b as u32, c, ty: 0, core: 0, unfold: 0, bits: most & !((1 << TOP_SHIFT) - 1) };
             self.vals.set_len(id + 1);
+            if head & GROWS != 0 && n == 2 && most >> TOP_SHIFT == 0 {
+                self.has_grown(id as u32);
+            }
         }
         id as u32
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_grown(&mut self, v: u32) {
+        self.grown.push(v);
     }
 
     /// `f` at the arguments in `args` from `from` up to `to`, one at least; `f` is no application.
@@ -1277,7 +1293,11 @@ impl Heap {
             if self.classes[d as usize] == 0 {
                 self.classes[d as usize] = self.class_of(s, d);
             }
-            self.vals[v as usize].core = self.classes[d as usize];
+            let class = self.classes[d as usize];
+            self.vals[v as usize].core = class;
+            if class >> OP_SHIFT != 0 && nat_may_be_huge((class >> OP_SHIFT) - 1) {
+                self.vals[v as usize].bits |= GROWS;
+            }
         }
         v
     }

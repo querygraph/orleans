@@ -1516,8 +1516,9 @@ waiting, as many as with the version before (23.5), though the reader no longer 
   made `perf/proj-cheap-struct` go from 12 ms to 500, which `tools/arena-slower.sh` showed. A first version left all projection functions folded, `HAdd.hAdd`
   among them, and ten of lojok's files about limits were accepted against Lean until `tools/lojok.sh` ran.
 - *An application that grows at every unfolding*: a wrong file of 1,402 lines, a mutant of ours, made every build so far take 33 GB in 30 to 40 s before it was
-  rejected. Both kernels now count the arguments that they copy against a declaration's budget. It is rejected in 0.15 s, and K2 gives up the same 552 declarations of
-  `mathlib` as before.
+  rejected. Both kernels now count the arguments that they copy against a declaration's budget. It is rejected in 0.8 s with 0.5 GB, and K2 gives up the same 552
+  declarations of `mathlib` as before. With a tighter count, which rejected it in 0.15 s, `perf/app-lam` went to K0 and took 5 s, not 0.08. Only a comparison with the
+  build that the Arena has showed that (`tools/arena-slower.sh`): the newest builds all had it.
 - *A key given twice* in a file's first line no longer makes it a file of the older format.
 
 **A file that isn't in memory, 2026-12-27** (DESIGN.md 18). The Arena links `mathlib` from a cache volume and nobody has read it before the
@@ -1530,8 +1531,16 @@ A review of it by a reader that hadn't written it found a theorem that this earl
 a read of a row that isn't there yet, and a write to another's rows. All are fixed, two with tests that fail without the fix. No check had seen
 the first, for two reasons: the mode that offers everything early gave K2 more steps than it has in use, and our own files with numbers had no
 `String`, without which there is no short plan. The same difference is older than the early check, in K2's second try: every build up to now, the Arena's
-too, accepts `bad_slower_power`, a true theorem where Lean computes for 640,000 steps and then refuses the number's size. There is no second try now for
-what ran out of steps on the way to such a number.
+too, accepts `bad_slower_power`, a true theorem where Lean computes for 640,000 steps and then refuses the number's size.
+
+A second review looked for more of that kind and found eleven forms, every one a true equation that K2 finds without a look at a number that Lean refuses to
+compute; the build in the Arena takes them all. A rule for each would have been eleven rules. There is one now: K2 lists every power, product
+and shift without variables that it makes, computes those before it accepts, and leaves the declaration to K0 if one is too large (`K2::measure`, DESIGN.md 17.8). That
+closes nine of the eleven, and costs nothing that shows on `mathlib` (166.4 G on 3 threads before and after).
+
+*Waiting, once more.* A profile of a run from the disk had 4 to 5 s of the system's time in `sched_yield`: chunks arrive together, eight threads decode them
+together, and then seven wait for their turn. Now a thread's chunk waits on its desk while the thread checks declarations (18.2). Between the last chunk and the first
+check of the plan lie 133 ms on 4 threads (67 for the plan, 27 for names given twice, 13 for the prelude), and 28 ms at the end: 1.8% of the run, in which K2 could go on.
 
 **What K2's values are, 2026-12-27.** On `mathlib` it makes 83.7 M of them in 316 sessions: applications of definitions 35%, of inductive types
 14%, functions 10%, applications of theorems 9%, function types 8%, constants 7%. 28% are neither part of another nor anybody's type. Two thirds of
