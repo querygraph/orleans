@@ -15,7 +15,7 @@
 //! whose id is 0.
 
 use orleans_term::Pages;
-use orleans_term::expr::{ANY_VARIABLE, Node};
+use orleans_term::expr::{ANY_VARIABLE, Kind, Node};
 use std::hint;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,6 +30,8 @@ const APP: u64 = 0;
 const LAM: u64 = 1;
 const PI: u64 = 2;
 const PROJ: u64 = 3;
+/// What the kinds of functions and function types are above theirs here.
+const ABOVE: u64 = Kind::Lam as u64 - LAM;
 
 /// The table, as each thread has it.
 ///
@@ -140,12 +142,12 @@ impl Copies {
     }
 
     /// The same of a binder over the type `t` and the body `b`.
-    #[inline(never)]
-    pub fn of_binder(&self, id: u32, node: &Node, lambda: bool, t: Node, b: Node) -> u32 {
-        if !is_open(node) {
+    #[inline(always)]
+    pub fn of_binder(&self, id: u32, node: &Node, t: Node, b: Node) -> u32 {
+        if node.mask == 0 || !node.mask_is_exact() {
             return id;
         }
-        let kind = if lambda { LAM } else { PI };
+        let kind = (node.head as u64 & 15) - ABOVE;
         self.look(id, node.mask, kind, t.copy, b.copy, t.mask, b.mask >> 1, b.mask as u64 & 1)
     }
 
@@ -257,8 +259,8 @@ fn is_open(node: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{APP, LAM, Table};
-    use orleans_term::expr::ANY_VARIABLE;
+    use super::{ABOVE, APP, LAM, PI, Table};
+    use orleans_term::expr::{ANY_VARIABLE, Kind};
 
     /// Walk both operands a bit at a time, without using the table.
     fn reference(x: u32, y: u32) -> u64 {
@@ -274,6 +276,11 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    #[test]
+    fn kinds_are_told_apart() {
+        assert!(Kind::Lam as u64 - ABOVE == LAM && Kind::Pi as u64 - ABOVE == PI);
     }
 
     #[test]

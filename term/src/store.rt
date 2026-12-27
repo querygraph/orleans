@@ -486,7 +486,7 @@ impl Store {
         self.name(name)?;
         let t = self.node(ty)?;
         let b = self.node(body)?;
-        self.push(expr::binder(if lambda { Kind::Lam } else { Kind::Pi }, info, name, ty, body, t, b))
+        self.push(expr::binder(expr::binds(lambda, info), name, ty, body, t, b))
     }
 
     /// The name is checked and not kept: the kernel never reads a `let`'s name, and Lean's reader

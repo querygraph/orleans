@@ -136,8 +136,10 @@ pub fn head(kind: Kind, bits: u32, loose: u32) -> u32 {
     kind as u32 | bits | (loose << LOOSE_SHIFT)
 }
 
-fn lower(loose: u32) -> u32 {
-    if loose > 0 { loose - 1 } else { 0 }
+/// A head with its loose bound one less, if it has any.
+#[inline(always)]
+fn lower(head: u32) -> u32 {
+    if head >= 1 << LOOSE_SHIFT { head - (1 << LOOSE_SHIFT) } else { head }
 }
 
 fn larger(x: u32, y: u32) -> u32 {
@@ -182,17 +184,22 @@ pub fn app(function: u32, argument: u32, f: Node, x: Node) -> Node {
     Node { head, a: function, b: argument, c, mask: f.mask | x.mask, copy: 0 }
 }
 
-/// A lambda or a function type, by `kind`. `info` is below 4.
+/// What the head of a lambda or a function type has of its own.
 #[inline(always)]
-pub fn binder(kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) -> Node {
-    let bits = ((t.head | b.head) & CARRIED) | ((info & 3) << BINDER_SHIFT);
-    let head = head(kind, bits, larger(t.loose(), lower(b.loose())));
+pub fn binds(lambda: bool, info: u32) -> u32 {
+    (if lambda { Kind::Lam } else { Kind::Pi }) as u32 | ((info & 3) << BINDER_SHIFT)
+}
+
+/// A lambda or a function type: `own` is what `binds` gives.
+#[inline(always)]
+pub fn binder(own: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) -> Node {
+    let head = larger(t.head, lower(b.head)) & LOOSE | (t.head | b.head) & CARRIED | own;
     Node { head, a: ty, b: body, c: name, mask: t.mask | (b.mask >> 1), copy: 0 }
 }
 
 pub fn let_in(nondep: bool, ty: u32, value: u32, body: u32, t: Node, v: Node, b: Node) -> Node {
     let bits = ((t.head | v.head | b.head) & CARRIED) | if nondep { NONDEP } else { 0 };
-    let head = head(Kind::Let, bits, larger(larger(t.loose(), v.loose()), lower(b.loose())));
+    let head = Kind::Let as u32 | bits | larger(larger(t.head, v.head), lower(b.head)) & LOOSE;
     Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1), copy: 0 }
 }
 
@@ -208,7 +215,7 @@ pub fn mdata(of: u32, e: Node) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{alone, app, binder, head, let_in, mdata, proj, sealed, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
+    use super::{alone, app, binder, binds, head, let_in, mdata, proj, sealed, Kind, Node, SPINE_LIMIT, SPINE_SHIFT};
 
     #[test]
     fn spine_summary_never_truncates() {
@@ -234,7 +241,7 @@ mod tests {
     #[test]
     fn a_term_that_keeps_something_else_there_is_its_own_head() {
         let x = Node { head: head(Kind::Sort, 0, 0), a: 0, b: 0, c: 7, mask: 0, copy: 0 };
-        for f in [binder(Kind::Lam, 0, 5, 1, 2, x, x), binder(Kind::Pi, 0, 5, 1, 2, x, x), let_in(false, 1, 2, 5, x, x, x), proj(1, 2, 5, x)] {
+        for f in [binder(binds(true, 0), 5, 1, 2, x, x), binder(binds(false, 0), 5, 1, 2, x, x), let_in(false, 1, 2, 5, x, x, x), proj(1, 2, 5, x)] {
             assert!(f.c == 5 && app(9, 0, f, x).c == SPINE_LIMIT | 9);
             assert!(app(SPINE_LIMIT, 0, f, x).c == 0);
         }
@@ -247,9 +254,9 @@ mod tests {
         let y = sealed(Node { head: head(Kind::BVar, 0, 32), a: 31, b: 0, c: 7, mask: 1 << 31, copy: 0 });
         assert!(!x.mask_is_exact() && y.mask_is_exact());
         assert!(!app(1, 2, x, y).mask_is_exact() && !app(1, 2, y, x).mask_is_exact() && app(1, 2, y, y).mask_is_exact());
-        let mut t = binder(Kind::Lam, 0, 5, 1, 2, y, x);
+        let mut t = binder(binds(true, 0), 5, 1, 2, y, x);
         assert!(!t.mask_is_exact() && t.loose() == 39);
-        t = binder(Kind::Pi, 0, 5, 1, 2, y, t);
+        t = binder(binds(false, 0), 5, 1, 2, y, t);
         assert!(!t.mask_is_exact() && t.loose() == 38);
     }
 }

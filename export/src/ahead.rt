@@ -142,13 +142,7 @@ impl Rows {
             }
             self.put_app(id, a, b, f, x);
         } else if kind == Kind::Lam as u32 || kind == Kind::Pi as u32 {
-            let t = self.see(a);
-            let e = self.see(b);
-            if t.is_none() || e.is_none() {
-                return false;
-            }
-            let kind = if kind == Kind::Lam as u32 { Kind::Lam } else { Kind::Pi };
-            self.put_binder(id, kind, left.own >> expr::BINDER_SHIFT, c, a, b, t, e);
+            return self.put_binder(id, left.own, c, a, b);
         } else if kind == Kind::Let as u32 {
             let t = self.see(a);
             let v = self.see(b);
@@ -257,9 +251,18 @@ impl Rows {
         id - next
     }
 
-    fn put_binder(&self, id: usize, kind: Kind, info: u32, name: u32, ty: u32, body: u32, t: Node, b: Node) {
-        let node = expr::binder(kind, info, name, ty, body, t, b);
-        self.put(id, node, self.copies.of_binder(id as u32, &node, kind == Kind::Lam, t, b));
+    /// Fills in the row of a function or a function type, if both parts are there. `own` is what
+    /// its head has of its own.
+    #[inline(never)]
+    fn put_binder(&self, id: usize, own: u32, name: u32, ty: u32, body: u32) -> bool {
+        let t = self.see(ty);
+        let b = self.see(body);
+        if t.is_none() || b.is_none() {
+            return false;
+        }
+        let node = expr::binder(own, name, ty, body, t, b);
+        self.put(id, node, self.copies.of_binder(id as u32, &node, t, b));
+        true
     }
 
     fn put_proj(&self, id: usize, structure: u32, index: u32, of: u32, e: Node) {
@@ -441,14 +444,10 @@ impl Chunk {
                     if r.id as usize != next || r.a as usize >= names || r.b >= r.id || r.c >= r.id {
                         return false;
                     }
-                    let kind = if r.tag == Tag::Lam { Kind::Lam } else { Kind::Pi };
-                    let t = rows.see(r.b);
-                    let b = rows.see(r.c);
-                    if t.is_none() || b.is_none() {
+                    let own = expr::binds(r.tag == Tag::Lam, r.d);
+                    if !rows.put_binder(next, own, r.a, r.b, r.c) {
                         rows.keep(next, r.b, r.c, r.a);
-                        left.push(Left { id: r.id, own: kind as u32 | (r.d << expr::BINDER_SHIFT) });
-                    } else {
-                        rows.put_binder(next, kind, r.d, r.a, r.b, r.c, t, b);
+                        left.push(Left { id: r.id, own });
                     }
                     next += 1;
                 }
