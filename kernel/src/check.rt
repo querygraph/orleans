@@ -3386,7 +3386,7 @@ impl Checker {
             let took = started.elapsed().as_micros() as u64;
             self.k1_tried += 1;
             self.k1_last = took;
-            let (steps, made) = if self.k2_on { (self.k2.heap.steps, self.k2.heap.made()) } else { (self.values.steps, self.values.made()) };
+            let (steps, made) = if self.k2_on { (self.k2.heap.evaluated(), self.k2.heap.made()) } else { (self.values.steps, self.values.made()) };
             self.k1_why[55] += steps;
             if k1_yes {
                 self.k1_accepted += 1;
