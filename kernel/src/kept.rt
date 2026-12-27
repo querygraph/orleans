@@ -73,6 +73,64 @@ impl Pairs {
     }
 }
 
+/// Which values were found equal, by classes. Two values that were each found equal to a third
+/// needn't be compared, however many ways there are to write one thing. Lean's kernel has the
+/// same (`equiv_manager`).
+#[derive(Drop)]
+pub struct Equals {
+    /// For each value that isn't the first of its class, another that is before it there; 0 for
+    /// one that is, and none for those past the end.
+    up: Vec<u32>,
+}
+
+impl Equals {
+    pub fn new() -> Equals {
+        Equals { up: Vec::new() }
+    }
+
+    fn first(&mut self, v: u32) -> u32 {
+        if v as usize >= self.up.len() {
+            return v;
+        }
+        // What is above a value is lower than it, so it is there too.
+        let mut at = v as usize;
+        loop {
+            let next = self.up[at];
+            if next == 0 {
+                return at as u32;
+            }
+            let after = self.up[next as usize];
+            if after == 0 {
+                return next;
+            }
+            self.up[at] = after;
+            at = after as usize;
+        }
+    }
+
+    pub fn are_one(&mut self, a: u32, b: u32) -> bool {
+        self.first(a) == self.first(b)
+    }
+
+    pub fn join(&mut self, a: u32, b: u32) {
+        let x = self.first(a);
+        let y = self.first(b);
+        if x == y {
+            return;
+        }
+        let (low, high) = if x < y { (x, y) } else { (y, x) };
+        while self.up.len() <= high as usize {
+            self.up.push(0);
+        }
+        self.up[high as usize] = low;
+    }
+
+    /// Forgets everything: the values' numbers are given anew.
+    pub fn clear(&mut self) {
+        self.up.truncate(0);
+    }
+}
+
 /// What projection functions made of structures: an instance is asked for the same field again and
 /// again, at other arguments each time.
 #[derive(Drop)]
@@ -129,7 +187,7 @@ impl Fields {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, Pairs, MANY};
+    use super::{Equals, Fields, Pairs, MANY};
 
     #[test]
     fn a_pair_is_kept_until_another_takes_its_place() {
@@ -155,6 +213,39 @@ mod tests {
         assert!(there > 0 && there <= 1 << super::PAIR_BITS);
         pairs.clear();
         assert!(pairs.get(n << 32 | (n + 7), fuel) == 0);
+    }
+
+    #[test]
+    fn values_are_one_if_joined_by_any_way() {
+        let mut equals = Equals::new();
+        // For each value the class it is in, by a plain list.
+        let mut class: Vec<u32> = Vec::new();
+        while class.len() < 150 {
+            class.push(class.len() as u32);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..120 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let (a, b) = (1 + (x % 149) as u32, 1 + ((x >> 32) % 149) as u32);
+            equals.join(a, b);
+            let (from, to) = (class[a as usize], class[b as usize]);
+            for of in class.iter_mut() {
+                if *of == from {
+                    *of = to;
+                }
+            }
+            for k in 1..150u32 {
+                assert!(equals.are_one(a, k) == (class[a as usize] == class[k as usize]));
+            }
+        }
+        // A value that nothing was joined to, and one past all that were.
+        assert!(equals.are_one(7000, 7000) && !equals.are_one(7000, 1) && !equals.are_one(1, 7001));
+        equals.clear();
+        for k in 2..150 {
+            assert!(!equals.are_one(1, k));
+        }
     }
 
     #[test]

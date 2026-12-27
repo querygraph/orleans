@@ -24,7 +24,7 @@
 use crate::check::{nat_big_op, nat_bytes, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
-use crate::kept::{Fields, Pairs};
+use crate::kept::{Equals, Fields, Pairs};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
 use orleans_nat as nat;
@@ -100,6 +100,7 @@ pub struct K2 {
     /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
     eager: bool,
     pairs: Pairs,
+    equals: Equals,
     fields: Fields,
     /// Each value's weak-head normal form, or 0.
     full: Vec<u32>,
@@ -227,6 +228,7 @@ impl K2 {
             reason: 0,
             eager: false,
             pairs: Pairs::new(),
+            equals: Equals::new(),
             fields: Fields::new(),
             full: Vec::new(),
             recs: Vec::new(),
@@ -270,6 +272,7 @@ impl K2 {
             self.has_data = false;
             self.heap.reset();
             self.pairs.clear();
+            self.equals.clear();
             self.fields.clear();
             self.full.truncate(0);
             self.recs.truncate(0);
@@ -1760,9 +1763,15 @@ impl K2 {
         if found == 1 || found == 2 && !self.eager {
             return Ok(found == 1);
         }
+        if self.equals.are_one(a, b) {
+            return Ok(true);
+        }
         self.counts[SAME] += 1;
         self.step(depth)?;
         let r = self.same_new(s, env, a, b, depth)?;
+        if r {
+            self.equals.join(a, b);
+        }
         if r || !self.eager {
             self.pairs.put(pair, if r { 1 } else { 2 }, self.fuel);
         }
@@ -1997,6 +2006,9 @@ impl K2 {
                 let found = self.pairs.get(pair, self.fuel);
                 if found == 1 || found == 2 && !self.eager {
                     return Ok(found == 1);
+                }
+                if self.equals.are_one(x, y) {
+                    return Ok(true);
                 }
                 let shape = self.same_shape(s, env, x, y, depth)?;
                 if shape != 0 {

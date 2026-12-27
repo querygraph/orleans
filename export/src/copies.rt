@@ -460,7 +460,7 @@ mod tests {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                let i = (x >> 20) as u32 % [9, 33, 64, 128][(x >> 50) as usize & 3];
+                let i = ((x >> 20) % [9, 33, 64, 128][(x >> 50 & 3) as usize]) as u32;
                 if x >> 40 & 3 != 0 {
                     a = a.with(Set::one(i));
                 }
