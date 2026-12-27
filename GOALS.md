@@ -1424,6 +1424,25 @@ the whole file and keep their types and normal forms with them, 10.7 GB. It take
 EPYC 9R14, half an instruction a cycle. So its way saves instructions and not time, as every larger table
 did here.
 
+**Parallel replay, 2026-12-27.** [The replay check](experiments/replay616/check.py)
+puts a reference to a nested inductive in a
+type argument that vanishes on reduction. It pairs each cycle with an acyclic control, through
+zero, one or 32 aliases, in both declaration orders. Three more inputs change where a malformed
+prerequisite is scheduled. The default checker and K0 agreed with Lean 4.38.0-rc2
+on one and eight workers in all 120 checks for each of `756a4fb`, `21b6218`, `c1db6e8` and the
+profiled `7d97cd4`.
+
+**Accounting for each verdict, 2026-12-27.** The old check against both Leans
+could lose a row and still pass. The Arena check could pass a timeout, a new
+decline or an empty table. [Tests with synthetic answers](tools/test_verdicts.py)
+reproduced these failures. Both checks now stop on missing answers. Only the
+four Arena cases marked unknown may be declined. A fresh reference file is
+written only after both Leans have answered. On the universe level change
+(`fe7800155d57`), all 114 cases agreed with both Leans. The Arena run with
+eight workers on 505 cases had four known declines, no wrong answers and
+four files that took at least five seconds. The 15 generated replay cases gave
+the same verdicts as Lean in all 120 checks.
+
 **K1 is taken out, 2026-12-27.** The closure kernel (`k1.rt`, `value.rt`, 2,900 lines) was an experiment
 that lost to K2 and gave no verdict. The last version with it is `6957560`; what it taught is above, and in
 sections 7, 15 and 16 of DESIGN.md. One switch says now which kernels run: `ORLEANS_KERNELS=k0` or `both`,
