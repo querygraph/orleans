@@ -1245,6 +1245,7 @@ impl Values {
 
 #[cfg(test)]
 mod tests {
+    use std::{assert, panic};
     use super::{Values, V_LAM, V_NEU};
     use crate::level::Levels;
     use crate::term::Terms;

@@ -187,6 +187,7 @@ impl Fields {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{Equals, Fields, Pairs, MANY};
 
     #[test]

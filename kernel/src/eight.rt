@@ -224,6 +224,7 @@ impl Eight {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::*;
 
     fn words(e: Eight) -> [u32; 8] {

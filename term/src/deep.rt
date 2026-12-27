@@ -289,6 +289,7 @@ fn outside(a: Option<Set>) -> Option<Set> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{Deep, Set, both, outside};
     use crate::expr::{self, INEXACT, Kind, Node};
 

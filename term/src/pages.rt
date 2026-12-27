@@ -181,6 +181,7 @@ fn map(count: usize) -> *mut u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{HUGE, LEAST, Pages};
 
     /// Zeros of every size are zeros, keep what is written, and go where they came from.

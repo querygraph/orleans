@@ -1358,6 +1358,7 @@ impl Levels {
 
 #[cfg(test)]
 mod tests {
+    use std::{assert, panic};
     use super::{Classes, Entry, Levels, copy_entry, insert_entry, name_cmp, norm_add_const, norm_add_node, norm_add_var, norm_eq, ordered_insert, place, subset, subsumption};
     use orleans_term::level::{IMAX, MAX, PARAM, SUCC, ZERO};
     use orleans_term::Store;

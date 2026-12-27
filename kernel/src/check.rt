@@ -64,8 +64,19 @@ pub mod reject {
 }
 
 /// How deep the checker's functions call each other before the file is declined. Lean goes by
-/// what is left of its stack.
+/// what is left of its stack, and so does `room`.
 const DEPTH: u32 = 200_000;
+/// What has to be left of the stack for what doesn't look: a walk of `term.rt` counts to 500,000,
+/// 280 bytes a level, and may begin a second one to lift an argument, which is 267 MB; the rest is
+/// for the calls between two looks.
+const RESERVE: usize = 384 << 20;
+
+/// Where the thread's stack is now: an address in the frame of the function that this goes into.
+#[inline(always)]
+fn frame() -> usize {
+    let here = 0u8;
+    core::ptr::from_ref(&here).addr()
+}
 pub const NONE: u32 = 0xffff_ffff;
 /// `LEAN_NAT_MAX_SIZE_DEFAULT`: 128 MiB.
 /// A declaration that made more terms than this gives its tables' memory back when the next
@@ -708,6 +719,8 @@ pub struct Checker {
     /// `m_eager_reduce`.
     eager: bool,
     depth: u32,
+    /// The stack may not grow below this address, or it is 0 if nobody has said how much there is.
+    floor: usize,
     pub known: Known,
     pub nat_ops: Vec<u32>,
     dont_care: u32,
@@ -848,6 +861,7 @@ impl Checker {
             params: Vec::new(),
             eager: false,
             depth: 0,
+            floor: 0,
             known,
             nat_ops,
             dont_care: NONE,
@@ -1062,6 +1076,16 @@ impl Checker {
         self.terms.look(s, e)
     }
 
+    /// The term inside all `mdata` around it. A loop, since a file can have any number of them.
+    fn without_mdata(&self, s: &Store, of: u32) -> (u32, Tm) {
+        let (mut e, mut t) = (of, self.look(s, of));
+        while t.kind == MDATA {
+            e = t.a;
+            t = self.look(s, e);
+        }
+        (e, t)
+    }
+
     fn down(&mut self) -> Result<(), Stop> {
         self.depth += 1;
         if self.soft != 0 && self.terms.made_count() > self.soft {
@@ -1069,7 +1093,18 @@ impl Checker {
             self.soft_hit = true;
             return Err(Stop::Later);
         }
-        if self.depth > DEPTH { Err(Stop::TooDeep) } else { Ok(()) }
+        if self.depth > DEPTH { Err(Stop::TooDeep) } else { self.room() }
+    }
+
+    /// Whether there is stack to go deeper.
+    #[inline(always)]
+    fn room(&self) -> Result<(), Stop> {
+        if frame() < self.floor { Err(Stop::TooDeep) } else { Ok(()) }
+    }
+
+    /// Says how much stack this thread has below its caller's frame.
+    pub fn has_stack(&mut self, bytes: usize) {
+        self.floor = frame().saturating_sub(bytes.saturating_sub(RESERVE));
     }
 
     pub fn equal(&mut self, s: &Store, t: u32, u: u32) -> Result<bool, Stop> {
@@ -2071,7 +2106,7 @@ impl Checker {
         } else if t.kind == NAT {
             format!("{}", ((t.b as u64) << 32) | t.a as u64)
         } else if t.kind == MDATA {
-            self.show(s, t.a, depth)
+            self.show(s, t.a, depth - 1)
         } else {
             String::from("<lit>")
         }
@@ -2108,12 +2143,10 @@ impl Checker {
 
     /// `whnf_core_cached` of Lean 4.38, where the term after a beta, iota or `let` step gets no
     /// entry in the table (`update` is false); in Lean 4.37 every term gets one.
-    fn whnf_core_cached(&mut self, s: &Store, env: &Env, e: u32, cheap_rec: bool, cheap_proj: bool, update: bool) -> Result<u32, Stop> {
-        let t = self.look(s, e);
+    fn whnf_core_cached(&mut self, s: &Store, env: &Env, of: u32, cheap_rec: bool, cheap_proj: bool, asked: bool) -> Result<u32, Stop> {
+        let (e, t) = self.without_mdata(s, of);
         let after = !self.v438;
-        if t.kind == MDATA {
-            return self.whnf_core_cached(s, env, t.a, cheap_rec, cheap_proj, update || after);
-        }
+        let update = asked || after && e != of;
         if t.kind == FVAR {
             if !self.is_let_fvar(s, e) {
                 return Ok(e);
@@ -2406,11 +2439,8 @@ impl Checker {
     }
 
     /// `whnf`.
-    pub fn whnf(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
-        let t = self.look(s, e);
-        if t.kind == MDATA {
-            return self.whnf(s, env, t.a);
-        }
+    pub fn whnf(&mut self, s: &Store, env: &Env, of: u32) -> Result<u32, Stop> {
+        let (e, t) = self.without_mdata(s, of);
         if t.kind == FVAR {
             if !self.is_let_fvar(s, e) {
                 return Ok(e);
@@ -2421,6 +2451,9 @@ impl Checker {
         if let Some(r) = self.map_find(s, WHNF, e)? {
             return Ok(r);
         }
+        // `reduce_nat` asks for the arguments' normal forms, and in a term that never ends for
+        // theirs, and so on. Such levels are small, and there may be a million before a verdict.
+        self.room()?;
         let mut t = e;
         loop {
             let t1 = self.whnf_core(s, env, t, false, false)?;
@@ -3441,5 +3474,59 @@ impl Checker {
             return Err(Stop::Reject(reject::DEF_MISMATCH));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert, panic, thread};
+    use super::*;
+
+    /// `Prop` in as many `mdata`, and `Prop`.
+    fn wrapped(times: u32) -> (Store, u32, u32) {
+        let mut store = Store::new();
+        let Ok(prop) = store.sort(0) else { panic!() };
+        let mut e = prop;
+        let mut k = 0;
+        while k < times {
+            let Ok(next) = store.mdata(e) else { panic!() };
+            e = next;
+            k += 1;
+        }
+        store.freeze();
+        (store, e, prop)
+    }
+
+    fn nothing() -> Env {
+        Env { pos: Vec::new(), quot: NEVER, rec_of: Vec::new(), aux: Vec::new(), failed: AtomicUsize::new(usize::MAX) }
+    }
+
+    /// Nothing counts these, so a call for each would run out of stack.
+    #[test]
+    fn a_million_mdata_are_passed_in_a_loop() {
+        let (store, e, prop) = wrapped(1_000_000);
+        let env = nothing();
+        let Ok(mut checker) = Checker::new(&store, known(&store)) else { panic!() };
+        assert!(checker.whnf(&store, &env, e) == Ok(prop));
+        assert!(checker.whnf_core(&store, &env, e, false, false) == Ok(prop));
+    }
+
+    /// Fewer levels than `DEPTH`, in less stack than they need.
+    #[test]
+    fn a_term_too_deep_for_the_stack_is_declined() {
+        let (store, e, prop) = wrapped(DEPTH / 2);
+        let (deep, flat) = thread::scope(|scope| {
+            let handle = scope.spawn_with_stack(64 << 20, || {
+                let env = nothing();
+                let Ok(mut checker) = Checker::new(&store, known(&store)) else { panic!() };
+                checker.has_stack(RESERVE + (8 << 20));
+                let deep = checker.infer_type_core(&store, &env, e, false);
+                checker.depth = 0;
+                (deep.err(), checker.infer_type_core(&store, &env, prop, false).err())
+            });
+            handle.join()
+        });
+        assert!(deep == Some(Stop::TooDeep));
+        assert!(flat == None);
     }
 }

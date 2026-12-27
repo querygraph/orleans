@@ -1162,6 +1162,7 @@ impl Terms {
 
 #[cfg(test)]
 mod tests {
+    use std::{assert, panic};
     use super::{Terms, APP, BVAR, LAM};
     use crate::level::Levels;
     use orleans_term::Store;

@@ -19,16 +19,20 @@ repositories; Rattle's entries are reports.
 
 ## rat
 
-- **`rat run` can't give a program a file.** rat's container has no mounts, and a program runs in
-  `/tmp` as nobody, so a program that reads an input (here a 0.8 GB export) can only be run by
-  copying the executable from `.rat/` into another container. Orleans does that in
-  `tools/bench.sh`. To do in rat: `rat run --with FILE` (copy a file in beside the program), or
-  `rat build --out PATH`.
+- **`rat run` couldn't give a program a file.** rat's container has no mounts, and a program runs in
+  `/tmp` as nobody. Since 2026-12-27 (rat `ff3cac2`) `rat run --with FILE... -- ARGUMENTS` puts copies
+  of files beside the program: `rat run --release --with ../lean.ndjson -- check lean.ndjson 8`. Not yet
+  tried with Mathlib's 6.7 GB, and `tools/bench.sh` still copies the program into another container,
+  for its own versions of slean and Gruszka are there.
 - **rat's container has 8 CPUs** (`NanoCpus` 8e9) on a 16-CPU Docker VM, so timings there are not
   comparable with a plain container's. Worth saying in `rat run --help`.
-- **No profile for a release build.** There are function names but no line tables (Rattle's own
-  limit), and `perf annotate` crashed on the executable; `#[inline(never)]` and `perf report` were
-  the only way to see where the reader's time went.
+- **No line tables in a release build** (Rattle's own limit), and `perf annotate` crashed on the
+  executable; `#[inline(never)]` and `perf report` were the only way to see where the reader's time
+  went.
+- **`rat build --release` can't pass on a profile** (see "a profile of one's own program" below). A
+  key for the program's package would do. Only `tools/arena-build.sh` builds Orleans with one.
+- **A failed assertion says nothing in `rat test`** (see "what a failed assertion says" below). The
+  rat session has taken a hint into its work.
 
 ## Rattle
 
@@ -121,3 +125,40 @@ unnecessary or sound:
 - A rule for `remap_pages` that says that the bytes it adds are zeros. Today they are uninitialized
   (`remapped` in `logic/sep/src/Operations/Allocation.antt`), and Linux gives nothing but zeros for
   an anonymous mapping. `Pages::zeros` relies on Linux there, and says so.
+
+## Rattle: a profile of one's own program (2026-12-27)
+
+`rattle build -O3 --profile FILE` goes by what ran when the program was last measured: it inlines the
+calls that ran most, keeps in registers what the usual way uses, and lays that way out straight. A
+stale or wrong profile costs only speed. Yet there is no tool that makes one for a program other than
+the compiler. `tools/profile/counting.patch` is written for it alone, and its README says that a
+counter in each block would break contracts in the code that lays out and links functions.
+
+`tools/profile.sh` gets around it with that patch: it builds the compiler's `build` step, 190 crates
+without the prover, which takes 17 seconds on one thread, and with it a copy of Orleans that has the
+module in which the link puts its counters. What it did for Orleans is in GOALS.md.
+
+A compiler that counts could be published beside the usual one. Its verdicts wouldn't matter, since
+only a profile comes out of it. `rat profile` could then make one for any program, by running its
+tests or a command.
+
+## Rattle: what a failed assertion says (2026-12-27)
+
+In a plain crate `assert!` and `panic!` print nothing, by design: `core`'s macros only stop the
+program, and a test that fails says `failed` and no more. With `use std::{assert, panic};` at the top
+of a test module they are `std`'s, and `rat test` prints "panicked: assertion failed: next(1) == 3".
+Orleans's test modules have that line now. The guide could say so where it introduces tests.
+
+A stack that overflows ends the process with SIGTRAP and no message, and a panic in a plain crate with
+SIGILL. Neither says which it was: exit code 133 is the stack, 132 the panic.
+
+## Rattle: smaller things seen in Orleans's inner loops (2026-12-27)
+
+- A comparison of 32 bytes and its `to_bitmask()` become one `vpmovmskb` only inside a loop, and only
+  if nothing else is put into the bits in the same expression.
+- There is nothing like `vptest`: "are these two blocks equal" goes through a mask.
+- `Simd::swizzle_dyn` adds a constant to the indices first, so that those above 15 give zeros. Where
+  the indices are known to be small, that addition is lost.
+- `Simd::from_array` of four words loaded from four places is no better than four plain loads.
+- An `asm fn` runs its reference body, not its machine code, in a build without proofs, so its speed
+  can't be tried before it is proved.

@@ -736,5 +736,5 @@ d. Point 12 and 13 throughout, not at the end: every step is run in mode 2 on al
    before it is kept.
 
 Not proposed: a budget on comparing arguments, proofs left uncompared, a proof reduced as a
-major premise, profile-guided builds (Rattle has none), huge pages (the library has no
-`madvise`; a gap for Rattle, in UPSTREAM.md's terms).
+major premise. Profile-guided builds and huge pages stood here too, as things that Rattle can't do.
+Both were wrong, and Orleans has both since: `tools/profile.sh`, and `Pages` in `term/src/pages.rt`.

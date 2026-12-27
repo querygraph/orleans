@@ -649,6 +649,7 @@ unsafe fn read(scan: &mut Scan, batch: &mut Batch, from: usize, line: *const u8)
 
 #[cfg(test)]
 mod tests {
+    use std::assert;
     use super::{digits, function_types, functions, operands, rows, Between};
     use crate::record::{Batch, Record, Tag};
     use crate::scan::Scan;
