@@ -1712,6 +1712,21 @@ inductive type as well: 13 of the 46 files that it made for that are accepted (D
 (The build that was timed has the code of the last column, switched off.) *Giving the pages back is dropped*: Mathlib takes 0.17 ± 0.05 s longer. It does what it was made for, and saves Linux 1.0 s of processor time. But the thread that asks ahead then stays within 40 chunks of the others, the file comes as slowly as they read it, and they check
 nearly twice as much in the file's order, which is dearer than the plan's: 2.4 s more. If it comes back, the asking mustn't wait for the giving.
 
+**What has been read goes back to Linux after all, 2026-12-28, 15:42.** Now a thread that has done a chunk does it, and nobody waits (DESIGN.md 18.2, 18.5). Our VM has 60 GB and can't show what a full memory costs, so this was timed on GitHub's runners, as the user decided: 4 processors on 2 cores and 16 GB.
+The branch `trials` has the job (`tools/trial/`). A runner's own disk is too slow, so the file lies on one made of compressed memory that answers a millisecond late, and comes in 3.7 to 4.3 s, as in the Arena. Other files fill the memory before each run but for 2.6 GB: in pieces of 64 KB (`small`), or page by page in
+no order, so that Linux has to move others for each huge page (`scattered`). Mathlib, every run accepted, medians, and the mean difference in the same round:
+
+| rounds and processor | `ad8dbb4` | what has been read goes back | and one thread makes the pages | `ece6885` |
+| --- | --- | --- | --- | --- |
+| 12 `small`, Xeon 6975P-C | 13.46 s | −0.42 ± 0.05 | −0.40 ± 0.04 | |
+| 8 `scattered`, the same | 14.09 s | −0.47 ± 0.09 | −0.48 ± 0.09 | +2.39 ± 0.08 |
+| 8 `scattered`, Xeon 6973P-C | 15.28 s | −0.50 ± 0.10 | −0.48 ± 0.08 | +2.65 ± 0.11 |
+| all processors' time, the first row | 53.4 s | −1.57 ± 0.18 | −1.51 ± 0.14 | |
+| of that Orleans's in Linux | 5.1 s | −0.95 ± 0.14 | −1.00 ± 0.07 | |
+| huge pages refused, by row | 578, 498, 421 | 0, 3, 13 | 16, 28, 13 | –, 475, 672 |
+
+The first is quicker in every one of the 28 rounds, by 0.46 ± 0.04 s or 3%, and stays. The second saves nothing more, so it is left out. `ad8dbb4` itself takes 15% less time here than `ece6885`. With four processors nobody waits for the disk, so that is processor time: 8 to 10 s of 64 to 70.
+
 **The checks of this version, 2026-12-28, 14:17.** The whole set of checks ran on this very program, all 24 steps, from 12:34 to 13:57 with a pause for PluPlu's timing, and nothing is accepted that Lean refuses but for the true equations above. The Arena's 505 tests as of `0f1680b` have no wrong outcome, whether everything is offered to K2 early or not.
 3,409 files of others (con-leche, pestka, con-ron, pestycyd, Gruszka, the reports about Lean's kernel, literals made with themselves) get the verdict of `0ef2d6a` in six ways of running Orleans, and the first reader's 28 sets, 91,678 files, in three.
 Of 432,915 changed copies of Lean's library and 6,886 of `Init` K2 accepts none that K0 or Lean refuses. Of 135 files about today's small faults one ends otherwise than with `0ef2d6a`: a power too large for Lean in a constructor's type, as above.
@@ -1830,7 +1845,7 @@ by its nature.
 ### Next
 
 1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena: 7.52 s on a slow machine that day, 6.00 s the run before, where Corn takes 5.74 and PluPlu 5.80. What decides is processor time, 54 s to Corn's 36. 13 of ours are Linux's, on a machine
-   with hardly any free memory (above). In the next version the threads read the file themselves. Giving back what has been read has to be made without a wait first (branch `give-back-3`). The rest goes to memory that isn't in a cache, a quarter to the reader.
+   with hardly any free memory (above). Since `ad8dbb4` the threads read the file themselves, and then what has been read goes back to Linux. The rest goes to memory that isn't in a cache, a quarter to the reader.
    Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576 values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
    The Arena ranks by instructions: at 178.4 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory and one thread 162 G: 30 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
