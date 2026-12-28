@@ -6,41 +6,63 @@
 //! is then a proof of `False` that Lean accepts. This module is not a port of anything in Lean:
 //! it is the check Lean leaves out, and the program runs it only when asked (`--lean=format`).
 //!
-//! For each such name that the file declares, a fingerprint is taken of everything its meaning
+//! For each such name that the file declares, a print is taken of everything its meaning
 //! rests on: its declaration, and every declaration reached from it through types and through
 //! the values of definitions. A theorem's proof and an opaque constant's value aren't followed,
 //! since the kernel never unfolds them, and a recursor's rules aren't, since `inductive`
 //! generates them again. Names of binders, hints and metadata around declarations aren't part
-//! of it. The fingerprint has to be one of those taken from Lean's own library (`PINS`).
+//! of it. The print has to be one of those taken from Lean's own library (`PINS`).
 //!
-//! A fingerprint is two 64-bit sums of mixed words under two seeds. It isn't a cryptographic
-//! hash: it stops what the Arena's tests forge, and somebody who searches for a collision on
-//! purpose could find one.
+//! A print is the first 128 bits of a SHA-256. Each declaration is written as words that say all
+//! of it and nothing of how the file numbers things (`Text`), and is hashed; a name's print is
+//! the hash of the hashes of all that is reached from it. So whoever wants another `Nat.add` to
+//! pass has to find a second text for one of some eighty prints, and nobody knows how to do that
+//! in fewer than 2^121 tries. `tools/pins.py` describes the words, and works the prints out from
+//! a file without this program.
 
 use orleans_term::decl::{PARTIAL, UNSAFE};
+use orleans_term::expr::Kind;
+use orleans_term::level::{IMAX, MAX, PARAM, SUCC};
 use orleans_term::{DeclKind, Store};
+use std::mem;
 use crate::check::find_name;
+use crate::sha256::Sha256;
 
 const NONE: u32 = 0xffff_ffff;
 
-const SEED_A: u64 = 0x243f_6a88_85a3_08d3;
-const SEED_B: u64 = 0x1319_8a2e_0370_7344;
+/// The tags of the objects of a text, the first of an object's four words. `LEVEL` and `TERM`
+/// are the first of as many as there are kinds of them.
+const BYTES: u32 = 1;
+const NAME: u32 = 2;
+const NUMBER: u32 = 3;
+const LEVEL: u32 = 4;
+const LIST: u32 = 9;
+const TERM: u32 = 16;
+/// The tags of what a text says of its objects at the end; `DECLARED` is the first of eight.
+const DECLARED: u32 = 64;
+const TERMS: u32 = 80;
+const COUNTS: u32 = 81;
+const NAMES: u32 = 82;
+const UNKNOWN: u32 = 96;
+/// And three that no text has: what the store has under an id of its own.
+const NAME_ID: u32 = 97;
+const LEVEL_ID: u32 = 98;
+const TERM_ID: u32 = 99;
 
-fn mix(a: u64, b: u64) -> u64 {
-    let mut x = (a.rotate_left(23) ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    x ^= x >> 29;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^ (x >> 32)
-}
+/// How many numbers `prints` gives before it stops. Lean's own library takes some 25,000.
+const MOST: usize = 1 << 20;
 
-fn mix_bytes(start: u64, bytes: &[u8]) -> u64 {
-    let mut h = mix(start, bytes.len() as u64);
-    let mut k = 0;
-    while k < bytes.len() {
-        h = mix(h, bytes[k] as u64);
-        k += 1;
-    }
-    h
+/// The file says more of a native name than Lean's own library does.
+#[derive(Drop)]
+struct TooLong;
+
+/// What a file says of a native name.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Print {
+    Undeclared,
+    /// Too much to be what Lean's own library says.
+    TooLong,
+    Is(u64, u64),
 }
 
 /// The names the kernel treats natively, in the order of `PINS`'s first column.
@@ -85,193 +107,300 @@ pub fn native_names(store: &Store) -> Vec<u32> {
     names
 }
 
-/// Fingerprints under one seed. Hashes of names and terms are made when somebody asks, with
-/// those of their parts first; levels are few and hashed all at once. An operand is made before
-/// what holds it; one that isn't counts as nothing.
-#[derive(Drop)]
-struct Prints {
-    seed: u64,
-    names: Vec<u64>,
-    levels: Vec<u64>,
-    terms: Vec<u64>,
-    /// Which names and terms have their hash.
-    name_done: Vec<u8>,
-    term_done: Vec<u8>,
-    /// Names or terms being hashed, each above what waits for it.
-    stack: Vec<u32>,
-    /// For each name and each term, the last closure that reached it.
-    name_seen: Vec<u32>,
-    term_seen: Vec<u32>,
-    round: u32,
+/// The first 128 bits of a hash.
+type Half = [u32; 4];
+
+fn half(hash: [u32; 8]) -> Half {
+    [hash[0], hash[1], hash[2], hash[3]]
 }
 
-impl Prints {
-    fn new(store: &Store, seed: u64) -> Prints {
-        let mut prints = Prints {
-            seed,
-            names: Vec::zeroed(store.names.nodes.len()),
-            levels: Vec::new(),
-            terms: Vec::zeroed(store.nodes.len()),
-            name_done: Vec::zeroed(store.names.nodes.len()),
-            term_done: Vec::zeroed(store.nodes.len()),
-            stack: Vec::new(),
-            name_seen: Vec::zeroed(store.names.nodes.len()),
-            term_seen: Vec::zeroed(store.nodes.len()),
-            round: 0,
-        };
+/// Numbers from 1 on, each under four words.
+#[derive(Drop)]
+struct Numbers {
+    given: Vec<([u32; 4], u32)>,
+    /// Open addressing over `given`: one more than an entry's index, 0 for an empty slot. Its
+    /// length is a power of two, and at most half of it is in use.
+    slots: Vec<u32>,
+}
+
+impl Numbers {
+    fn new() -> Numbers {
+        Numbers { given: Vec::new(), slots: Vec::zeroed(1 << 8) }
+    }
+
+    /// The slot that has these words, or the empty one where they go.
+    fn slot(&self, words: [u32; 4]) -> usize {
+        let first = ((words[0] as u64) << 32 | words[1] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let second = (words[2] as u64) << 32 | words[3] as u64;
+        let hash = (first.rotate_left(29) ^ second).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mask = self.slots.len() - 1;
+        let mut at = (hash >> 32) as usize & mask;
+        while self.slots[at] != 0 && self.given[self.slots[at] as usize - 1].0 != words {
+            at = (at + 1) & mask;
+        }
+        at
+    }
+
+    /// The number under these words, or 0.
+    fn get(&self, words: [u32; 4]) -> u32 {
+        let entry = self.slots[self.slot(words)] as usize;
+        if entry == 0 { 0 } else { self.given[entry - 1].1 }
+    }
+
+    /// Puts a number under words that have none.
+    fn give(&mut self, words: [u32; 4], number: u32) {
+        if 2 * (self.given.len() + 1) > self.slots.len() {
+            self.slots = Vec::zeroed(2 * self.slots.len());
+            let mut k = 0;
+            while k < self.given.len() {
+                let slot = self.slot(self.given[k].0);
+                k += 1;
+                self.slots[slot] = k as u32;
+            }
+        }
+        let slot = self.slot(words);
+        self.given.push((words, number));
+        self.slots[slot] = self.given.len() as u32;
+    }
+}
+
+/// A declaration as words: first its objects, which are the texts, names, levels, lists and terms
+/// that it is made of, and then what it says of them. An object is four words, its tag and its
+/// parts, and a part is the number of an earlier object, 0 for none. Each object comes once, after
+/// its parts, and of a term's parts the last comes first. So the words are the same however the
+/// file numbers or repeats things, and all that they say can be read from them.
+#[derive(Drop)]
+struct Text {
+    hash: Sha256,
+    /// The number of each object, and of each name, level and term of the store that has become
+    /// one.
+    numbers: Numbers,
+    /// How many objects there are.
+    objects: u32,
+    /// The ids that wait for a number, each above the one that waits for it.
+    stack: Vec<u32>,
+    /// The names that the declaration rests on, each once.
+    reached: Vec<u32>,
+    /// How many more numbers may be given.
+    left: usize,
+}
+
+impl Text {
+    fn new(left: usize) -> Text {
+        Text { hash: Sha256::new(), numbers: Numbers::new(), objects: 0, stack: Vec::new(), reached: Vec::new(), left }
+    }
+
+    fn give(&mut self, words: [u32; 4], number: u32) -> Result<(), TooLong> {
+        if self.left == 0 {
+            return Err(TooLong);
+        }
+        self.left -= 1;
+        self.numbers.give(words, number);
+        Ok(())
+    }
+
+    fn say(&mut self, words: [u32; 4]) {
+        for word in words {
+            self.hash.word(word);
+        }
+    }
+
+    /// The number of an object, which is said if it is new.
+    fn object(&mut self, words: [u32; 4]) -> Result<u32, TooLong> {
+        let known = self.numbers.get(words);
+        if known != 0 {
+            return Ok(known);
+        }
+        self.objects += 1;
+        self.give(words, self.objects)?;
+        self.say(words);
+        Ok(self.objects)
+    }
+
+    /// The bytes of a name or a literal, by eights: the number of the last, which has those
+    /// before it as a part.
+    fn bytes(&mut self, bytes: &[u8]) -> Result<u32, TooLong> {
+        let mut last = 0;
         let mut k = 0;
-        while k < store.levels.len() {
-            let node = store.levels[k];
-            let a = node.a as usize;
-            let b = node.b as usize;
-            let tag = mix(seed, 16 + node.kind as u64);
-            let h = if node.kind == 0 {
-                tag
-            } else if node.kind == 1 {
-                mix(tag, if a < k { prints.levels[a] } else { 0 })
-            } else if node.kind == 4 {
-                mix(tag, prints.name(store, node.a))
+        while k < bytes.len() {
+            let mut eight = 0u64;
+            let mut i = 0;
+            while i < 8 && k + i < bytes.len() {
+                eight |= (bytes[k + i] as u64) << (8 * i);
+                i += 1;
+            }
+            last = self.object([BYTES, last, (eight & 0xffff_ffff) as u32, (eight >> 32) as u32])?;
+            k += 8;
+        }
+        Ok(last)
+    }
+
+    /// A name, by its number; the one without components is 0.
+    fn name(&mut self, store: &Store, id: u32) -> Result<u32, TooLong> {
+        let base = self.stack.len();
+        let mut found = 0;
+        let mut k = id;
+        while k != 0 {
+            found = self.numbers.get([NAME_ID, k, 0, 0]);
+            if found != 0 {
+                break;
+            }
+            self.stack.push(k);
+            k = store.names.nodes[k as usize].pre;
+        }
+        while self.stack.len() > base {
+            let k = self.stack[self.stack.len() - 1];
+            self.stack.truncate(self.stack.len() - 1);
+            let node = store.names.nodes[k as usize];
+            found = if node.is_number() {
+                let number = node.number();
+                self.object([NUMBER, found, (number & 0xffff_ffff) as u32, (number >> 32) as u32])?
             } else {
-                mix(mix(tag, if a < k { prints.levels[a] } else { 0 }), if b < k { prints.levels[b] } else { 0 })
+                let (start, end) = node.text();
+                let text = self.bytes(&store.text[start..end])?;
+                self.object([NAME, found, text, ((end - start) & 0xffff_ffff) as u32])?
             };
-            prints.levels.push(h);
+            self.give([NAME_ID, k, 0, 0], found)?;
+        }
+        Ok(found)
+    }
+
+    /// A list of names, `at` being where the store has its length.
+    fn names(&mut self, store: &Store, at: usize) -> Result<u32, TooLong> {
+        let mut rest = 0;
+        let mut k = store.lists[at] as usize;
+        while k > 0 {
+            let first = self.name(store, store.lists[at + k])?;
+            rest = self.object([LIST, first, rest, 0])?;
+            k -= 1;
+        }
+        Ok(rest)
+    }
+
+    /// The numbers of the parts of a level or a term, 0 for a part `NONE`. Those that have no
+    /// number yet are the next to get one, and then there is nothing to return.
+    fn parts(&mut self, kind: u32, parts: [u32; 3]) -> Option<[u32; 3]> {
+        let base = self.stack.len();
+        let mut found = [0; 3];
+        let mut k = 0;
+        while k < 3 {
+            if parts[k] != NONE {
+                found[k] = self.numbers.get([kind, parts[k], 0, 0]);
+                if found[k] == 0 {
+                    self.stack.push(parts[k]);
+                }
+            }
             k += 1;
         }
-        prints
+        if self.stack.len() == base { Some(found) } else { None }
     }
 
-    /// The hash of a name.
-    fn name(&mut self, store: &Store, id: u32) -> u64 {
-        if id as usize >= self.names.len() {
-            return 0;
+    /// The last of the ids that wait, if there are more than `base` and it has no number yet.
+    fn next(&mut self, kind: u32, base: usize) -> Option<u32> {
+        while self.stack.len() > base {
+            let id = self.stack[self.stack.len() - 1];
+            if self.numbers.get([kind, id, 0, 0]) == 0 {
+                return Some(id);
+            }
+            self.stack.truncate(self.stack.len() - 1);
         }
-        self.stack.truncate(0);
+        None
+    }
+
+    fn level(&mut self, store: &Store, id: u32) -> Result<u32, TooLong> {
+        let base = self.stack.len();
         self.stack.push(id);
-        while self.stack.len() > 0 {
-            let k = self.stack[self.stack.len() - 1] as usize;
-            if self.name_done[k] != 0 {
-                self.stack.truncate(self.stack.len() - 1);
-                continue;
-            }
-            let h = if k == 0 {
-                mix(self.seed, 1)
-            } else {
-                let node = store.names.nodes[k];
-                let known = (node.pre as usize) < k;
-                if known && self.name_done[node.pre as usize] == 0 {
-                    self.stack.push(node.pre);
-                    continue;
-                }
-                let pre = if known { self.names[node.pre as usize] } else { 0 };
-                if node.is_number() {
-                    mix(mix(pre, 2), node.number())
-                } else {
-                    let (start, end) = node.text();
-                    mix_bytes(mix(pre, 3), &store.text[start..end])
-                }
+        while let Some(k) = self.next(LEVEL_ID, base) {
+            let node = store.levels[k as usize];
+            let parts = match node.kind {
+                SUCC => [node.a, NONE, NONE],
+                MAX | IMAX => [node.a, node.b, NONE],
+                _ => [NONE; 3],
             };
-            self.names[k] = h;
-            self.name_done[k] = 1;
+            if let Some([a, b, _]) = self.parts(LEVEL_ID, parts) {
+                let a = if node.kind == PARAM { self.name(store, node.a)? } else { a };
+                let found = self.object([LEVEL + node.kind, a, b, 0])?;
+                self.give([LEVEL_ID, k, 0, 0], found)?;
+            }
         }
-        self.names[id as usize]
+        Ok(self.numbers.get([LEVEL_ID, id, 0, 0]))
     }
 
-    /// Whether the operand `part` of the term `of` waits for its hash; if so it is next.
-    fn waits(&mut self, of: usize, part: u32) -> bool {
-        let waits = (part as usize) < of && self.term_done[part as usize] == 0;
-        if waits {
-            self.stack.push(part);
-        }
-        waits
-    }
-
-    /// The hash of the operand `part` of the term `of`.
-    fn part(&self, of: usize, part: u32) -> u64 {
-        if (part as usize) < of { self.terms[part as usize] } else { 0 }
-    }
-
-    /// The hash of a term.
-    fn term(&mut self, store: &Store, id: u32) -> u64 {
-        if id as usize >= store.nodes.len() {
-            return 0;
-        }
-        if self.term_done[id as usize] != 0 {
-            return self.terms[id as usize];
-        }
-        // `name` has the stack to itself, so the terms that wait are kept here meanwhile.
-        let mut waiting: Vec<u32> = Vec::new();
-        waiting.push(id);
-        while waiting.len() > 0 {
-            let k = waiting[waiting.len() - 1] as usize;
-            if self.term_done[k] != 0 {
-                waiting.truncate(waiting.len() - 1);
-                continue;
-            }
-            let node = store.nodes[k];
-            let kind = node.head & 15;
-            self.stack.truncate(0);
-            let mut wait = false;
-            if kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 11 {
-                wait = self.waits(k, node.a);
-            }
-            if kind == 3 || kind == 4 || kind == 5 || kind == 6 {
-                wait = self.waits(k, node.b) || wait;
-            }
-            if kind == 6 || kind == 7 {
-                wait = self.waits(k, node.c) || wait;
-            }
-            if wait {
-                waiting.extend_from_slice(&self.stack);
-                continue;
-            }
-            let tag = mix(self.seed, 32 + kind as u64);
-            let a = node.a as usize;
-            let b = node.b as usize;
-            let h = if kind == 0 {
-                mix(tag, node.a as u64)
-            } else if kind == 1 {
-                mix(tag, if a < self.levels.len() { self.levels[a] } else { 0 })
-            } else if kind == 2 {
-                let mut h = mix(tag, self.name(store, node.a));
-                if b < store.lists.len() {
-                    let n = store.lists[b] as usize;
-                    h = mix(h, n as u64);
-                    let mut i = 0;
-                    while i < n && b + 1 + i < store.lists.len() {
-                        let level = store.lists[b + 1 + i] as usize;
-                        h = mix(h, if level < self.levels.len() { self.levels[level] } else { 0 });
-                        i += 1;
+    fn term(&mut self, store: &Store, id: u32) -> Result<u32, TooLong> {
+        let base = self.stack.len();
+        self.stack.push(id);
+        while let Some(k) = self.next(TERM_ID, base) {
+            let node = store.nodes[k as usize];
+            let kind = node.kind();
+            let parts = match kind {
+                Kind::App | Kind::Lam | Kind::Pi => [node.a, node.b, NONE],
+                Kind::Let => [node.a, node.b, node.c],
+                Kind::Proj => [node.c, NONE, NONE],
+                Kind::MData => [node.a, NONE, NONE],
+                _ => [NONE; 3],
+            };
+            let Some([a, b, c]) = self.parts(TERM_ID, parts) else { continue };
+            let [a, b, c] = match kind {
+                Kind::BVar => [node.a, 0, 0],
+                Kind::Sort => [self.level(store, node.a)?, 0, 0],
+                Kind::Const => {
+                    self.reach(node.a)?;
+                    let name = self.name(store, node.a)?;
+                    let levels = node.b as usize;
+                    let mut rest = 0;
+                    let mut i = store.lists[levels] as usize;
+                    while i > 0 {
+                        let first = self.level(store, store.lists[levels + i])?;
+                        rest = self.object([LIST, first, rest, 0])?;
+                        i -= 1;
                     }
+                    [name, rest, 0]
                 }
-                h
-            } else if kind == 3 || kind == 4 || kind == 5 {
-                mix(mix(tag, self.part(k, node.a)), self.part(k, node.b))
-            } else if kind == 6 {
-                mix(mix(mix(tag, self.part(k, node.a)), self.part(k, node.b)), self.part(k, node.c))
-            } else if kind == 7 {
-                mix(mix(mix(tag, self.name(store, node.a)), node.b as u64), self.part(k, node.c))
-            } else if kind == 8 {
-                mix(mix(tag, node.a as u64), node.b as u64)
-            } else if kind == 11 {
-                mix(tag, self.part(k, node.a))
-            } else {
-                // A large number, a string, a byte array: its bytes.
-                if a <= store.text.len() && b <= store.text.len() - a {
-                    mix_bytes(tag, &store.text[a..a + b])
-                } else {
-                    tag
+                Kind::Proj => {
+                    self.reach(node.a)?;
+                    [self.name(store, node.a)?, node.b, a]
                 }
+                Kind::Nat => [node.a, node.b, 0],
+                Kind::BigNat | Kind::Str | Kind::Bytes => {
+                    let start = node.a as usize;
+                    [self.bytes(&store.text[start..start + node.b as usize])?, node.b, 0]
+                }
+                _ => [a, b, c],
             };
-            self.terms[k] = h;
-            self.term_done[k] = 1;
+            let found = self.object([TERM + kind as u32, a, b, c])?;
+            self.give([TERM_ID, k, 0, 0], found)?;
         }
-        self.terms[id as usize]
+        Ok(self.numbers.get([TERM_ID, id, 0, 0]))
     }
 
-    /// What one declaration says, with every constant in it by name.
-    fn declaration(&mut self, store: &Store, at: usize) -> u64 {
-        let d = store.decls[at];
-        let kind: u64 = match d.kind {
+    fn reach(&mut self, name: u32) -> Result<(), TooLong> {
+        let words = [NAME_ID, name, 1, 0];
+        if self.numbers.get(words) == 0 {
+            self.give(words, 1)?;
+            self.reached.push(name);
+        }
+        Ok(())
+    }
+
+    fn reach_all(&mut self, store: &Store, at: usize) -> Result<(), TooLong> {
+        let mut k = 1;
+        while k <= store.lists[at] as usize {
+            self.reach(store.lists[at + k])?;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    /// What the declaration of a name says, with every constant in it by its name.
+    fn declaration(&mut self, store: &Store, name: u32) -> Result<(), TooLong> {
+        let own = self.name(store, name)?;
+        if !is_declared(store, name) {
+            // Lean refuses the file where such a name is used.
+            self.say([UNKNOWN, own, 0, 0]);
+            return Ok(());
+        }
+        let d = store.decls[store.decl_of[name as usize] as usize - 1];
+        let kind = match d.kind {
             DeclKind::Axiom => 1,
             DeclKind::Def => 2,
             DeclKind::Thm => 3,
@@ -281,155 +410,126 @@ impl Prints {
             DeclKind::Ctor => 7,
             DeclKind::Rec => 8,
         };
-        let mut h = mix(mix(self.seed, 64 + kind), self.name(store, d.name));
-        h = mix(h, (d.flags & (UNSAFE | PARTIAL)) as u64);
-        let p = d.params as usize;
-        let n = store.lists[p] as usize;
-        h = mix(h, n as u64);
-        let mut i = 0;
-        while i < n {
-            h = mix(h, self.name(store, store.lists[p + 1 + i]));
-            i += 1;
-        }
-        h = mix(h, self.term(store, d.ty));
-        let m = d.more as usize;
-        if d.kind == DeclKind::Def {
-            h = mix(h, self.term(store, d.value));
-        } else if d.kind == DeclKind::Quot {
-            h = mix(h, d.hint as u64);
-        } else if d.kind == DeclKind::Induct {
-            h = mix(h, store.lists[m] as u64);
-            h = mix(h, store.lists[m + 1] as u64);
-            h = mix(h, store.lists[m + 2] as u64);
-            let mut at = m + 3;
-            let mut lists = 0;
-            while lists < 2 {
-                let n = store.lists[at] as usize;
-                h = mix(h, n as u64);
-                let mut i = 0;
-                while i < n {
-                    h = mix(h, self.name(store, store.lists[at + 1 + i]));
-                    i += 1;
-                }
-                at += 1 + n;
-                lists += 1;
-            }
+        let params = self.names(store, d.params as usize)?;
+        let ty = self.term(store, d.ty)?;
+        let value = if d.kind == DeclKind::Def { self.term(store, d.value)? } else { 0 };
+        let part_of_quot = if d.kind == DeclKind::Quot { d.hint } else { 0 };
+        let said = [[DECLARED + kind, own, d.flags & (UNSAFE | PARTIAL), params], [TERMS, ty, value, part_of_quot]];
+        let more = d.more as usize;
+        let count = |k: usize| store.lists[more + k];
+        if d.kind == DeclKind::Induct {
+            let all = more + 3;
+            let ctors = all + 1 + store.lists[all] as usize;
+            let names = [NAMES, self.names(store, all)?, self.names(store, ctors)?, 0];
+            self.reach_all(store, all)?;
+            self.reach_all(store, ctors)?;
+            self.say(said[0]);
+            self.say(said[1]);
+            self.say([COUNTS, count(0), count(1), count(2)]);
+            self.say(names);
         } else if d.kind == DeclKind::Ctor {
-            h = mix(h, self.name(store, store.lists[m]));
-            h = mix(h, store.lists[m + 1] as u64);
-            h = mix(h, store.lists[m + 2] as u64);
-            h = mix(h, store.lists[m + 3] as u64);
-        } else if d.kind == DeclKind::Rec {
-            h = mix(h, store.lists[m] as u64);
-            h = mix(h, store.lists[m + 1] as u64);
-            h = mix(h, store.lists[m + 2] as u64);
-            h = mix(h, store.lists[m + 3] as u64);
-        }
-        h
-    }
-
-    fn reach(&mut self, name: u32, work: &mut Vec<u32>) {
-        let at = name as usize;
-        if at < self.name_seen.len() && self.name_seen[at] != self.round {
-            self.name_seen[at] = self.round;
-            work.push(name);
-        }
-    }
-
-    /// The names of the constants and structures in a term.
-    fn constants(&mut self, store: &Store, term: u32, work: &mut Vec<u32>) {
-        let mut stack: Vec<u32> = Vec::new();
-        stack.push(term);
-        while let Some(t) = stack.pop() {
-            let at = t as usize;
-            if at >= store.nodes.len() || self.term_seen[at] == self.round {
-                continue;
-            }
-            self.term_seen[at] = self.round;
-            let node = store.nodes[at];
-            let kind = node.head & 15;
-            if kind == 2 {
-                self.reach(node.a, work);
-            } else if kind == 3 || kind == 4 || kind == 5 {
-                stack.push(node.a);
-                stack.push(node.b);
-            } else if kind == 6 {
-                stack.push(node.a);
-                stack.push(node.b);
-                stack.push(node.c);
-            } else if kind == 7 {
-                self.reach(node.a, work);
-                stack.push(node.c);
-            } else if kind == 11 {
-                stack.push(node.a);
+            self.reach(count(0))?;
+            let ty = self.name(store, count(0))?;
+            self.say(said[0]);
+            self.say(said[1]);
+            self.say([COUNTS, count(1), count(2), count(3)]);
+            self.say([NAMES, ty, 0, 0]);
+        } else {
+            self.say(said[0]);
+            self.say(said[1]);
+            if d.kind == DeclKind::Rec {
+                self.say([COUNTS, count(0), count(1), count(2)]);
+                self.say([NAMES, count(3), 0, 0]);
             }
         }
-    }
-
-    /// The fingerprint of a name: the sum over every declaration its meaning rests on.
-    fn print(&mut self, store: &Store, name: u32) -> u64 {
-        self.round += 1;
-        let mut work: Vec<u32> = Vec::new();
-        self.reach(name, &mut work);
-        let mut sum = 0u64;
-        let mut count = 0u64;
-        while let Some(n) = work.pop() {
-            count += 1;
-            let slot = if (n as usize) < store.decl_of.len() { store.decl_of[n as usize] } else { 0 };
-            if slot == 0 {
-                // A name with no declaration: Lean rejects the file where it is used.
-                let hash = self.name(store, n);
-                sum = sum.wrapping_add(mix(mix(self.seed, 99), hash));
-                continue;
-            }
-            let at = (slot - 1) as usize;
-            sum = sum.wrapping_add(self.declaration(store, at));
-            let d = store.decls[at];
-            self.constants(store, d.ty, &mut work);
-            let m = d.more as usize;
-            if d.kind == DeclKind::Def {
-                self.constants(store, d.value, &mut work);
-            } else if d.kind == DeclKind::Induct {
-                let mut at = m + 3;
-                let mut lists = 0;
-                while lists < 2 {
-                    let n = store.lists[at] as usize;
-                    let mut i = 0;
-                    while i < n {
-                        self.reach(store.lists[at + 1 + i], &mut work);
-                        i += 1;
-                    }
-                    at += 1 + n;
-                    lists += 1;
-                }
-            } else if d.kind == DeclKind::Ctor {
-                self.reach(store.lists[m], &mut work);
-            }
-        }
-        mix(sum, count)
+        Ok(())
     }
 }
 
-/// For each native name, in `native_names`' order: whether the file declares it, and its two
-/// fingerprints.
-pub fn prints(store: &Store) -> Vec<(bool, u64, u64)> {
+/// `decl_of` ends with the last name that has a declaration.
+fn is_declared(store: &Store, name: u32) -> bool {
+    (name as usize) < store.decl_of.len() && store.decl_of[name as usize] != 0
+}
+
+/// The declarations that prints were taken of.
+#[derive(Drop)]
+struct Prints {
+    /// The hash of what each says, and the names that it rests on.
+    said: Vec<(Half, Vec<u32>)>,
+    /// One more than the index in `said` of a name's declaration, and which native names' prints
+    /// have it.
+    seen: Numbers,
+    left: usize,
+}
+
+impl Prints {
+    fn new() -> Prints {
+        Prints { said: Vec::new(), seen: Numbers::new(), left: MOST }
+    }
+
+    /// The print of a declared name, the `k`th that is asked for, from 1 on.
+    fn print(&mut self, store: &Store, name: u32, k: u32) -> Result<Half, TooLong> {
+        let mut hash = Sha256::new();
+        let mut work: Vec<u32> = Vec::new();
+        self.reach(name, k, &mut work)?;
+        while let Some(n) = work.pop() {
+            let mut at = self.seen.get([n, 0, 0, 0]) as usize;
+            if at == 0 {
+                let mut text = Text::new(self.left);
+                text.declaration(store, n)?;
+                self.left = text.left;
+                self.said.push((half(text.hash.finish()), mem::replace(&mut text.reached, Vec::new())));
+                at = self.said.len();
+                self.seen.give([n, 0, 0, 0], at as u32);
+            }
+            for word in self.said[at - 1].0 {
+                hash.word(word);
+            }
+            let mut i = 0;
+            while i < self.said[at - 1].1.len() {
+                let on = self.said[at - 1].1[i];
+                self.reach(on, k, &mut work)?;
+                i += 1;
+            }
+        }
+        Ok(half(hash.finish()))
+    }
+
+    /// Adds a name to the work for the `k`th print, unless it was there before.
+    fn reach(&mut self, name: u32, k: u32, work: &mut Vec<u32>) -> Result<(), TooLong> {
+        if self.seen.get([name, k, 0, 0]) == 0 {
+            if self.left == 0 {
+                return Err(TooLong);
+            }
+            self.left -= 1;
+            self.seen.give([name, k, 0, 0], 1);
+            work.push(name);
+        }
+        Ok(())
+    }
+}
+
+/// What the file says of each native name, in `native_names`' order.
+pub fn prints(store: &Store) -> Vec<Print> {
     prints_of(store, &native_names(store))
 }
 
 /// The same of the native names, which the caller has looked up.
-fn prints_of(store: &Store, names: &[u32]) -> Vec<(bool, u64, u64)> {
-    let mut a = Prints::new(store, SEED_A);
-    let mut b = Prints::new(store, SEED_B);
-    let mut out: Vec<(bool, u64, u64)> = Vec::new();
+fn prints_of(store: &Store, names: &[u32]) -> Vec<Print> {
+    let mut prints = Prints::new();
+    let mut out: Vec<Print> = Vec::new();
     let mut k = 0;
     while k < names.len() {
         let name = names[k];
-        if name == NONE || (name as usize) >= store.decl_of.len() || store.decl_of[name as usize] == 0 {
-            out.push((false, 0, 0));
-        } else {
-            out.push((true, a.print(store, name), b.print(store, name)));
-        }
         k += 1;
+        out.push(if name == NONE || !is_declared(store, name) {
+            Print::Undeclared
+        } else {
+            match prints.print(store, name, k as u32) {
+                Ok([a, b, c, d]) => Print::Is((a as u64) << 32 | b as u64, (c as u64) << 32 | d as u64),
+                Err(TooLong) => Print::TooLong,
+            }
+        });
     }
     out
 }
@@ -440,30 +540,81 @@ pub fn forged(store: &Store) -> u32 {
     let found = prints_of(store, &names);
     let mut k = 0;
     while k < found.len() {
-        let (declared, a, b) = found[k];
-        if declared {
-            let mut known = false;
-            let mut p = 0;
-            while p + 3 <= PINS.len() {
-                if PINS[p] == k as u64 && PINS[p + 1] == a && PINS[p + 2] == b {
-                    known = true;
-                    break;
-                }
-                p += 3;
-            }
-            if !known {
-                return names[k];
-            }
+        let is_leans = match found[k] {
+            Print::Undeclared => true,
+            Print::TooLong => false,
+            Print::Is(a, b) => is_pinned(k as u64, a, b),
+        };
+        if !is_leans {
+            return names[k];
         }
         k += 1;
     }
     NONE
 }
 
+fn is_pinned(name: u64, a: u64, b: u64) -> bool {
+    let mut k = 0;
+    while k < PINS.len() {
+        if PINS[k] == name && PINS[k + 1] == a && PINS[k + 2] == b {
+            return true;
+        }
+        k += 3;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::{assert, panic};
+    use orleans_term::Fault;
     use super::*;
+
+    fn made(made: Result<u32, Fault>) -> u32 {
+        let Ok(id) = made else { panic!() };
+        id
+    }
+
+    /// The print of `axiom Nat.{u} : ∀ x : other.7, (fun _ : other.7 => Sort (max u 0)) x`, or of the same with `imax`.
+    /// With `turned` the file has other things too, these in another order, and one of them twice.
+    fn nat(turned: bool, imax: bool) -> Print {
+        let mut store = Store::new();
+        let mut x = 0;
+        if turned {
+            let strange = made(store.name_text(0, b"strange"));
+            let level = made(store.level_param(strange));
+            made(store.sort(level));
+            x = made(store.bvar(0));
+        }
+        let u = made(store.name_text(0, b"u"));
+        let param = made(store.level_param(u));
+        let level = made(store.level_max(imax, param, 0));
+        let sort = made(store.sort(level));
+        let other = made(store.name_text(0, b"other"));
+        let seven = made(store.name_number(other, 7));
+        let of = made(store.constant(seven, &[]));
+        let function = made(store.binder(true, 0, 0, of, sort));
+        let again = if turned { made(store.constant(seven, &[])) } else { of };
+        if !turned {
+            x = made(store.bvar(0));
+        }
+        let body = made(store.app(function, x));
+        let ty = made(store.binder(false, 1, u, again, body));
+        let nat = made(store.name_text(0, b"Nat"));
+        let block = store.block();
+        let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, nat, &[u], ty, 0, &[], block) else { panic!() };
+        store.freeze();
+        prints(&store)[0]
+    }
+
+    #[test]
+    fn a_print_is_of_what_a_declaration_says() {
+        assert!(nat(false, false) == nat(true, false));
+        assert!(nat(false, true) == nat(true, true));
+        // What `tools/pins.py` says of a file with the same declaration.
+        assert!(nat(false, false) == Print::Is(17629859743677312977, 3954315143523900305));
+        assert!(nat(false, true) == Print::Is(14935094352586302260, 14336427414390833509));
+    }
 
     #[test]
     fn a_nat_that_is_an_axiom_is_not_leans() {
@@ -483,94 +634,90 @@ mod tests {
         let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, nat, &[], ty, 0, &[], block) else { panic!() };
         store.freeze();
         assert!(forged(&store) == nat);
-        // Two seeds give two different sums, and a fingerprint is the same when taken again.
-        let first = prints(&store);
-        let again = prints(&store);
-        assert!(first[0].0 && first[0].1 != first[0].2 && first[0].1 == again[0].1 && first[0].2 == again[0].2);
     }
 }
 
-/// Triples: a name's place in `native_names`, and its two fingerprints in one of Lean's own
+/// Triples: a name's place in `native_names`, and the halves of its print in one of Lean's own
 /// libraries: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1 and 4.38.0-rc2. Each line is
 /// what `orleans pins FILE --lean=format` prints for an export of `Init` or more by that Lean;
 /// `tests/arena/pins.txt` keeps all of them.
 const PINS: [u64; 234] = [
-    0, 7296185793385977140, 13097407003404075300, // Nat: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    1, 7296185793385977140, 13097407003404075300, // Nat.zero: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    2, 7296185793385977140, 13097407003404075300, // Nat.succ: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    3, 3516831157187701056, 10997803555941805002, // Nat.add: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    3, 7605774777407477815, 18306271799676004608, // Nat.add: Lean 4.38.0-rc1, 4.38.0-rc2
-    4, 12088065969980404613, 4538919686242119915, // Nat.sub: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    4, 14607718095517095865, 2544197490155813452, // Nat.sub: Lean 4.38.0-rc1, 4.38.0-rc2
-    5, 5050957046696135113, 1352072201942736550, // Nat.mul: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    5, 14165556002923059273, 2454075545837645820, // Nat.mul: Lean 4.38.0-rc1, 4.38.0-rc2
-    6, 2858358270980021491, 11030881721504656271, // Nat.pow: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    6, 14558598398806037566, 16650577213169824072, // Nat.pow: Lean 4.38.0-rc1, 4.38.0-rc2
-    7, 273182033910888336, 13592681838896198799, // Nat.gcd: Lean 4.38.0-rc1, 4.38.0-rc2
-    7, 1623036900479707619, 2611511981768591033, // Nat.gcd: Lean 4.37.0
-    7, 9074307092384559768, 6515647650851273057, // Nat.gcd: Lean 4.35.0, 4.36.0
-    7, 15721337382990077697, 7730162542151790755, // Nat.gcd: Lean 4.34.0-rc2, 4.34.1
-    8, 11660897242427309676, 10087907021310033265, // Nat.mod: Lean 4.35.0, 4.36.0, 4.37.0
-    8, 14456124534497818161, 1805307902264061904, // Nat.mod: Lean 4.38.0-rc1, 4.38.0-rc2
-    8, 16194451080981832293, 1279399153943184382, // Nat.mod: Lean 4.34.0-rc2, 4.34.1
-    9, 2318009265120440748, 2242742047621990656, // Nat.div: Lean 4.35.0, 4.36.0, 4.37.0
-    9, 2843434810130980005, 4887937256634107317, // Nat.div: Lean 4.34.0-rc2, 4.34.1
-    9, 18416617155644381917, 12106986130918783080, // Nat.div: Lean 4.38.0-rc1, 4.38.0-rc2
-    10, 6200866897436931761, 8640078219198345953, // Nat.beq: Lean 4.38.0-rc1, 4.38.0-rc2
-    10, 16641870501299098156, 14112937909357100601, // Nat.beq: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    11, 8274768507608542135, 15747090355574386362, // Nat.ble: Lean 4.38.0-rc1, 4.38.0-rc2
-    11, 9187858205875015614, 2883543737441100142, // Nat.ble: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    12, 452893282227038216, 11070242000408681450, // Nat.land: Lean 4.37.0
-    12, 11677119129329342641, 5007614661237636823, // Nat.land: Lean 4.38.0-rc1, 4.38.0-rc2
-    12, 11874734036297284004, 6259050721090344449, // Nat.land: Lean 4.35.0, 4.36.0
-    12, 12596309702600860622, 2518395419871726853, // Nat.land: Lean 4.34.0-rc2, 4.34.1
-    13, 3631168352102856826, 1871123912855372901, // Nat.lor: Lean 4.37.0
-    13, 9548288024804298898, 4076700369853001573, // Nat.lor: Lean 4.38.0-rc1, 4.38.0-rc2
-    13, 11216332608843012067, 4480635626131070947, // Nat.lor: Lean 4.35.0, 4.36.0
-    13, 14878390441990573723, 12594162595674964455, // Nat.lor: Lean 4.34.0-rc2, 4.34.1
-    14, 868380367718484911, 3447633075048546529, // Nat.xor: Lean 4.37.0
-    14, 5760117844896679416, 14950336083364278752, // Nat.xor: Lean 4.38.0-rc1, 4.38.0-rc2
-    14, 7482077361290366569, 13838522448837699488, // Nat.xor: Lean 4.35.0, 4.36.0
-    14, 15182510627039594926, 18160095021568885143, // Nat.xor: Lean 4.34.0-rc2, 4.34.1
-    15, 11524306664922908216, 1814421703338460011, // Nat.shiftLeft: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    15, 13149879751790586005, 4798555050491577104, // Nat.shiftLeft: Lean 4.38.0-rc1, 4.38.0-rc2
-    16, 5530036008480269672, 16546620045990624958, // Nat.shiftRight: Lean 4.35.0, 4.36.0, 4.37.0
-    16, 13985408062270794249, 5996629589677923915, // Nat.shiftRight: Lean 4.38.0-rc1, 4.38.0-rc2
-    16, 15098809949104754442, 9433134950172865022, // Nat.shiftRight: Lean 4.34.0-rc2, 4.34.1
-    17, 12741798008355358099, 5406702879693301633, // Bool: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    18, 12741798008355358099, 5406702879693301633, // Bool.true: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    19, 12741798008355358099, 5406702879693301633, // Bool.false: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    20, 3044444440294314599, 10649790786713553358, // String: Lean 4.35.0, 4.36.0
-    20, 5487566614610914118, 17856618561643896942, // String: Lean 4.38.0-rc1, 4.38.0-rc2
-    20, 12060529800656134005, 13874117999319188273, // String: Lean 4.34.0-rc2, 4.34.1
-    20, 18043939483936456673, 13754169367434583997, // String: Lean 4.37.0
-    21, 1885545017722694409, 7293061933138146819, // String.ofList: Lean 4.34.0-rc2, 4.34.1
-    21, 4542307925318961115, 4764596290363676688, // String.ofList: Lean 4.38.0-rc1, 4.38.0-rc2
-    21, 8263496315266951419, 3066822757927448789, // String.ofList: Lean 4.35.0, 4.36.0
-    21, 17039914139217713750, 16458565529803449085, // String.ofList: Lean 4.37.0
-    22, 1342799634196934027, 2951345489407841646, // String.mk: Lean 4.38.0-rc1, 4.38.0-rc2
-    22, 6753021695209057871, 4985560081549551699, // String.mk: Lean 4.37.0
-    22, 8359189619154808187, 14788108398927887838, // String.mk: Lean 4.34.0-rc2, 4.34.1
-    22, 15023136850050181865, 3338956622958326888, // String.mk: Lean 4.35.0, 4.36.0
-    23, 5756898091077687605, 11937401442011111396, // Char: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    23, 8233868696662684562, 16806784778669016802, // Char: Lean 4.38.0-rc1, 4.38.0-rc2
-    24, 3445810451318152551, 11745024901106398582, // Char.ofNat: Lean 4.34.0-rc2, 4.34.1
-    24, 12861778193589907487, 9948576569694677538, // Char.ofNat: Lean 4.38.0-rc1, 4.38.0-rc2
-    24, 14514387984700278204, 18001121860494080682, // Char.ofNat: Lean 4.35.0, 4.36.0, 4.37.0
-    25, 13520942746203696118, 5767460285476365066, // List: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    26, 13520942746203696118, 5767460285476365066, // List.nil: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    27, 13520942746203696118, 5767460285476365066, // List.cons: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    28, 9579178670991144144, 18367124499150200215, // ByteArray: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    28, 16450100106861725957, 9597702951983137992, // ByteArray: Lean 4.38.0-rc1, 4.38.0-rc2
-    29, 6928729227021988375, 11908683096615088828, // ByteArray.size: Lean 4.38.0-rc1, 4.38.0-rc2
-    29, 12705165717538662205, 4878045999947032427, // ByteArray.size: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    30, 2297251903276659812, 7915361701645500539, // ByteArray.getAsNat!: Lean 4.38.0-rc1, 4.38.0-rc2
-    31, 6204542836416841566, 28141227253299186, // UInt8: Lean 4.38.0-rc1, 4.38.0-rc2
-    31, 14827527129107421755, 5582081419878229179, // UInt8: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
-    32, 3604142531367793693, 4477368137868487821, // UInt8.ofNat: Lean 4.34.0-rc2, 4.34.1
-    32, 16828204444499852896, 16148970114013436483, // UInt8.ofNat: Lean 4.35.0, 4.36.0, 4.37.0
-    32, 18257478571425107378, 15103830577798213042, // UInt8.ofNat: Lean 4.38.0-rc1, 4.38.0-rc2
-    33, 17152243408831058117, 14259755724404856570, // Array: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    34, 17152243408831058117, 14259755724404856570, // Array.mk: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
-    35, 6353712453551376004, 10526414362842326164, // eagerReduce: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    0, 4811785644912183681, 5006070417098428998, // Nat: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    1, 15051383225464942019, 4943836344747146259, // Nat.zero: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    2, 14224188170681078417, 10757992986487961671, // Nat.succ: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    3, 14856625707966588202, 1048281686466355286, // Nat.add: Lean 4.38.0-rc1, 4.38.0-rc2
+    3, 17220909803948689423, 3577784415867171917, // Nat.add: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    4, 5218611534237155837, 10666636996793679953, // Nat.sub: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    4, 8554003167476205349, 17993574220853727944, // Nat.sub: Lean 4.38.0-rc1, 4.38.0-rc2
+    5, 2140697074093397186, 16557003557010533207, // Nat.mul: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    5, 7717127039027567558, 10089775543560840431, // Nat.mul: Lean 4.38.0-rc1, 4.38.0-rc2
+    6, 3424759943785867669, 608352745580460092, // Nat.pow: Lean 4.38.0-rc1, 4.38.0-rc2
+    6, 11470000462705511660, 5566276120982242046, // Nat.pow: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    7, 5503352823731661578, 2651464989625336483, // Nat.gcd: Lean 4.34.0-rc2, 4.34.1
+    7, 6159486307473208163, 4719755063782106029, // Nat.gcd: Lean 4.35.0, 4.36.0
+    7, 13295509232527896934, 2529536454640587854, // Nat.gcd: Lean 4.38.0-rc1, 4.38.0-rc2
+    7, 13990840226207469792, 12342703628464193480, // Nat.gcd: Lean 4.37.0
+    8, 1469409067832237648, 8582610417122245642, // Nat.mod: Lean 4.38.0-rc1, 4.38.0-rc2
+    8, 8316015181362258248, 13866655085386613427, // Nat.mod: Lean 4.34.0-rc2, 4.34.1
+    8, 10615524931041486107, 9348631419027367162, // Nat.mod: Lean 4.35.0, 4.36.0, 4.37.0
+    9, 5221511231241344984, 4437107154274904310, // Nat.div: Lean 4.35.0, 4.36.0, 4.37.0
+    9, 10133362440378628883, 2199478090108930931, // Nat.div: Lean 4.38.0-rc1, 4.38.0-rc2
+    9, 13947628168512540462, 11809634364577668163, // Nat.div: Lean 4.34.0-rc2, 4.34.1
+    10, 2515744446393521547, 3667349837656002266, // Nat.beq: Lean 4.38.0-rc1, 4.38.0-rc2
+    10, 9543240116275688714, 8993248950916454367, // Nat.beq: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    11, 5843320316274011132, 2281420860749821562, // Nat.ble: Lean 4.38.0-rc1, 4.38.0-rc2
+    11, 10600293391006726953, 14409995436097671342, // Nat.ble: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    12, 8979765747505988734, 8639641177838207874, // Nat.land: Lean 4.35.0, 4.36.0
+    12, 9883472039271986158, 16469584202756936743, // Nat.land: Lean 4.34.0-rc2, 4.34.1
+    12, 11267528835273496053, 2298547150336183005, // Nat.land: Lean 4.37.0
+    12, 18387006962343541780, 15815947721896323465, // Nat.land: Lean 4.38.0-rc1, 4.38.0-rc2
+    13, 6150397028523075078, 16778913269629022531, // Nat.lor: Lean 4.38.0-rc1, 4.38.0-rc2
+    13, 13224458819487886147, 18088246474039554441, // Nat.lor: Lean 4.34.0-rc2, 4.34.1
+    13, 14794468722573063557, 3622252407329541545, // Nat.lor: Lean 4.37.0
+    13, 17512353655767712398, 8274423187412650234, // Nat.lor: Lean 4.35.0, 4.36.0
+    14, 2837310499038396031, 13770444773488236091, // Nat.xor: Lean 4.38.0-rc1, 4.38.0-rc2
+    14, 4935544222410344298, 9200735691080362409, // Nat.xor: Lean 4.37.0
+    14, 8304440756582939224, 5704435908566403109, // Nat.xor: Lean 4.35.0, 4.36.0
+    14, 12129373658742817215, 8939202321499758290, // Nat.xor: Lean 4.34.0-rc2, 4.34.1
+    15, 7801595577251455779, 9884243063450392712, // Nat.shiftLeft: Lean 4.38.0-rc1, 4.38.0-rc2
+    15, 15991811730651078590, 5933452140539457730, // Nat.shiftLeft: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    16, 396770965294496405, 4113311280621314283, // Nat.shiftRight: Lean 4.34.0-rc2, 4.34.1
+    16, 9737213461479185044, 10158020727594671528, // Nat.shiftRight: Lean 4.35.0, 4.36.0, 4.37.0
+    16, 17698887785366346972, 2911974966498118449, // Nat.shiftRight: Lean 4.38.0-rc1, 4.38.0-rc2
+    17, 8345475575258848911, 8011239271609123831, // Bool: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    18, 1175557252526003729, 4170833528156275801, // Bool.true: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    19, 17070444948479730960, 15328620634841420890, // Bool.false: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    20, 5139859132783020305, 15300755247523348467, // String: Lean 4.38.0-rc1, 4.38.0-rc2
+    20, 6101294189463734734, 18128755417442138680, // String: Lean 4.37.0
+    20, 13578029370978852030, 12875974208409127411, // String: Lean 4.35.0, 4.36.0
+    20, 14784402523192205852, 11010618100317196006, // String: Lean 4.34.0-rc2, 4.34.1
+    21, 1147711932333302323, 4381252066482054276, // String.ofList: Lean 4.35.0, 4.36.0
+    21, 5942210899619025289, 3139931559974418951, // String.ofList: Lean 4.38.0-rc1, 4.38.0-rc2
+    21, 13525517406041750015, 3333418412264488457, // String.ofList: Lean 4.34.0-rc2, 4.34.1
+    21, 17684335257888246480, 8631408636390861641, // String.ofList: Lean 4.37.0
+    22, 3950927437632338457, 4122215289381396949, // String.mk: Lean 4.34.0-rc2, 4.34.1
+    22, 7553353298574959004, 11802746325264922619, // String.mk: Lean 4.37.0
+    22, 12057001637023337872, 7072380214803357944, // String.mk: Lean 4.38.0-rc1, 4.38.0-rc2
+    22, 16160188957996918182, 6834609837934007774, // String.mk: Lean 4.35.0, 4.36.0
+    23, 1242959285183533743, 11116449691787147023, // Char: Lean 4.38.0-rc1, 4.38.0-rc2
+    23, 3486221658804197333, 9632241364669963343, // Char: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    24, 13193256154401093690, 6974196037941835472, // Char.ofNat: Lean 4.35.0, 4.36.0, 4.37.0
+    24, 15553171868994104804, 2939119045012322574, // Char.ofNat: Lean 4.34.0-rc2, 4.34.1
+    24, 16034533695974746218, 3731301724942312477, // Char.ofNat: Lean 4.38.0-rc1, 4.38.0-rc2
+    25, 7080456259257701847, 15239744925443184318, // List: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    26, 4822762066753291384, 8458650186737107051, // List.nil: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    27, 16771927233985251002, 8133948482284768303, // List.cons: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    28, 7369162599032920455, 1898776701788591901, // ByteArray: Lean 4.38.0-rc1, 4.38.0-rc2
+    28, 7660196698781037407, 15965110111499389120, // ByteArray: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    29, 11597604044598316057, 11223706339042496629, // ByteArray.size: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    29, 16767942209398707296, 14378771021907612032, // ByteArray.size: Lean 4.38.0-rc1, 4.38.0-rc2
+    30, 15004566294067876338, 1015317126376451950, // ByteArray.getAsNat!: Lean 4.38.0-rc1, 4.38.0-rc2
+    31, 2284802688751057194, 392293158636455417, // UInt8: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0
+    31, 11162067364594625812, 18359018199377212994, // UInt8: Lean 4.38.0-rc1, 4.38.0-rc2
+    32, 9604313611495171334, 15107044710460002768, // UInt8.ofNat: Lean 4.34.0-rc2, 4.34.1
+    32, 11941934273853946320, 12062354373364193615, // UInt8.ofNat: Lean 4.35.0, 4.36.0, 4.37.0
+    32, 17525866104116438425, 8991409727700376169, // UInt8.ofNat: Lean 4.38.0-rc1, 4.38.0-rc2
+    33, 12075917463843558048, 13036374654033299541, // Array: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    34, 13046613055065189194, 16273443799917903491, // Array.mk: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    35, 10248752480364348482, 13569553436376233313, // eagerReduce: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
 ];

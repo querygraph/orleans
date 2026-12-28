@@ -5,7 +5,7 @@
 //! `orleans compare MARK FILE`: say of each declaration that is marked as a question what both kernels say of it.
 
 use orleans_export::{CHUNK, Failure, What, read_file_by};
-use orleans_kernel::pins::{forged, native_names, prints};
+use orleans_kernel::pins::{Print, forged, native_names, prints};
 use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, Stop, compare, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
@@ -358,14 +358,15 @@ fn main() {
             std::process::exit(if refused != 0 { 4 } else { 0 });
         }
         Ok((store, info)) if command == "pins" => {
-            // The fingerprints of the native names in this file, as lines for `PINS`.
+            // The prints of the native names in this file, as lines for `PINS`.
             let names = native_names(&store);
             let found = prints(&store);
             let mut k = 0;
             while k < found.len() {
-                let (declared, a, b) = found[k];
-                if declared {
-                    println!("    {}, {}, {}, // {}, Lean {}", k, a, b, name_of(&store, names[k]), text(&info.lean));
+                match found[k] {
+                    Print::Is(a, b) => println!("    {}, {}, {}, // {}, Lean {}", k, a, b, name_of(&store, names[k]), text(&info.lean)),
+                    Print::TooLong => println!("    // {} says more than in any Lean", name_of(&store, names[k])),
+                    Print::Undeclared => {}
                 }
                 k += 1;
             }
