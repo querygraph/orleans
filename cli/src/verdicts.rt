@@ -313,8 +313,9 @@ fn an_early_start_changes_no_verdict() {
         for chunk in [300, 4000] {
             let (early, answer) = verdict_after_early("orleans-early.ndjson", text, chunk, 2);
             assert!(answer == Some(good), "{}, chunks of {}", name, chunk);
-            // A file of one chunk is read as ever.
-            assert!(early.len() > 0 || chunk > 300 || !good, "{}: K2 has accepted nothing early", name);
+            // A file of one chunk is read as ever, and one with neither theorems nor safe definitions has nothing for K2.
+            let for_k2 = text.contains("{\"thm\":") || text.contains("\"safety\":\"safe\"");
+            assert!(early.len() > 0 || chunk > 300 || !good || !for_k2, "{}: K2 has accepted nothing early", name);
         }
     }
 }
