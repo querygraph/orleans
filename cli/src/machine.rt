@@ -15,10 +15,14 @@ const COUNTED: [(&str, &[u8]); COUNTS] = [
     ("huge pages given", b"thp_fault_alloc "),
     ("refused", b"thp_fault_fallback "),
     ("waited for", b"compact_stall "),
+    ("of these in vain", b"compact_fail "),
+    ("pages looked at to make one", b"compact_migrate_scanned "),
     ("pages taken back", b"pgsteal_kswapd "),
     ("by a thread that waited", b"pgsteal_direct "),
 ];
-const COUNTS: usize = 6;
+const COUNTS: usize = 8;
+/// What a thread can wait for, by Linux's names. Linux tells for how long some thread has.
+const WAITS: [&str; 2] = ["memory", "io"];
 
 /// The machine's times so far, and this process's own.
 #[derive(Clone, Copy, Drop)]
@@ -27,6 +31,8 @@ pub struct Times {
     /// How often a processor went from one thread to another.
     switches: u64,
     counts: [u64; COUNTS],
+    /// Milliseconds in which at least one thread waited for each of `WAITS`.
+    waits: [u64; 2],
     /// Megabytes that are free now, and that have pages of files.
     free: u64,
     files: u64,
@@ -36,7 +42,7 @@ pub struct Times {
 }
 
 impl Times {
-    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, counts: [0; COUNTS], free: 0, files: 0, own: 0, system: 0 };
+    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, counts: [0; COUNTS], waits: [0; 2], free: 0, files: 0, own: 0, system: 0 };
 
     pub fn now() -> Times {
         let mut processors = [0; KINDS];
@@ -57,6 +63,7 @@ impl Times {
                 k += 1;
             }
         }
+        let waits = [waited(WAITS[0]), waited(WAITS[1])];
         let (mut free, mut files) = (0, 0);
         if let Ok(facts) = fs::read("/proc/meminfo") {
             (free, files) = (field(line(&facts, b"MemFree:"), 1) / 1024, field(line(&facts, b"Cached:"), 1) / 1024);
@@ -66,7 +73,7 @@ impl Times {
             let rest = after_name(&stat);
             (own, system) = (10 * field(rest, 12), 10 * field(rest, 13));
         }
-        Times { processors, switches, counts, free, files, own, system }
+        Times { processors, switches, counts, waits, free, files, own, system }
     }
 
     /// What has come to them since `before`, in words. Linux may take back some of the time that a processor was idle.
@@ -84,13 +91,18 @@ impl Times {
             text.push_str(&format!(", {} {}", self.counts[k].saturating_sub(before.counts[k]), COUNTED[k].0));
             k += 1;
         }
+        k = 0;
+        while k < WAITS.len() {
+            text.push_str(&format!("{} {} ms for {}", if k == 0 { "; some thread waited" } else { "," }, self.waits[k].saturating_sub(before.waits[k]), WAITS[k]));
+            k += 1;
+        }
         text.push_str(&format!("; memory at first: {} MB free, {} MB with files", before.free, before.files));
         text
     }
 }
 
 /// What Linux says of the first processor: its name and its speed now, how many processors its chip shows and on how many
-/// cores, how large its last cache is, and whom it gives huge pages.
+/// cores, how large its last cache is, whom Linux gives huge pages, and who waits for one.
 pub fn processor() -> String {
     let Ok(facts) = fs::read("/proc/cpuinfo") else { return String::from("unknown") };
     let mut cache = 0;
@@ -100,15 +112,33 @@ pub fn processor() -> String {
     let name = std::str::from_utf8(line(&facts, b"model name\t: ")).unwrap_or("unknown");
     // The one in brackets counts.
     let huge = fs::read("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or(Vec::new());
+    let made = fs::read("/sys/kernel/mm/transparent_hugepage/defrag").unwrap_or(Vec::new());
     format!(
-        "{} at {} MHz, {} processors on {} cores, last cache {} KB, huge pages: {}",
+        "{} at {} MHz, {} processors on {} cores, last cache {} KB, huge pages: {}, made while one waits: {}",
         name,
         field(line(&facts, b"cpu MHz\t\t: "), 0),
         field(line(&facts, b"siblings\t: "), 0),
         field(line(&facts, b"cpu cores\t: "), 0),
         cache,
-        std::str::from_utf8(line(&huge, b"")).unwrap_or("unknown")
+        std::str::from_utf8(line(&huge, b"")).unwrap_or("unknown"),
+        std::str::from_utf8(line(&made, b"")).unwrap_or("unknown")
     )
+}
+
+/// The milliseconds so far in which some thread waited, by `/proc/pressure`; 0 where Linux doesn't count them.
+fn waited(on: &str) -> u64 {
+    let Ok(facts) = fs::read(format!("/proc/pressure/{}", on).as_str()) else { return 0 };
+    total(&facts) / 1000
+}
+
+/// The microseconds at the end of the line that begins with `some`.
+fn total(facts: &[u8]) -> u64 {
+    let some = line(facts, b"some ");
+    let mut at = some.len();
+    while at > 0 && some[at - 1] != b'=' {
+        at -= 1;
+    }
+    field(&some[at..], 0)
 }
 
 /// `/proc/self/stat` after the program's name, which is in parentheses with whatever is in it.
@@ -163,7 +193,7 @@ fn field(text: &[u8], gaps: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{KINDS, Times, after_name, fact, field, line, processor};
+    use super::{KINDS, Times, after_name, fact, field, line, processor, total};
 
     #[test]
     fn times_come_after_the_name() {
@@ -183,6 +213,12 @@ mod tests {
         let named = b"processor\t: 0\nmodel name\t: AMD EPYC 9R14\ncpu MHz\t\t: 3700.123\n";
         assert!(line(named, b"model name\t: ") == b"AMD EPYC 9R14" && line(named, b"none") == b"");
         assert!(field(line(named, b"cpu MHz\t\t: "), 0) == 3700 && field(b"32768K\n", 0) == 32768);
+    }
+
+    #[test]
+    fn a_wait_is_the_total_of_its_line() {
+        assert!(total(b"some avg10=0.00 avg60=1.24 avg300=0.40 total=5310472\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12\n") == 5310472);
+        assert!(total(b"") == 0 && total(b"some avg10") == 0);
     }
 
     #[test]

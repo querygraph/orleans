@@ -1155,7 +1155,8 @@ took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time
 
 *What it says of its machine*: for a file of 256 MB or more Orleans writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
 program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory
-was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28").
+was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28"). Since 28 December, 13:40, it also says how long Orleans's own threads took to read
+the file and to get the pages of the rows and of the table of copies, and for how long some thread of the machine waited for memory or for a disk, where Linux counts that (`/proc/pressure`). Those two were most of Linux's 13 s there, by a guess from the counts, and this is to tell which.
 
 ## 19. K2 for files of format 3.1 (2026-12-27)
 

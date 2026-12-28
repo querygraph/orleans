@@ -99,6 +99,8 @@ struct Chunk {
     alone: Vec<Alone>,
     /// The rows among those, once `Shelf::take` has made them.
     made: Vec<Node>,
+    /// Nanoseconds till the system had given its rows' pages.
+    paging: u64,
     /// How many of its records are rows, and how many are names.
     rows: usize,
     names: usize,
@@ -425,6 +427,7 @@ impl Chunk {
             batch,
             alone: Vec::new(),
             made: Vec::new(),
+            paging: 0,
             rows: 0,
             names: 0,
             first_row: 0,
@@ -438,6 +441,7 @@ impl Chunk {
         self.batch.clear();
         self.alone.clear();
         self.made.clear();
+        self.paging = 0;
         self.rows = 0;
         self.names = 0;
         self.bytes = lines.len();
@@ -486,6 +490,7 @@ impl Chunk {
         // rows are 0 already, and stay as they are if a chunk's first id isn't its place: they may
         // be another chunk's then, and somebody may look at them before the file is refused.
         if first_id < room && self.rows <= room - first_id {
+            let since = Instant::now();
             let end = first_id + self.rows;
             let mut id = first_id;
             while id < end {
@@ -495,6 +500,7 @@ impl Chunk {
             if self.rows > 0 {
                 rows.own(end - 1);
             }
+            self.paging = nanos(since);
         }
         true
     }
@@ -746,6 +752,9 @@ struct Course<'a> {
     /// When all this began, and how many nanoseconds later the last chunk had come.
     since: Instant,
     fetched: AtomicU64,
+    /// Nanoseconds of all threads together: to read the file, and till the system had given the pages of the rows and the table.
+    reading: AtomicU64,
+    paging: AtomicU64,
     /// How many chunks the shelf has taken: the one with this number has its turn.
     taken: AtomicUsize,
     /// Of each chunk, whether every row of it is filled in.
@@ -827,7 +836,9 @@ impl Course<'_> {
 
     /// Makes the pages of this thread's part of the table of copies.
     fn touch(&self, part: usize) {
+        let since = Instant::now();
         self.rows.copies.touch(part, self.threads);
+        self.paging.fetch_add(nanos(since), Ordering::Relaxed);
         self.touched.fetch_add(1, Ordering::Release);
     }
 
@@ -848,8 +859,7 @@ impl Course<'_> {
             if at >= self.done.len() {
                 return;
             }
-            let (from, to) = self.bounds(at);
-            let mut fine = piece.read(self.file, self.size, from, to) && desk.decode(at, piece.lines(), self.rows, self.room);
+            let mut fine = self.read_and_decode(at, &mut desk, &mut piece);
             while fine && desk.step != Step::Decode {
                 let step = desk.step;
                 fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk, &mut piece);
@@ -1001,11 +1011,21 @@ impl Course<'_> {
         if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return true;
         }
+        self.read_and_decode(at, desk, piece)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn read_and_decode(&self, at: usize, desk: &mut Desk, piece: &mut Piece) -> bool {
         let (from, to) = self.bounds(at);
-        if !piece.read(self.file, self.size, from, to) {
+        let since = Instant::now();
+        let is_there = piece.read(self.file, self.size, from, to);
+        self.reading.fetch_add(nanos(since), Ordering::Relaxed);
+        if !is_there || !desk.decode(at, piece.lines(), self.rows, self.room) {
             return false;
         }
-        desk.decode(at, piece.lines(), self.rows, self.room)
+        self.paging.fetch_add(desk.chunk.paging, Ordering::Relaxed);
+        true
     }
 
     /// Before the chunk is taken: if the store's arrays may have to move for it, waits till nobody looks
@@ -1138,7 +1158,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let since = Instant::now();
     let mut shelf = Shelf {
         store,
-        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0 },
+        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 },
         nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
@@ -1174,6 +1194,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         shelf: Mutex::new(shelf),
         since,
         fetched: AtomicU64::new(0),
+        reading: AtomicU64::new(0),
+        paging: AtomicU64::new(0),
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
@@ -1196,11 +1218,13 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
             handle.join();
         }
     });
-    let Course { shelf, failed, fetched, .. } = course;
+    let Course { shelf, failed, fetched, reading, paging, .. } = course;
     let Shelf { mut store, mut info, mut nodes, rows, names: _, ends: _ } = shelf.into_inner();
     info.decode_nanos = nanos(since);
     info.probe_nanos = probed;
     info.fetch_nanos = fetched.into_inner();
+    info.read_nanos = reading.into_inner();
+    info.page_nanos = paging.into_inner();
     if failed.load(Ordering::Relaxed) {
         return None;
     }

@@ -41,6 +41,9 @@ pub struct Info {
     /// come if a thread followed the disk. 0 if there was no such thing.
     pub probe_nanos: u64,
     pub fetch_nanos: u64,
+    /// What the threads took together to read the file, and for the system to give the pages of the rows and of the table of copies.
+    pub read_nanos: u64,
+    pub page_nanos: u64,
 }
 
 impl Info {
@@ -368,7 +371,7 @@ fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
 
 impl Reading {
     fn new(threads: usize, target: u32) -> Reading {
-        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0 };
+        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 };
         let mut batches: Vec<Batch> = Vec::new();
         batches.push(Batch::new());
         while batches.len() < threads {

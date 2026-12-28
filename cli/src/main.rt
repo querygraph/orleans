@@ -416,13 +416,15 @@ fn main() {
                 // The Arena publishes this, which is how we learn what its machine does.
                 let done = Times::now();
                 eprintln!(
-                    "orleans: {} MB, {} threads: read in {} ms (a look at the disk {} us, the last chunk after {} ms, {} declarations accepted meanwhile), checked at {} ms",
+                    "orleans: {} MB, {} threads: read in {} ms (a look at the disk {} us, the last chunk after {} ms, {} declarations accepted meanwhile; of all threads {} ms for the file and {} ms for pages), checked at {} ms",
                     info.bytes / 1000000,
                     threads,
                     read,
                     info.probe_nanos / 1000,
                     info.fetch_nanos / 1000000,
                     early.len(),
+                    info.read_nanos / 1000000,
+                    info.page_nanos / 1000000,
                     start.elapsed().as_millis() as u64
                 );
                 eprintln!("orleans: on {}", processor());
