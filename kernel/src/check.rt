@@ -2322,12 +2322,13 @@ impl Checker {
     }
 
     /// `reduce_nat` within `NAT_SOON` steps, or nothing. If they end on the way to a number that may be too large for
-    /// Lean, it goes on as Lean does.
+    /// Lean, it goes on as Lean does. K0's patience doesn't shorten them: it may go on after that.
     fn reduce_nat_soon(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
-        let soon = self.spent + NAT_SOON;
-        if soon >= self.most {
-            return Ok(None);
+        if self.most < self.patience {
+            // Inside another of these, whose steps are for this one too.
+            return self.reduce_nat(s, env, e);
         }
+        let soon = self.spent + NAT_SOON;
         let (most, depth, nat_wait, eager) = (self.most, self.depth, self.nat_wait, self.eager);
         self.most = soon;
         self.unmeasured = false;

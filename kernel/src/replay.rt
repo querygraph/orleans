@@ -1461,6 +1461,8 @@ pub struct Run<'a> {
     pub kernels: Kernels,
     /// K2's steps for a declaration, or 0 for its own number.
     pub budget: u64,
+    /// K0's steps for a record while others wait: `PATIENCE`, or fewer for a test. No verdict depends on it.
+    pub patience: u64,
     /// What K2 has accepted while the file was read (`early`), for `Kernels::K2First`.
     pub early: &'a [u32],
     /// Whether to print what it did.
@@ -1482,7 +1484,7 @@ const HEAVY: usize = 512;
 /// left so is checked once more when all others are done, those left in the replay's order: by
 /// then either one before it has failed, and nobody asks, or it takes as long as it takes Lean.
 /// If no record waits any more when the steps are at an end and none was left, K0 goes on: all of that holds already.
-const PATIENCE: u64 = 1 << 18;
+pub const PATIENCE: u64 = 1 << 18;
 /// Fewer records than this are checked again in no time: 0.3 s on one thread, if they are like Mathlib's.
 const FEW: usize = 1 << 12;
 
@@ -1691,7 +1693,7 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
     }
     let mut all: Vec<Found> = Vec::new();
     let k2_alone = run.kernels == Kernels::K2First && plan.short && plan.units.len() < FEW;
-    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.heavy.len() + plan.lights, patience: PATIENCE, k2_alone };
+    let pass = Pass { heavy: &plan.heavy, light: &plan.light, total: plan.heavy.len() + plan.lights, patience: run.patience, k2_alone };
     let mut later = go_over(store, plan, pass, run, threads, &mut all);
     if later.len() > 0 && k2_alone {
         let first = plan.units[later[0] as usize] as usize;

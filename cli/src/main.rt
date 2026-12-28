@@ -5,7 +5,7 @@
 
 use orleans_export::{CHUNK, Failure, What, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
-use orleans_kernel::{Early, Kernels, Outcome, Run, Stop, replay};
+use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
 use std::time::Instant;
@@ -145,29 +145,31 @@ fn thread_count(text: &str) -> Option<usize> {
 /// Which kernels to run. K2 sees each declaration first, and K0, the port of Lean's kernel, whatever
 /// K2 doesn't accept: K2 never rejects. Who asks for Lean 4.37's own answer gets K0 alone, for K2
 /// finds terms equal that this Lean misses (DESIGN.md 19); `exact` says so. `ORLEANS_KERNELS=k0` leaves
-/// everything to K0, and with `both` K0 checks everything after K2: the verdict is K0's, and the
-/// exit code 4 if K2 accepted what K0 doesn't.
+/// everything to K0, `first` asks K2 first in any case, and with `both` K0 checks everything after K2: the verdict is
+/// K0's, and the exit code 4 if K2 accepted what K0 doesn't.
 fn kernels_asked(exact: bool) -> Kernels {
     let Ok(which) = env::var("ORLEANS_KERNELS") else { return if exact { Kernels::K0 } else { Kernels::K2First } };
     if which == "k0" {
         Kernels::K0
+    } else if which == "first" {
+        Kernels::K2First
     } else if which == "both" {
         Kernels::Both
     } else {
-        eprintln!("orleans: ORLEANS_KERNELS is k0 or both");
+        eprintln!("orleans: ORLEANS_KERNELS is k0, first or both");
         std::process::exit(2)
     }
 }
 
-/// The steps that K2 may take for a declaration, from `ORLEANS_BUDGET` in thousands; 0 for its own
-/// number.
-fn budget_asked() -> u64 {
-    match env::var("ORLEANS_BUDGET") {
+/// A number of steps from the environment, or `own` if it says none: `ORLEANS_BUDGET`, in thousands, is what K2 may take for a
+/// declaration, and `ORLEANS_PATIENCE` what K0 takes before it leaves a record for later. For tests.
+fn steps_asked(name: &str, own: u64) -> u64 {
+    match env::var(name) {
         Ok(text) => match thread_count(&text) {
-            Some(thousands) => thousands as u64 * 1000,
+            Some(count) => count as u64,
             None => usage(),
         },
-        Err(_) => 0,
+        Err(_) => own,
     }
 }
 
@@ -294,7 +296,8 @@ fn main() {
                 slow: env::var("ORLEANS_SLOW").is_ok(),
                 only: &only,
                 kernels: kernels_asked(!info.lean_4_38 && !by_format),
-                budget: budget_asked(),
+                budget: steps_asked("ORLEANS_BUDGET", 0) * 1000,
+                patience: steps_asked("ORLEANS_PATIENCE", PATIENCE),
                 early: &[],
                 tell: true,
             };
@@ -358,7 +361,8 @@ fn main() {
                 slow,
                 only: "",
                 kernels,
-                budget: budget_asked(),
+                budget: steps_asked("ORLEANS_BUDGET", 0) * 1000,
+                patience: steps_asked("ORLEANS_PATIENCE", PATIENCE),
                 early: &early,
                 tell: slow || kernels == Kernels::Both,
             };

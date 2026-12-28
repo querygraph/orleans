@@ -5,7 +5,7 @@
 
 use orleans_export::{read_bytes, read_file_by};
 use orleans_kernel::check::{NAT_MAX_SIZE, name_text};
-use orleans_kernel::{Early, Kernels, Outcome, Run, replay};
+use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, replay};
 use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
@@ -66,13 +66,14 @@ const OLDER: [(&str, &str); 14] = [
 #[unconfined]
 fn verdict(text: &str, kernels: Kernels, threads: usize) -> Option<bool> {
     let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
-    verdict_of(&mut store, info.lean_4_38, kernels, threads, &[])
+    verdict_of(&mut store, info.lean_4_38, kernels, threads, &[], PATIENCE)
 }
 
-/// The same for what the file holds, of which K2 has accepted the declarations `early`.
+/// The same for what the file holds, of which K2 has accepted the declarations `early`, if K0 takes so many steps for a
+/// record that others wait behind.
 #[unconfined]
-fn verdict_of(store: &mut Store, v438: bool, kernels: Kernels, threads: usize, early: &[u32]) -> Option<bool> {
-    let run = Run { v438, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, early, tell: false };
+fn verdict_of(store: &mut Store, v438: bool, kernels: Kernels, threads: usize, early: &[u32], patience: u64) -> Option<bool> {
+    let run = Run { v438, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, patience, early, tell: false };
     let Ok(answer) = replay(store, &run, threads) else { return None };
     assert!(answer.disputed == 0, "K2 accepts what K0 doesn't");
     match answer.outcome {
@@ -139,6 +140,22 @@ fn the_full_plan_forgets_what_the_short_one_accepted() {
     }
 }
 
+/// K0 leaves a record that takes long for later, or goes on with it if none waits. Its answer is the same wherever that is.
+#[test]
+fn patience_changes_no_verdict() {
+    for (name, text) in CASES {
+        for patience in [1, 100, 1000] {
+            for kernels in [Kernels::K0, Kernels::K2First] {
+                for threads in [1, 3] {
+                    let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
+                    let answer = verdict_of(&mut store, info.lean_4_38, kernels, threads, &[], patience);
+                    assert!(answer == Some(name.starts_with("good_")), "{}, {} steps, {} threads", name, patience, threads);
+                }
+            }
+        }
+    }
+}
+
 fn has(names: &[String], wanted: &str) -> bool {
     for name in names {
         if name.as_str() == wanted {
@@ -167,7 +184,7 @@ fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> 
     for &d in &early {
         names.push(name_text(&store, store.decls[d as usize].name));
     }
-    (names, verdict_of(&mut store, info.lean_4_38, Kernels::K2First, threads, &early))
+    (names, verdict_of(&mut store, info.lean_4_38, Kernels::K2First, threads, &early, PATIENCE))
 }
 
 /// The same if K2 begins while the file is read, by small pieces.

@@ -924,7 +924,9 @@ its test: its four long proofs stand next to each other, and one thread took the
 waits for a thread any more and none was left, K0 goes on instead (`Shares::goes_on`). Every record that isn't done is then in the hands of a thread that won't leave it. The first wrong one among them
 stands behind right ones only, so K0 checks it as Lean does and rejects it, and that ends all behind it (`Env::failed`). Once a record was left, all long ones are, and are checked anew when
 every thread is done: the wrong one may be the one that was left. The first version of this rule asked only whether a record waits, and never ended on
-`cli/src/cases/bad_endless_behind_slow.ndjson`. In a short plan that ends with the first long record (a file of fewer than 4,096), and behind one that is known to be long, K0's patience always has its end.
+`cli/src/cases/bad_endless_behind_slow.ndjson`. No verdict depends on how much patience there is, and `patience_changes_no_verdict` tries that with little
+(`ORLEANS_PATIENCE` for a whole file). It found a fault that is older: near the end of its patience K0 no longer tried to compute an operation on numbers first (17.8), and could accept a true equation with a number
+that Lean refuses, if it was done before the end. In a short plan that ends with the first long record (a file of fewer than 4,096), and behind one that is known to be long, K0's patience always has its end.
 
 ### 17.10 Evidence
 
