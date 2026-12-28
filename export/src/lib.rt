@@ -572,6 +572,59 @@ mod tests {
         fn forget(&self) {}
     }
 
+    /// Takes the end off the file after its length was asked for.
+    #[derive(Drop)]
+    struct Shears {
+        path: &'static str,
+        left: Vec<u8>,
+    }
+
+    impl Beside for Shears {
+        type Hand = ();
+
+        const STACK: usize = 1 << 20;
+
+        fn when(&self, _size: u64, _lean_4_38: bool) -> When {
+            assert!(fs::write(self.path, &self.left).is_ok());
+            When::Idle
+        }
+
+        fn hand(&self, _lean_4_38: bool) {}
+
+        fn go_on<G: Growing>(&self, _hand: &mut (), _store: &G) -> bool {
+            false
+        }
+
+        fn end(&self, _hand: ()) {}
+
+        fn forget(&self) {}
+    }
+
+    /// Every thread ends when the one that follows the disk finds less than the file had, wherever that is.
+    #[test]
+    fn a_file_that_gets_shorter_meanwhile_is_given_up() {
+        let path = "orleans-shorter.ndjson";
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META_3_2);
+        all.extend_from_slice(SMALL);
+        all.extend_from_slice(MORE);
+        for bytes in [7usize, 64, 100000] {
+            for threads in [1usize, 2, 5] {
+                let mut cut = 1;
+                while cut < all.len() {
+                    assert!(fs::write(path, &all).is_ok());
+                    let Ok(file) = File::open(path) else { panic!() };
+                    let mut left: Vec<u8> = Vec::new();
+                    left.extend_from_slice(&all[..all.len() - cut]);
+                    let shears = Shears { path, left };
+                    assert!(read_ahead(&file, all.len() as u64, threads, 0, bytes, &shears).is_none());
+                    cut = cut * 3 + 1;
+                }
+            }
+        }
+        assert!(fs::remove_file(path).is_ok());
+    }
+
     /// Whoever looks at a store that is being filled sees the beginning of what it is in the end,
     /// even if it has no room for all of it from the start.
     #[test]

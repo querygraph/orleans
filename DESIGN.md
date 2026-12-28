@@ -974,9 +974,10 @@ In a later turn, with fewer huge pages to be had, `6957560` took 12.6 s and 8.9 
 Only if the file has to come from a disk: `probe` reads four pieces of 256 KB, and that is so if they take more than 0.5 ms
 together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwise nothing changes.
 
-- *As many threads again do nothing but read* (`Course::fetch`), a chunk each, into places that the others empty in the file's
-  order. So the disk always has something to do, whatever the processors are busy with.
-- *A thread that decodes takes the next chunk as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
+- *One more thread follows the disk* (`Course::watch`). It asks the system for each chunk 24 chunks before its turn (`readahead`), and says when it is in
+  memory, for which it reads one byte of each piece of 128 KB. So the disk always has its next requests, whether or not a thread gets a processor in time to
+  make them. If the system can't be asked for a file, each thread waits for what it reads.
+- *A thread copies the next chunk itself and decodes it, as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
   opaque constants that are there already (`kernel/src/early.rt`), in runs of 2,048 in the file's order, and asks after each whether the chunk has
   come. It leaves out one with more than 8,192 rows and gives one up after 20,000 steps: the plan begins with the long ones.
 - *It does the same while its own chunk has to wait for others*: for its turn at the shelf, and for the rows of the chunks before it. The chunk stays
@@ -991,13 +992,14 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 - *K2* takes in what the store has got since (`K2::extend`): new levels get their classes behind those that are there,
   and a new session begins, since the parameters of a declaration are numbered from the last name on.
 
-Mathlib then takes 10.1 s in that container (median of six runs in the later turn), and about 350,000 of 812,805 declarations are accepted before the last chunk
+With the first way of reading, which had as many threads again that did nothing else, Mathlib took 10.1 s in that container (median of six runs in the later turn), and about 350,000 of 812,805 declarations are accepted before the last chunk
 has come. With 1.85 GB a second from the disk it takes 9.6 s, not 10.2 (two runs each), and with the file in memory 8.7 s, not 8.9 (three each).
 A checked declaration costs more this way than in the plan, whose order is by namespace: if all were checked in the file's order, the whole would take
 176 G instructions, not 166.
 
 What was tried and left:
 
+- As many threads again that do nothing but read, a chunk each, into places that the others empty in the file's order (until `34044b8`; 18.5).
 - More threads, which check while the others read: they took from the reading what they saved, at the lowest priority too.
 - Two reading threads for each of the others: 11.2 s.
 - A thread goes back to the file only when four chunks wait for it (11.1 s, with two reading threads), or the threads go back one after another (no difference).
@@ -1067,8 +1069,20 @@ those four seconds: one run of each doesn't say.
 PluPlu has compared its way with the one it had before, on a file that isn't in memory, and found it faster. That says nothing yet about any one part of it, because three things changed at once: sixteen threads
 read ahead, they read past the system's cache, and records are checked meanwhile.
 
-*What follows*, to be tried and timed: one light thread asks the system for each chunk well before its turn (`readahead`, 24 chunks ahead), so that the disk's queue is full whatever the others do, and says how far the
-file has come. The eight that decode and check read a chunk themselves once it is there, and no more threads work than there are processors. The measurements have to be made without a limit on the disk, or with one of 3 GB a second.
+*What followed*: one light thread asks for the chunks, and the eight that decode and check read them themselves (18.2). So no more threads work than there are processors. Timed in the container on 27 December, 22:50, the two builds in
+turn (`52464d0`, and the same with the new way; medians of 5 rounds with the limit, 11 without, 3 from memory):
+
+| seconds | before | one asks ahead |
+| --- | --- | --- |
+| Mathlib, 1.2 GB a second | 11.1 | 9.4, quicker in every round |
+| Mathlib, no limit | 9.7 | 9.7, quicker in 7 of 11 |
+| `cslib`, 1.2 GB a second | 3.8 | 3.8 |
+| `cslib`, no limit | 3.9 | 3.7, quicker in 8 of 11 |
+
+With the limit the processors' time falls from 87 to 75 s, for the eight threads that only read had to take it from the others. Without it the file has come after 2.6 s, where it took 4.6, and that saves little:
+then the processors are the limit. From memory Mathlib takes 8.3 s and 65 s of processor time, from the disk at least 70. A file in memory that arrives as if from a disk says where that goes: at 2 GB a second the early check spends 12.8 s of the threads'
+time on 170,000 declarations, and the plan is 8.4 s shorter for it; at 1.3 GB it is 27.0 s for 387,562, and 22.2 s less. So the early check costs a fifth to a half more than the same work in the plan, which has the order of namespaces and
+nobody beside it who fills the last cache with other rows. The other 3 s are Linux's, for a file that isn't in memory yet. The host was busy with other things for some of the runs, so single ones differ by up to 3 s.
 
 *What the next run will tell*: for a file of 256 MB or more Orleans now writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
 program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, and how many huge pages were given and refused. It also

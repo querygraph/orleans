@@ -27,11 +27,12 @@
 //!    waits for none.
 //!
 //! If the system has to get the file from a disk first, these threads would wait for it most of the
-//! time. Then others do nothing but read (`Course::fetch`), and whenever the next chunk hasn't come
-//! yet, or a thread's own chunk has to wait for those before it, these do something with the
-//! declarations that are there (`Beside`): those of the first chunks, as far as every one of them is
-//! done. What they see is never written again, and the store's arrays move only while nobody looks at
-//! them.
+//! time. Then one more asks the system for chunks long before their turn, and says when they are in
+//! memory (`Course::watch`). Whenever the next one isn't there yet, or a thread's own chunk has to wait
+//! for those before it, these do something with the declarations that are there (`Beside`): those of the
+//! first chunks, as far as every one of them is done. What they see is never written again, and the
+//! store's arrays move only while nobody looks at them. The disk always has its next requests, whether or
+//! not a thread gets a processor in time to make them.
 
 use crate::copies::{Copies, Table};
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
@@ -40,6 +41,8 @@ use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
 use orleans_term::{Beside, Deep, Growing, Pages, Sets, Sizes, Store, When};
 use std::fs::File;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::linux;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -60,10 +63,10 @@ const SHORTEST: u64 = 18;
 const PAGE: usize = 4096 / 24;
 /// How long a thread sleeps that has nothing to do before it looks again.
 const WAIT: Duration = Duration::from_micros(100);
-/// For each thread, how many others read the file from the disk, and how many chunks may have come
-/// that aren't decoded yet.
-const READS: usize = 1;
-const SLOTS: usize = 4;
+/// How many chunks past the one that comes next the system is asked for, if the file is on a disk; and the bytes of a
+/// piece, for it may bring no more at a time.
+const AHEAD: usize = 24;
+const ASK: u64 = 1 << 17;
 /// Pieces of the file that are read to see whether it is in memory, and the nanoseconds that they
 /// may take all together then: that is 2 GB a second. If the answer is wrong, a run on Mathlib takes a
 /// second longer, or two for a file on a disk.
@@ -686,15 +689,6 @@ impl Shelf {
     }
 }
 
-/// Where the lines of a chunk are that a thread has read for the others.
-#[derive(Drop)]
-struct Slot {
-    /// Two for each chunk that was here and is decoded, and one more while the next one is.
-    turn: AtomicUsize,
-    piece: Mutex<Piece>,
-    failed: AtomicBool,
-}
-
 /// What a thread does next with its chunk, which has the number `at`. Any step may have to wait for other threads.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 enum Step {
@@ -741,10 +735,9 @@ struct Course<'a> {
     touched: AtomicUsize,
     /// The chunk that is decoded next.
     next: AtomicUsize,
-    /// If other threads read the file: the chunk `n` goes into the place `n % slots.len()`, and
-    /// `asked` is the one that is read next.
-    slots: Vec<Slot>,
-    asked: AtomicUsize,
+    /// How many of the first chunks can be decoded without waiting for the disk, but for a line that is longer than
+    /// a chunk: all, or as `watch` says.
+    come: AtomicUsize,
     /// When all this began, and how many nanoseconds later the last chunk had come.
     since: Instant,
     fetched: AtomicU64,
@@ -854,7 +847,7 @@ impl Course<'_> {
             let mut fine = piece.read(self.file, self.size, from, to) && desk.decode(at, piece.lines(), self.rows, self.room);
             while fine && desk.step != Step::Decode {
                 let step = desk.step;
-                fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk);
+                fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk, &mut piece);
             }
             if !fine {
                 self.failed.store(true, Ordering::Relaxed);
@@ -863,17 +856,18 @@ impl Course<'_> {
         }
     }
 
-    /// The same if others read the file: whenever the thread would have to wait, it goes on with `beside`.
+    /// The same for a file that comes from a disk: whenever the thread would have to wait, it goes on with `beside`.
     #[partial]
     #[unconfined]
     fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
         self.touch(part);
         let mut desk = self.desk();
+        let mut piece = Piece::new();
         let mut hand = beside.hand(self.strict);
         while !self.failed.load(Ordering::Relaxed) {
             let meanwhile = Meanwhile { course: self, at: desk.at, step: desk.step };
             if self.is_ready(desk.at, desk.step) {
-                if !self.go_on(&mut desk) {
+                if !self.go_on(&mut desk, &mut piece) {
                     self.failed.store(true, Ordering::Relaxed);
                 }
             } else if desk.step == Step::Decode && self.is_begun() {
@@ -889,46 +883,60 @@ impl Course<'_> {
         beside.end(hand);
     }
 
-    /// Whether the lines of the chunk `at` are in their place.
-    fn has_come(&self, at: usize) -> bool {
-        let count = self.slots.len();
-        self.slots[at % count].turn.load(Ordering::Acquire) == 2 * (at / count) + 1
-    }
-
-    /// Reads one chunk after another from the file, as soon as there is a place for it.
+    /// Follows the disk, one thread for all: asks the system for chunks long before their turn, and waits for each
+    /// in the file's order. It takes one byte of each piece, so it has next to nothing to do itself, and the last piece
+    /// first: when that is there, the others mostly are too, and it sleeps once for a chunk. Nobody else says that a
+    /// chunk has come, so it ends with all of them, or with `failed`.
     #[partial]
     #[unconfined]
-    fn fetch(&self) {
-        let count = self.slots.len();
-        loop {
-            let at = self.asked.fetch_add(1, Ordering::Relaxed);
-            if at >= self.done.len() {
-                return;
-            }
-            let slot = &self.slots[at % count];
-            while slot.turn.load(Ordering::Acquire) != 2 * (at / count) {
-                if self.failed.load(Ordering::Relaxed) {
+    fn watch(&self) {
+        let mut asked = 0;
+        for at in 0..self.done.len() {
+            while asked <= at + AHEAD && asked < self.done.len() {
+                if !self.ask(asked) {
+                    // Then each thread waits for what it reads.
+                    self.come.store(self.done.len(), Ordering::Relaxed);
                     return;
                 }
-                thread::sleep(WAIT);
+                asked += 1;
             }
             let (from, to) = self.bounds(at);
-            if !slot.piece.lock().read(self.file, self.size, from, to) {
-                slot.failed.store(true, Ordering::Relaxed);
+            let mut end = to;
+            while end > from {
+                if self.failed.load(Ordering::Relaxed) || self.file.read_exact_at(&mut [0], end - 1).is_err() {
+                    self.failed.store(true, Ordering::Relaxed);
+                    return;
+                }
+                end = if end - from > ASK { end - ASK } else { from };
             }
-            slot.turn.fetch_add(1, Ordering::Release);
-            if at + 1 >= self.done.len() {
-                self.fetched.store(nanos(self.since), Ordering::Relaxed);
-            }
+            // Not this chunk itself: its last line may end in the next one.
+            self.come.store(at, Ordering::Relaxed);
         }
+        self.come.store(self.done.len(), Ordering::Relaxed);
+        self.fetched.store(nanos(self.since), Ordering::Relaxed);
+    }
+
+    /// Asks the system for a chunk, and doesn't wait for it: for all of it in one request, and then for each piece, since
+    /// the system leaves out what is more than the disk takes in one. Gives `false` if it can't do such a thing for this file.
+    #[partial]
+    #[unconfined]
+    fn ask(&self, at: usize) -> bool {
+        let file = self.file.as_fd().as_raw_fd().cast_unsigned();
+        let (mut from, to) = self.bounds(at);
+        let can = linux::readahead(file, from as usize, (to - from) as usize) >= 0;
+        while can && from < to {
+            let _ = linux::readahead(file, from as usize, ASK as usize);
+            from += ASK;
+        }
+        can
     }
 
     /// Whether nothing is missing of what other threads do before this step of the chunk `at`. The first step waits for
-    /// the disk, if others read the file.
+    /// the disk, if `watch` follows it.
     #[partial]
     fn is_ready(&self, at: usize, step: Step) -> bool {
         match step {
-            Step::Decode => !self.is_begun() && self.has_come(self.next.load(Ordering::Relaxed)),
+            Step::Decode => !self.is_begun() && self.next.load(Ordering::Relaxed) < self.come.load(Ordering::Relaxed),
             Step::Take => self.taken.load(Ordering::Acquire) == at,
             // No place of the table is looked at before all its pages are there.
             Step::Place => self.touched.load(Ordering::Acquire) == self.threads,
@@ -939,10 +947,10 @@ impl Course<'_> {
     /// Does the step that comes next, which `is_ready`. Gives `false` for a chunk that `read.rt` has to look at, and
     /// when another thread has failed.
     #[partial]
-    fn go_on(&self, desk: &mut Desk) -> bool {
+    fn go_on(&self, desk: &mut Desk, piece: &mut Piece) -> bool {
         let at = desk.at;
         match desk.step {
-            Step::Decode => return self.decode_next(desk),
+            Step::Decode => return self.decode_next(desk, piece),
             Step::Take => {
                 {
                     let mut shelf = self.shelf.lock();
@@ -976,25 +984,23 @@ impl Course<'_> {
         true
     }
 
-    /// Decodes the next chunk that another thread has read, unless somebody else begins it first. Its place is free then.
+    /// Reads and decodes the next chunk, unless there is none or somebody else begins it first.
     #[partial]
-    fn decode_next(&self, desk: &mut Desk) -> bool {
+    #[unconfined]
+    fn decode_next(&self, desk: &mut Desk, piece: &mut Piece) -> bool {
         let at = self.next.load(Ordering::Relaxed);
         // Another thread may have begun the one that had come.
-        if at >= self.done.len() || !self.has_come(at) {
+        if at >= self.done.len() || at >= self.come.load(Ordering::Relaxed) {
             return true;
         }
         if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return true;
         }
-        let slot = &self.slots[at % self.slots.len()];
-        let decoded = {
-            let piece = slot.piece.lock();
-            desk.decode(at, piece.lines(), self.rows, self.room)
-        };
-        let failed = slot.failed.load(Ordering::Relaxed);
-        slot.turn.fetch_add(1, Ordering::Release);
-        decoded && !failed
+        let (from, to) = self.bounds(at);
+        if !piece.read(self.file, self.size, from, to) {
+            return false;
+        }
+        desk.decode(at, piece.lines(), self.rows, self.room)
     }
 
     /// Before the chunk is taken: if the store's arrays may have to move for it, waits till nobody looks
@@ -1146,10 +1152,6 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let when = beside.when(size, strict);
     let probed = if when == When::Waiting { probe(file, size) } else { 0 };
     let aside = when != When::Never && (when != When::Waiting || probed > SOON);
-    let mut slots = Vec::new();
-    while aside && slots.len() < SLOTS * threads {
-        slots.push(Slot { turn: AtomicUsize::new(0), piece: Mutex::new(Piece::new()), failed: AtomicBool::new(false) });
-    }
     let course = Course {
         file,
         size,
@@ -1160,8 +1162,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         threads,
         touched: AtomicUsize::new(0),
         next: AtomicUsize::new(0),
-        slots,
-        asked: AtomicUsize::new(0),
+        come: AtomicUsize::new(if aside { 0 } else { usize::MAX }),
         taken: AtomicUsize::new(0),
         done,
         failed: AtomicBool::new(false),
@@ -1176,9 +1177,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         let course = &course;
         let mut handles = Vec::new();
         if aside {
-            while handles.len() < READS * threads {
-                handles.push(scope.spawn(move || course.fetch()));
-            }
+            handles.push(scope.spawn(move || course.watch()));
             for part in 0..threads {
                 handles.push(scope.spawn_with_stack(B::STACK, move || course.run_beside(part, beside)));
             }
