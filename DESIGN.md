@@ -875,8 +875,11 @@ numbers against `Nat.succ`, eta for structures, and types with one value.
    head's type says are proofs aren't compared (`proofs_of`). *Claim:* they have equal types, since the
    arguments before them are equal, and the two applications have types.
 9. **A second try.** A declaration that spends its budget is tried once more, with comparisons that unfold
-   from below within 256 steps before they go Lean's way (`short_way`). *Claim:* what the first try may find, the second may find too, since
-   whatever either accepts is measured afterwards (17.8).
+   from below within 256 steps before they go Lean's way (`short_way`). And where one definition is at the heads of both, its arguments
+   get a 256th of the steps that are left, and then both are unfolded: a definition may do nothing with them, as at the end of the chain of 128 in the Arena's
+   `perf/discarded-argument-chain`, which Lean itself doesn't finish. *Claim:* what the first try may find, the second may find too, since
+   whatever either accepts is measured afterwards (17.8). That the arguments' comparison was cut off says nothing, and equal arguments give equal
+   results, so what is unfolded says it.
 
 ### 17.8 Limits, and what may differ between two runs
 

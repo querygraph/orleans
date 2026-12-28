@@ -149,7 +149,7 @@ perf/args-before-unfold-tree	accept
 perf/beta-ladder	accept
 perf/church-numerals	accept
 perf/discarded-argument	accept
-perf/discarded-argument-chain	unknown
+perf/discarded-argument-chain	accept
 perf/discarded-argument-match	accept
 perf/folded-constant-first	accept
 perf/folded-constant-last	accept
@@ -364,7 +364,7 @@ renovation/165_byteArrayHexUpper	reject
 renovation/166_byteArrayHexOdd	reject
 renovation/167_byteArrayHexNonHex	reject
 renovation/168_byteArrayHexPrefix	reject
-renovation/169_byteArrayNotString	unknown
+renovation/169_byteArrayNotString	reject
 tutorial/001_basicDef	accept
 tutorial/002_badDef	reject
 tutorial/003_arrowType	accept
