@@ -125,6 +125,19 @@ fn k2_takes_equations_through_a_third_term() {
     assert!(verdict(text, Kernels::K2First, 1) == Some(true));
 }
 
+/// Lean 4.37 finds that X is Y here, which `right` asks, and not that Y is X, which `wrong` asks after it. So nothing that
+/// was found equal for one record counts for the next, however long K0 stays with either. By K2 they are equal both ways.
+#[test]
+fn what_one_record_found_equal_is_not_the_next_ones() {
+    for text in [include_str!("cases/older/one_way.ndjson"), include_str!("cases/older/one_way_late.ndjson")] {
+        for patience in [1, 5, 20, PATIENCE] {
+            let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
+            assert!(verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience) == Some(false), "{} steps", patience);
+        }
+        assert!(verdict(text, Kernels::K2First, 1) == Some(true));
+    }
+}
+
 /// Lean 4.37 comes to `lifted` before it has the quotient, which `lifted` doesn't name, and refuses it. In the order of the file
 /// it is right (DESIGN.md 19, claim 18). K2 accepts it so, early and in the short plan, and that counts only if
 /// everything passes there: beside a theorem that K2 has too few steps for, Lean's order decides.

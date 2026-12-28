@@ -1438,8 +1438,9 @@ pub struct Answer {
 struct Found {
     place: usize,
     outcome: Outcome,
-    /// How many records this thread checked.
+    /// How many records this thread checked, and how many of them it accepted.
     checked: usize,
+    accepted: usize,
     disputed: usize,
 }
 
@@ -1504,10 +1505,10 @@ struct Pass<'a> {
 /// for later go to `later`.
 fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usize, run: &Run, later: &mut Vec<u32>) -> Found {
     let (slow, only) = (run.slow, run.only);
-    let mut found = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, disputed: 0 };
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, accepted: 0, disputed: 0 };
     let mut checker = match Checker::new(store, plan.known) {
         Ok(checker) => checker,
-        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), checked: 0, disputed: 0 },
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), checked: 0, accepted: 0, disputed: 0 },
     };
     checker.has_stack(STACK);
     checker.trace = run.trace;
@@ -1577,7 +1578,9 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
                 eprintln!("slow: {} ms, {} terms made, {}", took, checker.terms.len() - store.nodes.len(), name_text(store, store.decls[d].name));
             }
         }
-        if outcome != Outcome::Accepted {
+        if outcome == Outcome::Accepted {
+            found.accepted += 1;
+        } else {
             // What comes after the first failure of the replay is never looked at by Lean. What comes after a record that
             // can't be decided says nothing either, and need not end.
             if place < found.place {
@@ -1696,14 +1699,15 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
         let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX, k2_alone: false };
         go_over(store, plan, pass, run, threads, &mut all);
     }
-    let mut first = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, disputed: 0 };
-    let (mut checked, mut disputed) = (0, 0);
+    let mut first = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, accepted: 0, disputed: 0 };
+    let (mut checked, mut accepted, mut disputed) = (0, 0, 0);
     let mut k = 0;
     while k < all.len() {
         if all[k].place < first.place {
             first = all[k];
         }
         checked += all[k].checked;
+        accepted += all[k].accepted;
         disputed += all[k].disputed;
         k += 1;
     }
@@ -1715,6 +1719,9 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
         }
     } else if plan.orphan != NONE {
         Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH)
+    } else if accepted != pass.total && run.only.len() == 0 {
+        // Nobody rejected anything, but somebody has to have accepted each.
+        Outcome::Declined(0, Stop::Lost)
     } else {
         Outcome::Accepted
     };
