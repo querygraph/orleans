@@ -198,6 +198,18 @@ fn name_is(s: &Store, id: u32, pre: u32, text: &[u8]) -> bool {
     s.text[start..end] == *text
 }
 
+/// Whether the name `id` begins with the name `first`, or is it.
+fn is_named_after(s: &Store, id: u32, first: u32) -> bool {
+    let mut at = id;
+    while at != first {
+        if at == 0 {
+            return false;
+        }
+        at = s.names.nodes[at as usize].pre;
+    }
+    true
+}
+
 /// The name that `init_elim_level` gives the recursor's universe: `u`, or the first of `u_1`,
 /// `u_2` and so on that isn't a parameter of the block.
 fn elim_text(s: &Store, lparams: &[u32]) -> Vec<u8> {
@@ -690,6 +702,11 @@ impl Checker {
             while c < ctors {
                 let c_name = self.ctor_at(s, jd, c);
                 let Some(cd) = self.find(s, env, c_name) else { return Err(Stop::Reject(reject::UNKNOWN_CONSTANT)) };
+                // The copy has the new type's name in place of the old one's. A constructor that isn't named after its type, as a private
+                // one isn't, keeps its name, and that is declared already.
+                if !is_named_after(s, c_name, j_name) {
+                    return Err(Stop::Reject(reject::DECLARED));
+                }
                 let c_lparams = self.lparams_of(s, cd);
                 if c_lparams.len() != i_levels.len() {
                     return Err(Stop::Given);

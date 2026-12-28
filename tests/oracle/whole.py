@@ -38,10 +38,10 @@ class Case(proofs.Case):
         self.axiom("p", self.Pa)
         self.p = self.const("p")
 
-    def block(self, name, ctors, type=None, params=0, nested=0, recursive=False, eta=False, recs=()):
-        """An inductive type of `Type`, its constructors given as (name, type, fields)."""
+    def block(self, name, ctors, type=None, params=0, nested=0, recursive=False, eta=False, recs=(), under=None):
+        """An inductive type of `Type`, its constructors given as (name, type, fields). Their names are under the type's, or `under`."""
         n = self.name(name)
-        named = [self.name(name + "." + c[0]) for c in ctors]
+        named = [self.name((under or name) + "." + c[0]) for c in ctors]
         self.put({"inductive": {
             "types": [{"all": [n], "ctors": named, "hasEta": eta, "hasLargeElim": True, "hasProjections": eta,
                        "isImpredicative": False, "isK": False, "isRec": recursive, "isUnsafe": False, "levelParams": [],
@@ -217,18 +217,31 @@ def bad_universe(f):
     f.definition("asked", f.type, f.type)
 
 
-def box(f):
+def box(f, under=None):
     # inductive Box (α : Type) : Type | mk (x : α) : Box α
-    f.block("Box", [("mk", f.pi(f.type, f.var(0), f.of("Box", f.var(1))), 1)], type=f.pi(f.type, f.type), params=1)
+    f.block("Box", [("mk", f.pi(f.type, f.var(0), f.of("Box", f.var(1))), 1)], type=f.pi(f.type, f.type), params=1, under=under)
+
+
+def tree(f):
+    # inductive Tree : Type | leaf : Tree | node (x : Box Tree) : Tree
+    tree = f.const("Tree")
+    f.block("Tree", [("leaf", tree, 0), ("node", f.pi(f.of("Box", tree), tree), 1)], nested=1, recursive=True)
+    f.theorem("asked", f.Pa, f.p)
 
 
 @case
 def good_nested_without_recursors(f):
     # Lean makes the recursors itself: of `Tree`, and of the `Box Tree` in it.
     box(f)
-    tree = f.const("Tree")
-    f.block("Tree", [("leaf", tree, 0), ("node", f.pi(f.of("Box", tree), tree), 1)], nested=1, recursive=True)
-    f.theorem("asked", f.Pa, f.p)
+    tree(f)
+
+
+@case
+def bad_nested_named_elsewhere(f):
+    # Lean gives the constructor of the copied `Box` a name of its own by its type's name. One that isn't named after its type, as a private
+    # one isn't, keeps its name, and that is declared already.
+    box(f, under="Elsewhere")
+    tree(f)
 
 
 @case
