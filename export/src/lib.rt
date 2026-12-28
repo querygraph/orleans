@@ -557,6 +557,29 @@ mod tests {
         }
     }
 
+    /// Lean 4.37's reader takes what isn't UTF-8, and no control byte.
+    #[test]
+    fn a_strings_bytes_have_to_be_what_leans_reader_takes() {
+        let name = |bytes: &[u8]| {
+            let mut line: Vec<u8> = Vec::new();
+            line.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a");
+            line.extend_from_slice(bytes);
+            line.extend_from_slice(b"b\"}}\n");
+            line
+        };
+        let (control, other, fine): ([&[u8]; 4], [&[u8]; 3], [&[u8]; 3]) =
+            ([&[0], b"\t", b"\r", &[0x1f]], [&[0xff], &[0xc0, 0xaf], &[0xed, 0xa0, 0x80]], [&[0x7f], &[0xc3, 0xa4], &[0xe2, 0x80, 0xa8]]);
+        for bytes in control {
+            assert!(malformed(&name(bytes)) == Some((2, What::Syntax)) && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
+        }
+        for bytes in other {
+            assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
+        }
+        for bytes in fine {
+            assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)).is_none(), "{:?}", bytes);
+        }
+    }
+
     /// A recursor's rule that has rules, whose rule has rules, and so on: with a call for each of them the stack would run out.
     #[test]
     fn rules_within_rules_are_passed_over() {

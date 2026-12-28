@@ -444,7 +444,7 @@ impl Chunk {
         if lines.len() == 0 {
             return true;
         }
-        if !decode_runs(lines, &mut self.batch) || self.batch.strict && self.batch.dirty != 0 {
+        if !decode_runs(lines, &mut self.batch) || self.batch.dirty != 0 {
             return false;
         }
         // The id of the chunk's first row, if it has one, by its own word.

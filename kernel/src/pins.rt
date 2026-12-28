@@ -12,17 +12,17 @@
 //!
 //! For each such name that the file declares, a print is taken of everything its meaning
 //! rests on: its declaration, and every declaration reached from it through types and through
-//! the values of definitions. A theorem's proof and an opaque constant's value aren't followed,
-//! since the kernel never unfolds them, and a recursor's rules aren't, since `inductive`
-//! generates them again. Names of binders, hints and metadata around declarations aren't part
-//! of it. The print has to be one of those taken from Lean's own library (`PINS`).
+//! the values of definitions. A theorem's proof isn't followed, since any other does as well, nor
+//! an opaque constant's value, which the kernel never unfolds, nor a recursor's rules, which
+//! `inductive` generates again. Names of binders, hints and metadata aren't part of it. The print
+//! has to be one of those taken from Lean's own library (`PINS`).
 //!
 //! A print is the first 128 bits of a SHA-256. Each declaration is written as words that say all
 //! of it and nothing of how the file numbers things (`Text`), and is hashed; a name's print is
 //! the hash of the hashes of all that is reached from it. So whoever wants another `Nat.add` to
-//! pass has to find a second text for one of some eighty prints, and nobody knows how to do that
-//! in fewer than 2^121 tries. `tools/pins.py` describes the words, and works the prints out from
-//! a file without this program.
+//! pass has to find a second text for one of these prints or of the declarations under them, which
+//! are some thousands, and nobody knows how to do that in fewer than 2^115 tries. `tools/pins.py`
+//! describes the words, and works the prints out from a file without this program.
 
 use orleans_term::decl::{PARTIAL, UNSAFE};
 use orleans_term::expr::Kind;
@@ -375,7 +375,8 @@ impl Text {
                 }
                 _ => [a, b, c],
             };
-            let found = self.object([TERM + kind as u32, a, b, c])?;
+            // Metadata says nothing: a term with some has the number of the term inside.
+            let found = if kind == Kind::MData { a } else { self.object([TERM + kind as u32, a, b, c])? };
             self.give([TERM_ID, k, 0, 0], found)?;
         }
         Ok(self.numbers.get([TERM_ID, id, 0, 0]))
@@ -561,6 +562,11 @@ pub fn forged(store: &Store) -> u32 {
     NONE
 }
 
+/// Whether `PINS` has the prints of this Lean, so that an export of it with others isn't honest.
+pub fn knows(lean: &[u8]) -> bool {
+    LEANS.contains(&lean)
+}
+
 fn is_pinned(name: u64, a: u64, b: u64) -> bool {
     let mut k = 0;
     while k < PINS.len() {
@@ -584,7 +590,7 @@ mod tests {
     }
 
     /// The print of `axiom Nat.{u} : ∀ x : other.7, (fun _ : other.7 => Sort (max u 0)) x`, or of the same with `imax`.
-    /// With `turned` the file has other things too, these in another order, and one of them twice.
+    /// With `turned` the file has other things too, these in another order, one of them twice, and one with metadata.
     fn nat(turned: bool, imax: bool) -> Print {
         let mut store = Store::new();
         let mut x = 0;
@@ -606,7 +612,8 @@ mod tests {
         if !turned {
             x = made(store.bvar(0));
         }
-        let body = made(store.app(function, x));
+        let applied = made(store.app(function, x));
+        let body = if turned { made(store.mdata(applied)) } else { applied };
         let ty = made(store.binder(false, 1, u, again, body));
         let nat = made(store.name_text(0, b"Nat"));
         let block = store.block();
@@ -636,6 +643,7 @@ mod tests {
         assert!(forged(&store) == NONE);
         // `axiom Nat : Prop`, as the Arena's `nat-as-axiom-lit` has it.
         assert!(is_forged_as_an_axiom(b"Nat"));
+        assert!(knows(b"4.38.0-rc2") && !knows(b"4.38.0") && !knows(b""));
     }
 
     /// Whether a file that says `axiom NAME : Prop` and no more is refused for that name.
@@ -658,6 +666,9 @@ mod tests {
         assert!(!is_forged_as_an_axiom(b"someParam"));
     }
 }
+
+/// The Leans whose libraries `PINS` was made from, as an export's first line names them.
+const LEANS: [&[u8]; 7] = [b"4.34.0-rc2", b"4.34.1", b"4.35.0", b"4.36.0", b"4.37.0", b"4.38.0-rc1", b"4.38.0-rc2"];
 
 /// Triples: a name's place in `native_names`, and the halves of its print in one of Lean's own
 /// libraries: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1 and 4.38.0-rc2. Each line is

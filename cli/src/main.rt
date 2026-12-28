@@ -5,7 +5,7 @@
 //! `orleans compare MARK FILE`: say of each declaration that is marked as a question what both kernels say of it.
 
 use orleans_export::{CHUNK, Failure, What, read_file_by};
-use orleans_kernel::pins::{Print, forged, native_names, prints};
+use orleans_kernel::pins::{Print, forged, knows, native_names, prints};
 use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, Stop, compare, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
@@ -383,8 +383,7 @@ fn main() {
             if by_format {
                 let name = forged(&store);
                 if name != 0xffff_ffff {
-                    let lean = text(&info.lean);
-                    if lean.starts_with("4.34.") || lean.starts_with("4.35.") || lean.starts_with("4.36.") || lean.starts_with("4.37.") || lean.starts_with("4.38.") {
+                    if knows(&info.lean) {
                         println!("rejected: {} isn't Lean's own, and the kernel takes it for Lean's by its name", name_of(&store, name));
                         std::process::exit(1);
                     }

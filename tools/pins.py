@@ -29,14 +29,13 @@ for none, or a plain number. Of a term's parts the last comes first.
     24 low high               a number below 2^64
     25 text length            a larger one, its digits
     26 text length            a string
-    27 of                     metadata
     28 text length            a byte array
 
 Then what it says of them: `64 + kind, name, flags, parameters` and `80, type, value, hint`; `81` with three numbers and `82` with names for a part of an
 inductive block. `96, name` is a name without a declaration.
 
-Left out are the names and kinds of binders, the hints of definitions, what metadata has in it, the proof of a theorem and the value of an opaque
-constant, which no kernel unfolds, and the rules of a recursor, which Orleans makes itself.
+Left out are the names and kinds of binders, the hints of definitions, metadata, the proof of a theorem, for which any other does as well, the value of an
+opaque constant, which no kernel unfolds, and the rules of a recursor, which Orleans makes itself.
 
 The hash of a declaration is the first 128 bits of the SHA-256 of its words. The print of a name is the same of the hashes of all that it reaches: itself first, and then
 always the newest of those that were reached and not gone through yet.
@@ -196,8 +195,10 @@ class Text:
             if what == "proj":
                 self.reached[r["typeName"]] = True
                 return self.object(23, self.name(r["typeName"]), r["idx"], *of)
+            if what == "mdata":
+                return of[0]
             if what in PARTS:
-                return self.object(dict(app=19, lam=20, forallE=21, letE=22, mdata=27)[what], *of)
+                return self.object(dict(app=19, lam=20, forallE=21, letE=22)[what], *of)
             if what == "natVal":
                 n = int(r)
                 if n < 1 << 64:

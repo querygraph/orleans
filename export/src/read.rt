@@ -396,7 +396,7 @@ impl Reading {
             // It is the first line with a fault that counts, however many threads shared them.
             let resolved = resolve(batch, &mut self.store, &mut self.info);
             let strict = self.info.lean_4_38;
-            let dirty = strict && batch.dirty != 0;
+            let dirty = batch.dirty != 0;
             if let Err((at, what)) = resolved {
                 if !dirty || at as u64 + 1 < batch.dirty as u64 {
                     if strict && sure(what) || of_keys(what) {
@@ -406,7 +406,9 @@ impl Reading {
                 }
             }
             if dirty {
-                return Err(Failure::Malformed(self.line + batch.dirty as u64 - 1, What::Syntax));
+                let line = self.line + batch.dirty as u64 - 1;
+                // Lean 4.37's reader doesn't look at the file's first line.
+                return Err(if strict || line > 1 { Failure::Malformed(line, What::Syntax) } else { Failure::Refused(line, What::Syntax) });
             }
             if let Some(what) = batch.refused {
                 // Lean's reader doesn't look at the file's first line.

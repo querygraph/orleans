@@ -114,7 +114,7 @@ pub struct Batch {
     pub refused: Option<What>,
     /// Lean 4.38's reader is sure to refuse that line too, if the file is of format 3.2.
     pub fault: bool,
-    /// One more than the first line with a string that Lean 4.38's reader refuses, or 0.
+    /// One more than the first line with a string that Lean's reader of this format refuses, or 0.
     pub dirty: usize,
     /// The file is of format 3.2, whose reader (Lean 4.38's) takes a record only with its own
     /// kind's keys, all of them. Format 3.1's (Lean 4.37's) wants them all too and passes over
@@ -1348,7 +1348,7 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
                 batch.line = line;
                 batch.refused = Some(what);
                 batch.fault = scan.fault || batch.strict && is_refused_by_lean(bytes, start);
-                if scan.dirty && batch.dirty == 0 {
+                if scan.is_dirty(batch.strict) && batch.dirty == 0 {
                     batch.dirty = line + 1;
                 }
                 return false;
@@ -1357,7 +1357,7 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
                 batch.run_of_one();
             }
         }
-        if scan.dirty && batch.dirty == 0 {
+        if scan.is_dirty(batch.strict) && batch.dirty == 0 {
             batch.dirty = line + batch.more() + batch.further + 1;
         }
         if !scan.next_line() {

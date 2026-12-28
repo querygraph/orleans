@@ -905,8 +905,8 @@ impl Checker {
     pub fn is_structure(&self, s: &Store, d: usize) -> bool {
         let decl = self.decl(s, d);
         if self.v438 {
-            // `has_eta`: the flag, which `add_inductive` checked.
-            return decl.kind == DeclKind::Induct && decl.flags & HAS_ETA != 0;
+            // `has_eta`: the flag. `add_inductive` checks it, but looks at types of the block before.
+            return decl.kind == DeclKind::Induct && decl.flags & HAS_ETA != 0 && self.ctor_count(s, d) == 1;
         }
         decl.kind == DeclKind::Induct
             && self.ctor_count(s, d) == 1

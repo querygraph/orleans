@@ -990,6 +990,41 @@ def bad_short_recursor(f):
     f.theorem("asked", of("N", three), f.const("n"))
 
 
+def without_lift(f):
+    """`Eq`, for which the kernel makes the recursor, and three of the quotient's four records."""
+    u, prop, x, of, pi = f.name("u"), f.prop, f.var, f.of, f.pi
+    lu = f.level(param=u)
+    su, eq, quot, mk = f.sort(lu), f.const("Eq", [lu]), f.const("Quot", [lu]), f.const("Quot.mk", [lu])
+    n, refl = f.name("Eq"), f.name("Eq.refl")
+    f.put({"inductive": {
+        "types": [{"all": [n], "ctors": [refl], "hasEta": False, "hasLargeElim": True, "hasProjections": False, "isImpredicative": False, "isK": True, "isRec": False,
+                   "isUnsafe": False, "levelParams": [u], "name": n, "numIndices": 1, "numNested": 0, "numParams": 2, "type": pi(su, x(0), x(1), prop)}],
+        "ctors": [{"cidx": 0, "induct": n, "isUnsafe": False, "levelParams": [u], "name": refl, "numFields": 0, "numParams": 2,
+                   "type": pi(su, x(0), of(eq, x(1), x(0), x(0)))}],
+        "recs": []}})
+    related = pi(x(0), x(1), prop)
+    for kind, name, type in (
+        ("type", "Quot", pi(su, related, f.sort(f.level(max=[f.level(succ=0), lu])))),
+        ("ctor", "Quot.mk", pi(su, related, x(1), of(quot, x(2), x(1)))),
+        ("ind", "Quot.ind", pi(su, related, pi(of(quot, x(1), x(0)), prop), pi(x(2), of(x(1), of(mk, x(3), x(2), x(0)))), of(quot, x(3), x(2)), of(x(2), x(0))))):
+        f.put({"quot": {"kind": kind, "levelParams": [u], "name": f.name(name), "type": type}})
+
+
+@bare
+@case
+def good_partial_lift(f):
+    # Lean's replay leaves partial definitions out, whatever they are called, and the kernel makes its own `Quot.lift`.
+    without_lift(f)
+    f.definition("Quot.lift", f.pi(f.prop, f.prop), f.fun(f.prop, f.var(0)), safety="partial", hints="opaque")
+
+
+@bare
+@case
+def bad_own_lift(f):
+    without_lift(f)
+    f.definition("Quot.lift", f.pi(f.prop, f.prop), f.fun(f.prop, f.var(0)))
+
+
 def main(out):
     for to, cases in ((out, CASES), (os.path.join(out, "left"), LEFT)):
         os.makedirs(to, exist_ok=True)

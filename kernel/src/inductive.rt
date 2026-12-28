@@ -18,6 +18,7 @@
 use crate::check::{find_name, reject, Checker, Env, Kernels, Open, NONE, SAFE_MODE};
 use crate::heap::OfBlock;
 use crate::level::Stop;
+use crate::replay::is_replayed;
 use crate::term::{Tm, APP, BVAR, CONST, LAM, LET, MDATA, NONDEP, PI, PROJ};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, IS_IMPREDICATIVE, IS_REC, K, UNSAFE};
 use orleans_term::{Decl, DeclKind, Store};
@@ -2351,12 +2352,10 @@ impl Checker {
             i += 1;
         }
         // In Lean 4.38 a constructor or a recursor that no block makes is the replay's to find.
-        if !self.v438 && listed != b.file_ctors {
-            return Err(Stop::Reject(reject::CTOR_MISMATCH));
-        }
         let no = Err(Stop::Reject(reject::REC_MISMATCH));
-        if !self.v438 && b.file_recs != b.types.len() {
-            return no;
+        let more = !self.v438 && (listed != b.file_ctors || b.file_recs != b.types.len());
+        if more && !self.has_anothers(s, b) {
+            return if listed != b.file_ctors { Err(Stop::Reject(reject::CTOR_MISMATCH)) } else { no };
         }
         i = 0;
         while i < b.types.len() {
@@ -2433,7 +2432,27 @@ impl Checker {
             }
             i += 1;
         }
-        Ok(())
+        if more { Err(Stop::Given) } else { Ok(()) }
+    }
+
+    /// Whether the record has a constructor or a recursor of a type that another record declares.
+    /// Lean 4.37's replay looks for each by its name, wherever it stands, so this may be right.
+    fn has_anothers(&self, s: &Store, b: &Block) -> bool {
+        let mut k = b.from;
+        while k < b.to {
+            let decl = s.decls[k];
+            k += 1;
+            let of = match decl.kind {
+                DeclKind::Ctor => s.lists[decl.more as usize],
+                DeclKind::Rec => s.names.nodes[decl.name as usize].pre,
+                _ => continue,
+            };
+            let d = if (of as usize) < s.decl_of.len() { s.decl_of[of as usize] as usize } else { 0 };
+            if d != 0 && s.decls[d - 1].kind == DeclKind::Induct && (d <= b.from || d > b.to) {
+                return true;
+            }
+        }
+        false
     }
 
     fn pi(&mut self, s: &Store, domain: u32, body: u32) -> Result<u32, Stop> {
@@ -2538,7 +2557,7 @@ impl Checker {
             if !self.v438 && (decl.kind != DeclKind::Quot || decl.hint as usize != h) {
                 return Err(differs);
             }
-            if decl.flags & UNSAFE != 0 {
+            if !is_replayed(&decl) {
                 if self.v438 {
                     self.missing = true;
                     decls.push(NO_DECL);

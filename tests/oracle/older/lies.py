@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes bad_recursive_eta_unsaid and bad_field_of_some_said_large from the files without the lie (make.sh)."""
+"""Writes bad_recursive_eta_unsaid, bad_field_of_some_said_large and good_older_elsewhere_unsaid from the files without the lie (make.sh)."""
 import json, os, sys
 
 FOLDER = sys.argv[1]
@@ -34,5 +34,15 @@ def into_every_universe(record, ids, older):
             return True
 
 
+def elsewhere(record, ids, older, moved=[]):
+    # The recursor of `And` in the record of the type that comes next. Lean goes by its name.
+    if moved:
+        record["inductive"]["recs"] += [moved.pop()]
+        return True
+    if record["inductive"]["types"][0]["name"] == ids[(0, "And")]:
+        moved.append(record["inductive"]["recs"].pop())
+
+
 lie("bad_recursive_eta", "bad_recursive_eta_unsaid", not_recursive)
 lie("bad_field_of_some", "bad_field_of_some_said_large", into_every_universe)
+lie("good_older", "good_older_elsewhere_unsaid", elsewhere)
