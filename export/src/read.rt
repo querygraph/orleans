@@ -38,7 +38,7 @@ pub struct Info {
     pub decode_nanos: u64,
     pub resolve_nanos: u64,
     /// How long the look took that says whether the file comes from a disk, and when its last chunk had
-    /// come if threads of their own have read it. 0 if there was no such thing.
+    /// come if a thread followed the disk. 0 if there was no such thing.
     pub probe_nanos: u64,
     pub fetch_nanos: u64,
 }

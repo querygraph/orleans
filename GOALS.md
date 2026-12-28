@@ -1742,11 +1742,11 @@ file comes as slowly as in the Arena, and is most of the difference between the 
 Sorting what a thread takes doesn't get that back. By types only within so many records of the file after one another, one thread takes 173.8 G with 4,096 of them, 173.3 with 16,384, 172.6 with 32,768, 169.8 with 131,072 and 167.7 with 262,144: what helps
 stands far apart in the file. Offering K2 only larger declarations early doesn't either: 168.9 to 169.8 G for four limits, and 169.2 without one, with four threads and the file at 600 MB a second.
 
-**The types in inductive blocks, 2026-12-28, 05:45** (branch `block-types`, not in this version). K0 checked these blocks alone. When it asks K2 first for the types of constructors and recursors, Mathlib takes 156.1 G instructions on two threads, not
+**The types in inductive blocks, 2026-12-28, 05:45**. K0 checked these blocks alone. When it asks K2 first for the types of constructors and recursors, Mathlib takes 156.1 G instructions on two threads, not
 163.1 (DESIGN.md 21). The first trial accepted wrong files, one of them a proof of `False`: a session keeps the values of closed terms, and a constructor's type found one that names what isn't there yet. Now K0 looks at every name first. This waits
 for Astra's review.
 
-**Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second (in the Arena's run of
+**Files from a disk, 2026-12-27, 22:50.** One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.2, 18.5). At 1.2 GB a second (in the Arena's run of
 `a22effb` the file came at 1.85) Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
 `cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
 
