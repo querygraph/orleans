@@ -782,14 +782,20 @@ Arena's expected outcome is the test, not Lean's verdict, for that folder.
 
 `kernel/src/pins.rt` is the check Lean leaves out, on only with
 `--lean=format` (`--lean=4.37` and `--lean=4.38` stay Lean's verdict). For
-each of 36 native names that a file declares, a fingerprint of its
+each of 36 native names that a file declares, a print of its
 declaration and of all that its meaning rests on (types, and values of
 definitions; not proofs, opaque values, binder names or hints) has to be
 one of 78 taken from Lean's own library of 4.34 to 4.38 (seven releases; `tests/arena/pins.txt`)
 (`orleans pins FILE` prints them). Otherwise the file is rejected if it
 says Lean 4.34 to 4.38, and for another Lean it is declined unless the
-kernel rejects it anyway. The fingerprint is two 64-bit sums, not a
-cryptographic hash. With it: `tools/arena-expected.sh` (the Arena's own
+kernel rejects it anyway. Until 28 December the print was two 64-bit sums, and
+somebody who tried could have given another `Nat.add` the print of Lean's. Now it is
+128 bits of a SHA-256. `tools/pins.py` works the prints out from a file
+without Orleans, and says the same of the libraries of all seven releases and of the
+3,310 test files (the Arena's, the proposed ones and lojok's) that both can read; old
+and new prints tell the same releases apart. For a new Lean: `orleans pins FILE --lean=format >> tests/arena/pins.txt`
+with an export of its `Init`, and `tools/pins.py --table tests/arena/pins.txt` writes the
+table for `pins.rt`. With it: `tools/arena-expected.sh` (the Arena's own
 expected outcomes, in `tests/arena/expected.tsv`) says 505 tests, 0 wrong,
 4 without a verdict; Lean's library of both versions, cedar, `init` and
 `std` are accepted as before. `tools/arena.sh check` still compares with
@@ -1710,6 +1716,19 @@ records, sessions of 2^17, 2^19 and 2^20 values take 1.8% more, 1.0% and 1.7% fe
 - *Terms of a session's own*, copied from the store when a session first evaluates them: it would take 199 M rows where the file has 119 M, if it takes each closed term whole. Not begun; it has to pay for
   itself by a reader without masks and copies.
 - *The tables of copies* cost the reader a third of its time and none of its instructions: on one thread it takes 11.0 to 13.4 s with them, 7.0 to 7.9 s without, for 31.4 and 31.3 G. That is waiting for memory.
+
+**Where the memory goes, 2026-12-28.** Of the 5.4 GB for Mathlib 2.85 are the rows, 2.0 the reader's table of copies, which goes when the file has been read, and 0.5 the rest. The threads touch the table before the rows. So where huge pages are short, as in
+the Arena, the table gets them for its four seconds, and the rows, which everything reads until the end, get small ones. Giving memory back shows too: from the verdict to the end of the process our VM takes 36 ms with huge pages and 274 with
+small ones, and the Arena 109. Of the 13 million terms of `Lean.ndjson` 58% are in proofs only, and nothing after the proof names them. A store that forgets them would be less than half as large; Corn needs 0.7 GB.
+
+**Lean's kernel after 4.38.0-rc2**, read on 28 December up to `06736177e9`: 18 commits. Orleans follows rc2, and so has none of the three that change a verdict:
+
+- #17319 hides the value of a `have` (a `let` with `nondep`) from its body, so it is checked as a function applied to that value. Our terms keep the mark (`NONDEP`), and neither kernel looks at it.
+- #17291 takes metadata out of a nested occurrence's parameters before it looks for the auxiliary type. With it, `leanexport` writes terms apart that differ only in this mark or in a binder's name or kind.
+- #17366: an auxiliary type has no projections, is impredicative if the block or the type that it copies is, and eliminates into every universe only if both do. That is one line in `inductive.rt`.
+
+The others are for speed. Two of them are ideas that K0 hasn't: variables are used again for binders with equal types (#17517), so that what was found under one binder counts under the next, and an application's arguments are checked before anything is put into its type (#17516). K2 does both
+by its nature.
 
 ### Next
 
