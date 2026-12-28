@@ -1670,8 +1670,12 @@ after `mathlib` has ended and left its memory free. So the next thing to try is 
 program, and the four new checks above on it or on trial builds of the same kernels. It takes 168.8 G instructions on Mathlib by our counter, 1.5% more. Its time isn't measured: so small a difference is lost among the runs. Known and left: true statements with numbers past Lean's limit (DESIGN.md 17.8), a few of format
 3.1 (19.3), and the nested `rules`.
 
-**Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second, which is about what the file
-came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
+**A better order, 2026-12-28, 04:50.** How much K2 finds again depends on which records follow each other on a thread. In the order of the types of their first eight variables Mathlib takes 161.9 G instructions on one thread, by namespace, as we had it,
+166.4 G, and as the file has them 174.4 G (DESIGN.md 17.9). With runs of up to 16,384 records and not 1,024, four threads take 164.8 G; they took 171.5 G. What is checked while the file arrives still goes in the file's order. That costs some 3 G when the
+file comes as slowly as in the Arena, and is most of the difference between the Arena's count and ours.
+
+**Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second (in the Arena's run of
+`a22effb` the file came at 1.85) Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
 `cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
 
 **The last test with one right answer.** Orleans declined the Arena's `perf/discarded-argument-chain`, a chain of 128 definitions the last of which does nothing with its argument. In a second try K2 now goes into any

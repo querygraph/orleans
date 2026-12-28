@@ -853,7 +853,7 @@ pub struct Plan {
     /// made it: the threads have begun with the heavy ones by then.
     lights: usize,
     light: OnceLock<Vec<u32>>,
-    by_namespace: bool,
+    by_variables: bool,
     pub env: Env,
     /// A constructor or a recursor that the replay postpones and that no block declares:
     /// `checkPostponedConstructors` or `checkPostponedRecursors` fails on it at the end.
@@ -878,52 +878,29 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The order of the records that aren't heavy: the replay's, or if `by_namespace` those of a
-    /// namespace one after another, so that K2 finds in one what it found in its neighbours.
+    /// The order of the records that aren't heavy: the replay's, or if `by_variables` by the types of the first
+    /// variables that each is about (`Start`), so that K2 finds in one what it found in its neighbours. Two
+    /// theorems over the same rings and modules have more in common than two of one namespace. On Mathlib and
+    /// one thread this takes 161.9 G instructions, the order of the namespaces 166.4 G and the file's 174.4 G.
     /// Either is only a schedule: a record's place in the replay says what it may name.
     fn order_light(&self, store: &Store) -> Vec<u32> {
         let mut order: Vec<u32> = Vec::with_capacity(self.lights);
-        let mut k = 0;
-        while k < self.units.len() {
-            if self.turns[k] == Turn::Light {
+        let mut starts: Vec<Start> = Vec::with_capacity(if self.by_variables { self.lights } else { 0 });
+        for (k, turn) in self.turns.iter().enumerate() {
+            if *turn != Turn::Light {
+                continue;
+            }
+            if self.by_variables {
+                starts.push(Start::of(store, store.decls[self.units[k] as usize].ty, k as u32));
+            } else {
                 order.push(k as u32);
             }
-            k += 1;
         }
-        if !self.by_namespace {
-            return order;
+        starts.sort_unstable_by(|x, y| x.compare(y));
+        for start in starts.iter() {
+            order.push(start.place);
         }
-        // The names in preorder. A name's prefix has a lower id. So the records at and below each
-        // name are counted from the last name to the first, and then each takes its part from the
-        // end of its prefix's, from the first to the last.
-        let names = store.names.nodes.len();
-        let name_of = |k: u32| store.decls[self.units[k as usize] as usize].name as usize;
-        let mut count: Vec<u32> = Vec::zeroed(names);
-        for &k in order.iter() {
-            count[name_of(k)] += 1;
-        }
-        let mut id = names;
-        while id > 1 {
-            id -= 1;
-            let size = count[id];
-            count[store.names.nodes[id].pre as usize] += size;
-        }
-        let mut end: Vec<u32> = Vec::zeroed(names);
-        end[0] = order.len() as u32;
-        id = 1;
-        while id < names {
-            let pre = store.names.nodes[id].pre as usize;
-            end[id] = end[pre];
-            end[pre] -= count[id];
-            id += 1;
-        }
-        let mut sorted: Vec<u32> = Vec::zeroed(order.len());
-        for &k in order.iter().rev() {
-            let name = name_of(k);
-            end[name] -= 1;
-            sorted[end[name] as usize] = k;
-        }
-        sorted
+        order
     }
 
     /// Whether every constant that the declaration `d` names is before its place in the replay,
@@ -935,6 +912,45 @@ impl Plan {
             Some(uses) => all_before(&self.env, &uses.list[uses.at[d]..uses.at[d + 1]], place),
             None => place >= self.sound.len() || self.sound[place] != 0,
         }
+    }
+}
+
+/// How many of a type's first variables count for the order, in pairs. With four variables instead of eight Mathlib
+/// takes 1.5 G instructions more, with twelve 0.2 G less.
+const PAIRS: usize = 4;
+
+/// A record by its first declaration's type: the types of the first variables, and what is left after them if they are
+/// fewer, each by its number in the store, two in a word; then its place.
+#[derive(Clone, Copy, Drop)]
+struct Start {
+    by: [u64; PAIRS],
+    place: u32,
+}
+
+impl Start {
+    fn of(store: &Store, ty: u32, place: u32) -> Start {
+        let mut by = [0; PAIRS];
+        let mut e = ty;
+        for k in 0..2 * PAIRS {
+            let node = store.nodes[e as usize];
+            let is_variable = node.kind() == Kind::Pi;
+            let part = if is_variable { node.a } else { e };
+            by[k / 2] |= (part as u64) << (32 * (1 - k % 2));
+            if !is_variable {
+                break;
+            }
+            e = node.b;
+        }
+        Start { by, place }
+    }
+
+    fn compare(&self, other: &Start) -> std::cmp::Ordering {
+        for k in 0..PAIRS {
+            if self.by[k] != other.by[k] {
+                return self.by[k].cmp(&other.by[k]);
+            }
+        }
+        self.place.cmp(&other.place)
     }
 }
 
@@ -1023,7 +1039,7 @@ fn glances(store: &Store, todo: &[u8], threads: usize) -> Vec<Glance> {
 /// If `short`, only what Lean replays before all else is walked to so, and the rest is as the
 /// file has it. Nothing, if the file isn't one for that. `early` is `Run::early` for a short plan,
 /// and empty for the other.
-pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short: bool, early: &[u32], slow: bool) -> Option<Plan> {
+pub fn plan(store: &Store, threads: usize, v438: bool, by_variables: bool, short: bool, early: &[u32], slow: bool) -> Option<Plan> {
     if short && !store.in_order {
         return None;
     }
@@ -1431,7 +1447,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
         Sets::All(uses) => Some(uses),
         _ => None,
     };
-    Some(Plan { units, heavy: first, turns, lights, light: OnceLock::new(), by_namespace, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses, long: Vec::new() })
+    Some(Plan { units, heavy: first, turns, lights, light: OnceLock::new(), by_variables, env: Env { pos, quot, rec_of, aux, failed: AtomicUsize::new(NONE) }, orphan, broken: bad, v438, phantom, known, short, sound, uses, long: Vec::new() })
 }
 
 /// What a replay found.
@@ -1481,9 +1497,9 @@ pub struct Run<'a> {
 }
 
 /// The most records that a thread takes at a time (`Shares`) for K2, which finds again in one record what it found in its
-/// neighbours: on Mathlib runs of 1,024 take a sixth fewer steps than single records. K0 checks each from
-/// nothing, and gets one at a time.
-const RUN: usize = 1024;
+/// neighbours: on Mathlib runs of 1,024 take a sixth fewer steps than single records, and these 1.2 G instructions fewer than
+/// those, on four threads. Longer ones take no fewer. K0 checks each from nothing, and gets one at a time.
+const RUN: usize = 1 << 14;
 /// About how many of the largest records go first (LeanOx's number).
 const HEAVY: usize = 512;
 /// How many steps K0 takes for a record, of those that `Checker::spend` counts, before it leaves

@@ -978,7 +978,8 @@ among them, for what two functions of one term hold, and for a closed operation 
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
-the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but it would find the same again, if it takes no more steps than it is given (17.8). Whatever wouldn't hold for that has a session to itself, but for `left/bad_by_rule_k*` (17.4). Anything that isn't accepted there is checked again in Lean's order of replay,
+the 512 largest first, then runs of up to 16,384 in the order of the types of the variables that each record's type begins with (`Plan::order_light`): two theorems over the same rings and modules have
+more in common than two of one namespace. On Mathlib and one thread that order takes 161.9 G instructions, the one by namespace that we had before 166.4 G, and the file's own 174.4 G. The order doesn't matter for the verdict: what K2 found for one record of a session counts for the next, but it would find the same again, if it takes no more steps than it is given (17.8). Whatever wouldn't hold for that has a session to itself, but for `left/bad_by_rule_k*` (17.4). Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for
@@ -1050,8 +1051,8 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 
 Mathlib then takes 10.1 s in that container (median of six runs in the later turn), and about 350,000 of 812,805 declarations are accepted before the last chunk
 has come. With 1.85 GB a second from the disk it takes 9.6 s, not 10.2 (two runs each), and with the file in memory 8.7 s, not 8.9 (three each).
-A checked declaration costs more this way than in the plan, whose order is by namespace: if all were checked in the file's order, the whole would take
-176 G instructions, not 166.
+A checked declaration costs more this way than in the plan, whose order is a better one (17.9): if all were checked in the file's order, the whole would take
+174 G instructions, not 162.
 
 What was tried and left:
 
@@ -1060,6 +1061,8 @@ What was tried and left:
 - A thread goes back to the file only when four chunks wait for it (11.1 s, with two reading threads), or the threads go back one after another (no difference).
 - A thread begins to decode only when three times as many chunks wait as there are threads before it, so that few decode at a time: 10.0 s against 10.1 (six runs each).
 - Early runs ordered by namespace within the stretch of the file that is there: 1.6% fewer instructions if all is checked so, less than 1% in practice.
+  By the plan's present order it takes stretches of 100,000 declarations and more to come to 3%.
+- Only declarations of 64 rows or more are checked early, or of 128, 256 or 512, since a large one has less from its neighbours: no difference.
 
 ### 18.3 Why the verdict is the same
 
