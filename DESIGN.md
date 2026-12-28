@@ -1157,6 +1157,19 @@ took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time
 program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory
 was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28").
 
+### 18.6 Where memory is short (2026-12-28): two trials, for review
+
+In the Arena `mathlib` begins with 2.6 GB free. It needs 5.5 GB for itself and 6.7 for its file, and Linux's own work on it took 13 of 54 s of processor time (GOALS.md). Every large array asks for huge pages (`orleans_term::Pages`), and there Linux gave 1,652 and refused 1,828.
+
+*What has been read goes back, second form* (branch `give-back-4`). The first one had two faults: the thread that asks the disk ahead gave the pages back itself, and it stayed within 40 chunks of the others, so the file came as slowly as they read it (18.5). Now nobody is held back. The thread that has done the last of 16 chunks gives back the 16
+that end 64 chunks before it (`Course::give_back`). A chunk is decoded only after those before it have been begun, and each thread has one at a time, so nobody needs those any more. If somebody did, as `read.rt` with a file that isn't taken, the disk still has them. 64 chunks is long after, because each processor keeps the last pages that it read in a list
+of its own, and Linux stops all of them to take a page out of one.
+
+*Each huge page of the rows is made once* (branch `pages-ahead`). The chunks that eight threads fill in at a time have some 3.5 MB of rows, so several threads come to a new huge page together. Each has the system find one and fill it with zeros, and then all but one are given back. The Arena's counts show it: the run had 5.52 GB, which is 2,740 pages of 2 MiB.
+1,652 were huge, so some 1,090 were refused, and 1,828 refusals are counted: 1.7 threads for a page. Each of them had waited for Linux to move memory about. Now a thread that has taken its chunk makes the pages of the next 28 chunks that nobody has begun (`Course::make_pages`), by the write that changes nothing which `decode` has for small pages.
+
+Neither changes what is read. Our VM has enough huge pages, so it can show only what the first saves, and the Arena alone what both do.
+
 ## 19. K2 for files of format 3.1 (2026-12-27)
 
 ### 19.1 Why
