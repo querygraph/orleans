@@ -370,6 +370,7 @@ impl Piece {
         let last = (to - 1 - start) as usize;
         let mut have = 0;
         let mut ask = last + 1 + TAIL;
+        let mut first = 0;
         let mut end;
         loop {
             let want = if size - start < ask as u64 { (size - start) as usize } else { ask };
@@ -379,6 +380,18 @@ impl Piece {
             }
             if file.read_exact_at(&mut buffer[have..want], start + have as u64).is_err() {
                 return false;
+            }
+            if from > 0 && have == 0 {
+                // A line starts behind each newline that comes before the chunk's last byte. Within a very long line there is none,
+                // and nobody goes on to its end.
+                while first < last && buffer[first] != b'\n' {
+                    first += 1;
+                }
+                if first == last {
+                    (self.first, self.end) = (0, 0);
+                    return true;
+                }
+                first += 1;
             }
             have = want;
             end = last;
@@ -395,15 +408,7 @@ impl Piece {
             ask *= 2;
         }
         // Now `buffer[end]` is the newline that ends the last line that starts in the chunk.
-        let mut first = 0;
-        if from > 0 {
-            while buffer[first] != b'\n' {
-                first += 1;
-            }
-            first += 1;
-        }
-        // None may start in it.
-        (self.first, self.end) = if first > last { (0, 0) } else { (first, end + 1) };
+        (self.first, self.end) = (first, end + 1);
         true
     }
 
@@ -1216,9 +1221,36 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
 
 #[cfg(test)]
 mod tests {
-    use std::assert;
-    use super::{Deep, Rows, Table};
+    use std::fs::{self, File};
+    use std::{assert, panic};
+    use super::{Deep, Piece, Rows, TAIL, Table};
     use orleans_term::expr::{self, Kind, Node};
+
+    #[test]
+    fn a_piece_has_the_lines_that_start_in_it_and_no_more_is_read_if_none_does() {
+        let path = "orleans-pieces.txt";
+        let mut all: Vec<u8> = Vec::new();
+        for length in [3usize, 0, 1, 20000, 5, 0, 12, 9000] {
+            all.resize(all.len() + length, b'x');
+            all.push(b'\n');
+        }
+        assert!(fs::write(path, &all).is_ok());
+        let Ok(file) = File::open(path) else { panic!() };
+        for bytes in [1usize, 7, 64, 1000, 5000, 100000] {
+            let mut lines: Vec<u8> = Vec::new();
+            let mut from = 0;
+            while from < all.len() {
+                let to = if all.len() - from < bytes { all.len() } else { from + bytes };
+                let mut piece = Piece::new();
+                assert!(piece.read(&file, all.len() as u64, from as u64, to as u64));
+                assert!(piece.lines().len() > 0 || piece.buffer.len() <= to - from + TAIL + 2);
+                lines.extend_from_slice(piece.lines());
+                from = to;
+            }
+            assert!(lines[..] == all[..]);
+        }
+        assert!(fs::remove_file(path).is_ok());
+    }
 
     #[test]
     fn deferred_applications_resume_at_the_right_row() {
