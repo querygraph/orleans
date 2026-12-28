@@ -1366,3 +1366,161 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
         line += 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::assert;
+    use super::{Batch, Record, SHORTEST_APP, Tag, usual};
+    use crate::scan::Scan;
+
+    fn put(to: &mut Vec<u8>, text: String) {
+        to.extend_from_slice(text.as_bytes());
+    }
+
+    /// The ids that follow their count at `at`, with commas, and what comes after them.
+    fn ids(words: &[u32], at: usize, count: usize) -> String {
+        let mut text = String::new();
+        for k in at..at + count {
+            text.push_str(&format!("{}{}", if k > at { "," } else { "" }, words[k]));
+        }
+        text
+    }
+
+    /// What lean4export writes for a record of a usual line, but for the newline at its end.
+    fn write(to: &mut Vec<u8>, batch: &Batch, r: &Record) {
+        let Record { id, a, b, c, d, .. } = *r;
+        let words = &batch.words;
+        let info = ["default", "implicit", "strictImplicit", "instImplicit"];
+        match r.tag {
+            Tag::App if batch.pairs.len() == 0 => put(to, format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}", b, a, id)),
+            Tag::App => {
+                for k in 0..d + 1 {
+                    let [function, argument] = batch.pairs[(c + k) as usize];
+                    let end = if k < d { "\n" } else { "" };
+                    put(to, format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}{}", argument, function, id + k, end));
+                }
+            }
+            Tag::Lam => {
+                put(to, format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"{}\",\"body\":{},\"name\":{},\"type\":{}}}}}", id, info[d as usize], c, a, b));
+            }
+            Tag::Pi => {
+                put(to, format!("{{\"forallE\":{{\"binderInfo\":\"{}\",\"body\":{},\"name\":{},\"type\":{}}},\"ie\":{}}}", info[d as usize], c, a, b, id));
+            }
+            Tag::Let | Tag::LetNondep => {
+                let nondep = if r.tag == Tag::Let { "false" } else { "true" };
+                put(to, format!("{{\"ie\":{},\"letE\":{{\"body\":{},\"name\":{},\"nondep\":{},\"type\":{},\"value\":{}}}}}", id, c, d, nondep, a, b));
+            }
+            Tag::Proj => put(to, format!("{{\"ie\":{},\"proj\":{{\"idx\":{},\"struct\":{},\"typeName\":{}}}}}", id, b, c, a)),
+            Tag::Const => put(to, format!("{{\"const\":{{\"name\":{},\"us\":[{}]}},\"ie\":{}}}", a, ids(words, b as usize, c as usize), id)),
+            Tag::LevelSucc => put(to, format!("{{\"il\":{},\"succ\":{}}}", id, a)),
+            Tag::LevelMax => put(to, format!("{{\"il\":{},\"max\":[{},{}]}}", id, a, b)),
+            Tag::LevelIMax => put(to, format!("{{\"il\":{},\"imax\":[{},{}]}}", id, a, b)),
+            Tag::NameNum => put(to, format!("{{\"in\":{},\"num\":{{\"i\":{},\"pre\":{}}}}}", id, b, a)),
+            Tag::NameStr => {
+                put(to, format!("{{\"in\":{},\"str\":{{\"pre\":{},\"str\":\"", id, a));
+                to.extend_from_slice(&batch.text[b as usize..b as usize + c as usize]);
+                put(to, String::from("\"}}"));
+            }
+            Tag::Thm | Tag::Def => {
+                let at = a as usize;
+                let params = words[at + 5] as usize;
+                let all = at + 6 + params;
+                put(to, format!("{{\"{}\":{{\"all\":[{}]", if r.tag == Tag::Thm { "thm" } else { "def" }, ids(words, all + 1, words[all] as usize)));
+                if r.tag == Tag::Def {
+                    put(to, match words[at + 4] {
+                        0 => String::from(",\"hints\":\"opaque\""),
+                        1 => String::from(",\"hints\":\"abbrev\""),
+                        height => format!(",\"hints\":{{\"regular\":{}}}", height - 2),
+                    });
+                }
+                put(to, format!(",\"levelParams\":[{}],\"name\":{}", ids(words, at + 6, params), words[at]));
+                put(to, String::from(if r.tag == Tag::Def { ",\"safety\":\"safe\"" } else { "" }));
+                put(to, format!(",\"type\":{},\"value\":{}}}}}", words[at + 1], words[at + 2]));
+            }
+            _ => put(to, String::from("no usual line")),
+        }
+    }
+
+    /// Two lines of each kind, with a row's id where they have one.
+    const LINES: &[(u64, &[u8])] = &[
+        (1, b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":1}\n{\"app\":{\"arg\":1,\"fn\":0},\"ie\":2}\n"),
+        (9, b"{\"app\":{\"arg\":7,\"fn\":12},\"ie\":9}\n{\"app\":{\"arg\":9,\"fn\":8},\"ie\":10}\n"),
+        (199, b"{\"app\":{\"arg\":99,\"fn\":100},\"ie\":199}\n{\"app\":{\"arg\":10,\"fn\":198},\"ie\":200}\n"),
+        (999_999_998, b"{\"app\":{\"arg\":123456789,\"fn\":987654321},\"ie\":999999998}\n{\"app\":{\"arg\":12345678,\"fn\":98765432},\"ie\":999999999}\n"),
+        (999_999_999, b"{\"app\":{\"arg\":1234567,\"fn\":7654321},\"ie\":999999999}\n{\"app\":{\"arg\":1,\"fn\":2},\"ie\":1000000000}\n"),
+        (20, b"{\"ie\":20,\"lam\":{\"binderInfo\":\"default\",\"body\":19,\"name\":3,\"type\":0}}\n{\"ie\":21,\"lam\":{\"binderInfo\":\"implicit\",\"body\":20,\"name\":0,\"type\":11}}\n"),
+        (999_999_998, b"{\"ie\":999999998,\"lam\":{\"binderInfo\":\"strictImplicit\",\"body\":123456789,\"name\":234567891,\"type\":345678912}}\n{\"ie\":999999999,\"lam\":{\"binderInfo\":\"instImplicit\",\"body\":12345678,\"name\":3456789,\"type\":456789}}\n"),
+        (20, b"{\"forallE\":{\"binderInfo\":\"default\",\"body\":19,\"name\":3,\"type\":0},\"ie\":20}\n{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":20,\"name\":0,\"type\":11},\"ie\":21}\n"),
+        (999_999_998, b"{\"forallE\":{\"binderInfo\":\"strictImplicit\",\"body\":123456789,\"name\":234567891,\"type\":345678912},\"ie\":999999998}\n{\"forallE\":{\"binderInfo\":\"instImplicit\",\"body\":12345678,\"name\":3456789,\"type\":456789},\"ie\":999999999}\n"),
+        (31, b"{\"const\":{\"name\":123456789,\"us\":[]},\"ie\":31}\n{\"const\":{\"name\":4,\"us\":[1,22,333]},\"ie\":32}\n"),
+        (41, b"{\"ie\":41,\"letE\":{\"body\":40,\"name\":5,\"nondep\":false,\"type\":39,\"value\":38}}\n{\"ie\":42,\"letE\":{\"body\":0,\"name\":0,\"nondep\":true,\"type\":0,\"value\":0}}\n"),
+        (51, b"{\"ie\":51,\"proj\":{\"idx\":2,\"struct\":50,\"typeName\":123456789}}\n{\"ie\":52,\"proj\":{\"idx\":0,\"struct\":0,\"typeName\":1}}\n"),
+        (0, b"{\"il\":6,\"succ\":5}\n{\"il\":7,\"max\":[6,123456789]}\n"),
+        (0, b"{\"il\":8,\"imax\":[0,7]}\n{\"il\":9,\"succ\":8}\n"),
+        (0, b"{\"in\":61,\"num\":{\"i\":0,\"pre\":60}}\n{\"in\":62,\"num\":{\"i\":123456789,\"pre\":0}}\n"),
+        (0, b"{\"in\":63,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n{\"in\":64,\"str\":{\"pre\":63,\"str\":\"a_name_of_more_than_sixteen_bytes_and_then_of_more_than_thirty_two\"}}\n"),
+        (0, b"{\"thm\":{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":12,\"value\":15}}\n{\"thm\":{\"all\":[4,5],\"levelParams\":[2,33],\"name\":4,\"type\":12,\"value\":123456789}}\n"),
+        (0, b"{\"def\":{\"all\":[4],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":4,\"safety\":\"safe\",\"type\":1,\"value\":2}}\n{\"def\":{\"all\":[],\"hints\":{\"regular\":70},\"levelParams\":[1],\"name\":4,\"safety\":\"safe\",\"type\":1,\"value\":2}}\n"),
+        (0, b"{\"def\":{\"all\":[4],\"hints\":\"opaque\",\"levelParams\":[],\"name\":4,\"safety\":\"safe\",\"type\":1,\"value\":2}}\n{\"il\":9,\"succ\":8}\n"),
+    ];
+
+    /// Room after a line, and what may come there.
+    const AFTER: &[u8] = b"{\"ie\":90,\"sort\":1}\n{\"ie\":91,\"natVal\":\"12345678901234567890123456789012345678901234567890\"}\n{\"ie\":92,\"sort\":1}\n{\"ie\":93,\"natVal\":\"12345678901234567890123456789012345678901234567890\"}\n{\"ie\":94,\"natVal\":\"12345678901234567890123456789012345678901234567890\"}\n{\"ie\":95,\"sort\":1}\n";
+    const BEFORE: &[u8] = b"{\"ie\":90,\"sort\":1}\n{\"ie\":91,\"sort\":1}\n";
+
+    /// Whether the line after `BEFORE` is a usual one. Then what was read of it, and of any after it, is written as it stands there.
+    fn is_usual(text: &[u8], batch: &mut Batch, row: u64, runs: bool) -> bool {
+        batch.clear();
+        batch.row = row;
+        batch.pairs.reserve(text.len() / SHORTEST_APP + 1);
+        let mut scan = Scan::new(text, BEFORE.len());
+        if !usual(&mut scan, batch, runs) {
+            return false;
+        }
+        let read = &text[BEFORE.len()..scan.at];
+        let mut written = Vec::new();
+        for record in batch.records.iter() {
+            if written.len() > 0 {
+                written.push(b'\n');
+            }
+            write(&mut written, batch, record);
+        }
+        // A string may have been written with escapes.
+        assert!(written == *read || read.contains(&b'\\'), "{} is not {}", String::from_utf8_lossy(read), String::from_utf8_lossy(&written));
+        true
+    }
+
+    /// The usual ways take a line for what lean4export writes for some record, and for that one, or not at all: with any byte of a line changed to any other, with one left out, and with one more.
+    #[test]
+    fn a_usual_line_is_what_is_written_for_it() {
+        let mut batch = Batch::new();
+        let mut taken = 0;
+        for &(id, lines) in LINES {
+            for runs in [false, true] {
+                // As after the row before it, and as after another.
+                for row in [if id > 0 { id - 1 } else { 0 }, 5] {
+                    let mut text = BEFORE.to_vec();
+                    text.extend_from_slice(lines);
+                    text.extend_from_slice(AFTER);
+                    assert!(is_usual(&text, &mut batch, row, runs));
+                    for at in BEFORE.len()..BEFORE.len() + lines.len() {
+                        let byte = text[at];
+                        for other in 0..=255u8 {
+                            text[at] = other;
+                            taken += is_usual(&text, &mut batch, row, runs) as u32;
+                        }
+                        text.remove(at);
+                        taken += is_usual(&text, &mut batch, row, runs) as u32;
+                        for more in [byte, b'0', b'1', b'9', b' ', b'"', b',', b'\n', 0] {
+                            text.insert(at, more);
+                            taken += is_usual(&text, &mut batch, row, runs) as u32;
+                            text.remove(at);
+                        }
+                        text.insert(at, byte);
+                    }
+                }
+            }
+        }
+        assert!(taken > 100_000, "{}", taken);
+    }
+}
