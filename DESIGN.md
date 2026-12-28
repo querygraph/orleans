@@ -969,7 +969,7 @@ Levels, names, terms, texts and lists of a file, and the levels, terms and numbe
 But a name of 2^31 bytes or more lost the top bit of its length when one thread alone read the file, and could be taken for a shorter name with the same hash. It is refused now, and so is a constant with a list of 2^32 levels.
 What a block says of itself, like its number of parameters, is kept as 2^29 at most: K2 may meet a wrong block before K0 has refused it, and adds such numbers up in 32 bits.
 For the same reason nobody goes down the binders of a recursor, or makes a term for each field of a constructor, without a look whether there are so many. Until 28 December a small wrong file could take all memory in this way (`bad_many_fields`), or
-make K0 read past its arrays and crash (`bad_short_recursor`).
+make K0 read past its arrays and crash (`bad_short_recursor`). A name with 200,000 parts used up a thread's stack in the short plan, which asked for its hash by a call for each part (`Single`, `name_hash`); the parts wait in a list now.
 
 For a file with one of the forms that are left the answer could differ from run to run where a comparison takes about as many steps as it is given: 500,000 for a declaration, and within that 256 for the arguments of an abbreviation if a function is
 among them, for what two functions of one term hold, and for a closed operation that is no power, product or shift. How many it takes depends on what the session holds. With `left/bad_by_rule_k*` it depends on whether one thread checks both declarations in one session. K0 alone refuses the first four of the list, and the five by a third type.
@@ -1184,7 +1184,8 @@ which it spends its budget; K0 decides them, side by side since 17.9's last rule
     it doesn't hold: 4.37 projects from some types whose flag isn't set, one without large elimination for example. There K2 finds less, and K0 decides.
 18. **What is accepted beyond Lean 4.37 is true.** By claim 15 that is so whatever the file. The observed extensions are of three kinds; that there are no others is not
     claimed. Lean 4.37's comparison isn't transitive: it takes two values of `Unit` for equal, and
-    not two of `Unit × Unit`. Nor is it symmetric (17.4). Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
+    not two of `Unit × Unit`. Of `L z` and `L (mk p)`, where `L` is a recursor on proofs and `z` a proof of the same type, it unfolds the second to what the rule gives, and has nothing
+    left to compare with the first; K2 leaves both (claim 16) and sees that they are one function of two equal proofs. Nor is it symmetric (17.4). Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
     `Quot.lift` when it looks for what a declaration needs, so a theorem that names `Quot.lift` and not `Quot` may come before the quotient, and fails; the short plan goes by the file's order.
     Of twelve such theorems that differ only in their name, Lean accepts three and refuses nine: it goes through the names in the order of their hashes.
     Orleans would accept such files with `--lean=format` and still refuse them with `--lean=4.37`. In the trial none of the Arena's 43 tests of format 3.1 changed its outcome.

@@ -1620,6 +1620,24 @@ itself, and nothing counts there that was found equal without. One way is left b
 (`a22effb`, and all since `6dd2fb5`), and Lean refuses it. The other four need 16 GB or more of large numbers, of recursors' rules, of the file's own lists or of the list of what names what, whose places then began again. All are closed, with a bound where the things are made and a build with
 small limits for the checks (`tools/small-limits.sh`). Together, what was repaired after `a22effb` takes 1.5% more instructions on Mathlib: 166.4 to 168.9 G on two threads. A count of a sixteenth part had said 1%, so count the whole.
 
+*Four faults that let nothing false through* came up in the same reading. A recursor with fewer binders than it says made K0 read past its arrays, and a constructor that claims billions of fields took all memory (DESIGN.md 17.8). A name of
+200,000 parts, in a right file of 9 MB, used up a thread's stack. And the reader took 64 zero bytes for the words of a function's line, because the empty places of its table hold zeros: Lean refuses that file, and we checked what we read there and
+accepted it. All four are mended, and each has a test that fails without the repair. Twenty thousand files with random damage had come to none of them, so what a test puts into a file has to come from the program's own tables and counts too.
+One of the kind is left for the next version: a malformed line with `rules` within `rules`, some thousands deep, uses up the stack, where Lean refuses the line.
+
+*What looks for such faults now.* `a22effb` had passed every check of ours. Twice since then the whole set has run on what comes after it, the second time on the very program, and beside it four new checks:
+
+- *Changed copies of a whole library.* Behind each definition and theorem of an export come copies under names of their own, each with one change: another argument that the same function has elsewhere, another constant of the same type, another variable, number
+  or level, two arguments the other way round. A trial build goes on after a refusal, so one run answers as many questions as there are copies. Of 433,273 copies from Lean 4.38's own library K2 accepts none that K0 refuses, and Lean accepts a file with all 17,875 that both accept.
+  With more kinds of changes, some of them in every place at once, Lean's own kernel was asked about each copy too: of 41,327 from Init by Lean 4.38's rules and 34,874 by Lean 4.37's, K0 and Lean say the same of all that both could decide. The tool comes with the next version.
+- *Small limits* (`tools/small-limits.sh`) on every small file that we have, and with both kernels on Init and Lean: no verdict is wrong, and nothing is accepted that K0 refuses.
+- *Theorems made at random with known answers.* The reader wrote a generator with a model of the theory of its own: 850 right theorems, 3,515 wrong ones, 3,000 right and 600 wrong equations of numbers with up to 300 limbs, which no check of `orleans_nat` had looked at by their value, and
+  some 4,000 of levels. All get the right answer in each of our ways to check, but one wrong theorem that Orleans declines and that Lean doesn't finish in 100 s.
+- *Inductive types at random*, 4,001 near the border of what is allowed, and 1,867 small ones with every choice of the flags of format 3.2: there K0 is alone. Lean says the same of each, but for 207 that Orleans declines, because they name a recursor that the file leaves out.
+
+*What a check costs others.* Six files of ours make Orleans take memory without end, 4 GB in 15 s, and Lean too, in 100 s: `2 ^ 64 % second x 7` with a variable `x`, where Lean goes through the definition of `%`. `a22effb` does the same. Several of them side by side ran the VM
+out of memory twice, at 02:47 and 03:12 on 28 December, and everybody's cached files with it. So whatever may take all memory runs under a limit, one for each process.
+
 *What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
 its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.
 
@@ -1643,6 +1661,10 @@ All 514 tests take 41 s, before 63. By time it is 3rd of 33: Corn 5.74 s, PluPlu
 time went by meanwhile, 6.9 of them in Linux. For more than half of the huge pages that we asked for there was none (1,930 of 3,467), and 7,532 times a thread waited while Linux looked for one. After that, 17.4 s with 0.3 in Linux, and none refused.
 Without any huge page a run on our VM needs 30% more processor time. The Arena runs its tests by name, and its 16 GB are full of files when `cedar`, the first large one, begins: 149 refused there, 147 for `con-leche`, 1,121 for `cslib`. None is refused
 after `mathlib` has ended and left its memory free. So the next thing to try is to give a file's pages back once they are read (DESIGN.md 18.5).
+
+**The version after it, 2026-12-28, 04:00** (version 2026-12-28.1 in the Arena). It closes the five ways to a false statement and the four faults with malformed files, and the last test with one right answer is accepted. Everything that `a22effb` was checked with ran on this very
+program, and the four new checks above on it or on trial builds of the same kernels. It takes 168.8 G instructions on Mathlib by our counter, 1.5% more. Its time isn't measured: so small a difference is lost among the runs. Known and left: true statements with numbers past Lean's limit (DESIGN.md 17.8), a few of format
+3.1 (19.3), and the nested `rules`.
 
 **Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second, which is about what the file
 came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
