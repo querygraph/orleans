@@ -397,6 +397,51 @@ def bad_classes_too_large(f):
     f.theorem("asked", f.Pb, f.of("c", f.const("r"), f.const("r"), f.const("q")))
 
 
+def joined(f):
+    """`F (g A)` is `F (g B)` by the arguments, and that is `F (h B)` because `g` and `h` hold one term. Between the first and the
+    last only the power says it, which Lean refuses to compute. Whoever joins what was found equal doesn't see it."""
+    f.nat()
+    nat = f.const("Nat")
+    f.definition("M", f.type, nat, hints=REGULAR)
+    f.definition("g", f.pi(nat, nat, nat), f.fun(nat, nat, f.huge(f.var(1))), hints=REGULAR)
+    f.definition("h", f.pi(nat, nat, nat), f.fun(nat, f.const("M"), f.huge(f.var(1))), hints=REGULAR)
+    f.axiom("F", f.pi(f.pi(nat, nat), f.prop))
+    a, b = f.number(HUGE), f.of("Nat.add", f.number(HUGE - 1), f.number(1))
+    f.x, f.y, f.z = (f.of("F", f.of(*of)) for of in (("g", a), ("g", b), ("h", b)))
+    f.axiom("ax", f.x), f.axiom("ay", f.y)
+
+
+def heavier(f, name, type, value):
+    """The same proof with more to write, so that it is looked at before one that has less."""
+    for _ in range(4):
+        value = f.of(f.fun(type, f.var(0)), value)
+    f.theorem(name, type, value)
+
+
+@case
+def bad_joined(f):
+    joined(f)
+    f.axiom("c", f.pi(f.y, f.z, f.z, f.Pb))
+    f.theorem("asked", f.Pb, f.of("c", f.const("ax"), f.const("ay"), f.const("ax")))
+
+
+@case
+def bad_joined_by_others(f):
+    joined(f)
+    heavier(f, "one", f.y, f.const("ax"))
+    heavier(f, "two", f.z, f.const("ay"))
+    f.theorem("asked", f.z, f.const("ax"))
+
+
+@case
+def bad_joined_by_type(f):
+    # The function was found to have the type `F (g B) → P a` by the one, and is asked for `F (h B) → P a` by the other.
+    joined(f)
+    proof = f.fun(f.x, f.p)
+    heavier(f, "one", f.pi(f.y, f.Pa), proof)
+    f.theorem("asked", f.pi(f.z, f.Pa), proof)
+
+
 @case
 def bad_unit_too_large(f):
     # All terms of a structure without fields are equal.
