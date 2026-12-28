@@ -264,12 +264,13 @@ fn what_a_second_try_finds_is_not_the_next_ones() {
 
 /// True, but Lean needs a number for each that is too large, and K2 doesn't meet it (DESIGN.md 17.8). A change that
 /// ends one of them is welcome, and takes it from the list there too.
-const LEFT: [(&str, &str); 10] = [
+const LEFT: [(&str, &str); 11] = [
     ("by_argument", include_str!("cases/left/bad_by_argument.ndjson")),
     ("by_function", include_str!("cases/left/bad_by_function.ndjson")),
     ("by_let", include_str!("cases/left/bad_by_let.ndjson")),
     ("by_let_eagerly", include_str!("cases/left/bad_by_let_eagerly.ndjson")),
     ("by_order", include_str!("cases/left/bad_by_order.ndjson")),
+    ("by_order_in_a_block", include_str!("cases/left/bad_by_order_in_a_block.ndjson")),
     ("by_proof", include_str!("cases/left/bad_by_proof.ndjson")),
     ("by_rule_k", include_str!("cases/left/bad_by_rule_k.ndjson")),
     ("by_rule_k_a_sort", include_str!("cases/left/bad_by_rule_k_a_sort.ndjson")),

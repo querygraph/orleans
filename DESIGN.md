@@ -937,6 +937,8 @@ in the Arena for eight hours, accepts all ten. Known to be left, all of them tru
 - five by a third type, from the last four rows of the table in 17.4 (`cli/src/cases/left/`, found in the second Claude's review). With four propositions of which each is the next without the power, but `X` is `Z` and `Y` is `W` by the power alone, and
   `x : X`: `(fun y : Y => y) x` and `let y : Y := x; y` are taken for proofs of `W`; `∀ x : X, R x` for `∀ y : Y, R w`, as a type and as that of a function; and `S x` for `S z`, where `S` asks for a proof of `Y`.
 
+Since K2 is asked about the types within inductive blocks as well (21), it accepts these equations there too, where K0 alone looked before and refused them as Lean does (`left/bad_by_order_in_a_block`, found by a third Claude in its review; it made 46 such files, and 13 are accepted).
+
 One form more is closed since: `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two
 functions hold the same, so K2 had them in one class of equal values (17.4), said yes to the third, and never made the power. The type that a function keeps could do the same. The three may stand in one declaration, or in three
 that the same thread checks in one session, so with several threads the answer could change from run to run (found in the second Claude's review, 17.9; `cli/src/cases/bad_joined*.ndjson`). `cdbd67e` and `a22effb`, which were in the Arena, accept it.
@@ -1267,6 +1269,8 @@ Inductive blocks are few, 7,542 on Mathlib, but K0 checks them alone, and that t
 26. **What K2 keeps of these checks is right for the records after the block.** Those see more: the constructors, and rules that weren't there. More reduces then, and what was equal stays so (claim 5).
 27. **It doesn't matter that nobody has compared the block's numbers yet.** K2 meets such records already, when a larger theorem about the block is checked before the block. A wrong number can make it say anything about a term, but the file is refused at the
     block's `compare`, whatever was found before. It must not make K2 read past the end of a list: that was so until `ece6885` for a constructor with other level parameters than its type's (`Heap::sub_for` looks now).
+
+In one respect the answer isn't the same: a true equation that Lean refuses because a number in it is too large for it. K2 accepts some of them in theorems, and now also in the type of a constructor or a recursor (17.8). The file has to state the block's recursors for that, or K0 makes them and checks their types itself.
 
 K0's later steps for the block rest on the types being right and on nothing that K0's own check would have left behind.
 

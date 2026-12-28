@@ -876,8 +876,7 @@ def bad_by_let_eagerly(f):
     f.theorem("asked", pi(nat, f.Pb), fun(nat, body))
 
 
-@left
-def bad_by_order(f):
+def by_order(f):
     # Nothing in `G` can be unfolded. There Lean compares the first arguments first, and meets the power. K2 begins at the last, 1 and 2, and then
     # unfolds `f`, which is 5 whatever it gets.
     joined(f)
@@ -885,7 +884,26 @@ def bad_by_order(f):
     f.axiom("G", f.pi(f.pi(nat, nat), nat, nat))
     f.definition("f", f.pi(nat, nat), f.fun(nat, number(5)), hints=REGULAR)
     at = lambda g, k: f.of("N", f.of("f", f.of("G", g, number(k))))
-    f.by(at(f.of("g", number(HUGE)), 1), at(f.of("h", f.of("Nat.add", number(HUGE - 1), number(1))), 2))
+    return at(f.of("g", number(HUGE)), 1), at(f.of("h", f.of("Nat.add", number(HUGE - 1), number(1))), 2)
+
+
+@left
+def bad_by_order(f):
+    f.by(*by_order(f))
+
+
+@left
+def bad_by_order_in_a_block(f):
+    # The same in the type of a constructor's field: inductive T : Type | mk (y : (fun _ : asked => A) n) : T
+    given, asked = by_order(f)
+    f.axiom("n", given)
+    u, t, x, of, pi, fun = f.name("u"), f.const("T"), f.var, f.of, f.pi, f.fun
+    field = f.app(fun(asked, f.A), f.const("n"))
+    motive, minor = pi(t, f.sort(f.level(param=u))), pi(field, of(x(1), of("T.mk", x(0))))
+    f.block("T", [("mk", pi(field, t), 1)], recs=[{
+        "all": [f.name("T")], "isUnsafe": False, "k": False, "levelParams": [u], "name": f.name("T.rec"), "numIndices": 0, "numMinors": 1,
+        "numMotives": 1, "numParams": 0, "rules": [{"ctor": f.name("T.mk"), "nfields": 1, "rhs": fun(motive, minor, field, of(x(1), x(0)))}],
+        "type": pi(motive, minor, t, of(x(2), x(0)))}])
 
 
 @case
