@@ -1628,6 +1628,11 @@ came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s 
 **The last test with one right answer.** Orleans declined the Arena's `perf/discarded-argument-chain`, a chain of 128 definitions the last of which does nothing with its argument. In a second try K2 now goes into any
 definition's arguments for a 256th of its steps and then unfolds, and accepts it in 0.02 s (DESIGN.md 17.7).
 
+**Large numbers, 2026-12-28.** PluPlu and Orleans swapped how long each declaration of Mathlib takes them, one thread each. Most differ by the machines alone. A few proofs by reflection stood out: `den_duplication_ne_zero_or_…`
+of the elliptic curves' formulas took 105 ms for 44,000 evaluations, half of it for hashing large numbers, 32 bits after another, and a quarter for copying them. K2 now reads a number where it lies and hashes it in four chains: 48 ms, and the
+Arena's `gf3-matrix-product` takes 3.4 s of processor time, not 4.9. The other difference is inductive types, which K0 checks: 2.0 s of the 62 for those of 0.2 ms or more, where PluPlu needs about half. K0 goes through the types of a
+structure's fields three times from nothing, as Lean does: for the constructor, for each field, and for the recursor made from them.
+
 **Small changes that don't show, 2026-12-27, 23:03.** Eight builds in turn, Mathlib from memory, seven rounds, seconds of processor time as the mean of the best four: the base 69.0; without classes 64.5; sessions of 2^17, 2^16,
 2^15 and 2^14 values 67.1, 65.5, 65.0 and 66.6; an application that knows the first copy of its argument 65.7; that with four more small changes 66.3. All are quicker than the base, the smallest as much as the largest. So the base was
 unlucky, or lies badly in the memory for code, and none of them has shown that it is worth its lines. Nor does it help to check only large declarations while the file arrives: with those of 64, 256 and 1,024 rows or more, Mathlib at 1.3 GB a second
