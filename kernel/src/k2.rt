@@ -25,7 +25,7 @@
 //! `K2::v438` and for levels, which K2 always compares completely (DESIGN.md 19).
 
 use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
-use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
+use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, COPIED, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF, SMALL};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{EQUAL, EQUAL_EAGERLY, Fields, NOT_EQUAL, Pairs};
 use crate::level::{Levels, Stop};
@@ -38,7 +38,7 @@ const NONE: u32 = 0xffff_ffff;
 
 /// How many steps K2 takes on one declaration before it leaves it to K0. On Mathlib 53
 /// declarations need more than 100,000, and 5 more than this; K0 took longer on the 48 than K2.
-const FUEL: u64 = 500_000;
+const FUEL: u64 = 500_000 >> SMALL;
 /// How many arguments may be evaluated for each of those.
 const EVALS: u64 = 32;
 /// How many it takes on the arguments of an abbreviation before it unfolds both sides.
@@ -48,12 +48,6 @@ const PROBE: u64 = 256;
 const PARTS: u64 = 256;
 /// How deep K2's functions call themselves.
 const DEPTH: u32 = 20_000;
-/// How many values a session may hold when a declaration starts. With what is allowed a
-/// declaration of its own their numbers stay below 2^23. More values are found again in a longer
-/// session, and fewer of them are in a processor's cache. On Mathlib, with 8 threads: 2^20 values
-/// take 169.4 G instructions and 8.28 s, 2^19 170.9 G and 8.11 s, 2^18 173.6 G and 8.02 s, 2^17
-/// 177.5 G and 8.04 s.
-const SESSION: usize = 1 << 18;
 
 /// The operations on literals: one more than their place among `Heap`'s names. The first
 /// fourteen are `check::NAT_OPS`.
@@ -187,9 +181,12 @@ fn head_of(s: &Store, term: u32) -> (u32, u32) {
     (t, n)
 }
 
-/// How many arguments may be evaluated for so many steps.
+/// A session with places for the rules of more constructors ends. One declaration adds 2^26 at most, by what it pays, or one recursor's.
+const RULES: usize = 1 << 20 >> SMALL;
+
+/// How many arguments may be evaluated for so many steps, `FUEL` at most.
 fn evals(steps: u64) -> i64 {
-    if steps >> 56 == 0 { (steps * EVALS) as i64 } else { i64::MAX }
+    (steps * EVALS) as i64
 }
 
 /// Whether so many arguments of the constant `head` make it a field of the last of them: it is a
@@ -347,11 +344,12 @@ impl K2 {
         // through it, and a session that has made such data knows more. What the last declaration left in
         // `grown` nobody has measured, and this one would take it for measured. And what a second try found
         // equal by a short way, this one might only find by way of a number that is too large.
-        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base || self.heap.grown.len() > 0 || self.second {
+        if self.heap.is_worn() || self.rules.len() > RULES || self.has_data && place < self.data_base || self.heap.grown.len() > 0 || self.second {
             self.new_session();
         }
         self.second = false;
-        self.given = if budget != 0 { budget } else { FUEL };
+        // No more for anybody: the heap's room is measured by it.
+        self.given = if budget != 0 && budget < FUEL { budget } else { FUEL };
         if self.try_decl(s, env, d, place) {
             return true;
         }
@@ -1580,6 +1578,8 @@ impl K2 {
             }
         }
         let rec = Rec { first, major, params, flags, induct, at: at as u32, values: self.rules.len() as u32 };
+        // They are paid for as the arguments of a run are.
+        self.heap.left -= count as i64 >> COPIED;
         k = 0;
         while k < count {
             self.rules.push(0);
@@ -1599,7 +1599,7 @@ impl K2 {
         }
         let at = (rec.at + 1 + 3 * k) as usize;
         let rhs = s.lists[at + 2];
-        if binders(s, rhs, LAM) < (rec.first + s.lists[at + 1]) as usize {
+        if binders(s, rhs, LAM) < rec.first as usize + s.lists[at + 1] as usize {
             return Ok(0);
         }
         let v = self.heap.eval_for(s, env, self.heap.look(c), rhs)?;
@@ -1685,6 +1685,10 @@ impl K2 {
                 if hv.tag() != T_CONST || hv.a != rec.induct || s.lists[rec.at as usize] != 1 {
                     return Ok(0);
                 }
+                // The rule says how many fields there are, which is looked at before so many are made.
+                if self.rule(s, env, w.a, rec, 0)? == 0 {
+                    return Ok(0);
+                }
                 let name = s.decls[rec.induct as usize].name;
                 let n = s.lists[(rec.at + 2) as usize];
                 let mut parts: Vec<u32> = Vec::new();
@@ -1724,7 +1728,7 @@ impl K2 {
             return self.heap.named(s, env, self.known.nat_zero);
         }
         let less = nat::sub(limbs, &[1]);
-        let less = self.heap.number(&less);
+        let less = self.heap.number(&less)?;
         let succ = self.heap.named(s, env, self.known.nat_succ)?;
         self.heap.apply_one(succ, less)
     }
@@ -1781,7 +1785,7 @@ impl K2 {
             if nat_bytes(v.len()) > self.nat_max {
                 return Err(self.fail(9));
             }
-            return Ok(self.heap.number(&v));
+            return self.heap.number(&v);
         }
         let y = self.whnf(s, env, self.heap.args[run.at as usize + 1], depth + 1)?;
         let y = self.literal(s, y);
@@ -1809,7 +1813,7 @@ impl K2 {
         }
         // Over Lean's limits: no second try either, for a shorter way that Lean doesn't take.
         let Ok(r) = nat_big_op((op - 1) as usize, a, b, self.nat_max) else { return Err(self.fail(9)) };
-        Ok(self.heap.number(&r))
+        self.heap.number(&r)
     }
 
     /// `operate` where Lean does it before it looks at what the arguments of two operations have in
@@ -2613,6 +2617,60 @@ mod tests {
             k2.eager = false;
             assert!(k2.counts_here(found) == otherwise);
         }
+    }
+
+    /// One evaluation would make 2^23 values here, each a number of its own for a value. It stops before they run out.
+    #[test]
+    fn an_evaluation_makes_no_more_values_than_there_are_numbers_for() {
+        let mut s = Store::new();
+        let (Ok(x), Ok(a), Ok(u), Ok(name), Ok(asked)) = (s.name_text(0, b"x"), s.name_text(0, b"a"), s.name_text(0, b"u"), s.name_text(0, b"S"), s.name_text(0, b"asked"))
+            else { panic!() };
+        let (Ok(prop), Ok(first), Ok(second)) = (s.sort(0), s.bvar(0), s.bvar(1)) else { panic!() };
+        let (Ok(line), Ok(of_a), Ok(of_s), Ok(of_u)) = (s.binder(false, 0, x, prop, prop), s.constant(a, &[]), s.constant(name, &[]), s.constant(u, &[])) else { panic!() };
+        // `(fun d => (fun d => … d a) (fun x => d (d x))) (fun x => S (S … x))`: 64 of `S`, and 17 times as many twice.
+        let Ok(mut e) = s.app(first, of_a) else { panic!() };
+        for k in 0..18 {
+            let mut body = first;
+            for _ in 0..if k == 17 { 64 } else { 2 } {
+                let Ok(more) = s.app(if k == 17 { of_s } else { second }, body) else { panic!() };
+                body = more;
+            }
+            let (Ok(value), Ok(function)) = (s.binder(true, 0, x, prop, body), s.binder(true, 0, x, line, e)) else { panic!() };
+            let Ok(more) = s.app(function, value) else { panic!() };
+            e = more;
+        }
+        assert!(s.plain(DeclKind::Axiom, 0, 0, a, &[], prop, 0, &[], 0).is_ok());
+        assert!(s.plain(DeclKind::Axiom, 0, 0, name, &[], line, 0, &[], 1).is_ok());
+        assert!(s.plain(DeclKind::Axiom, 0, 0, u, &[], of_a, 0, &[], 2).is_ok());
+        assert!(s.plain(DeclKind::Thm, 0, 0, asked, &[], e, of_u, &[asked], 3).is_ok());
+        s.freeze();
+        let env = Env { pos: Vec::from([0, 1, 2, 3]), quot: NEVER, rec_of: Vec::new(), aux: Vec::new(), failed: AtomicUsize::new(usize::MAX) };
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut k2 = K2::new(&s, levels, known(&s));
+        k2.sound = true;
+        assert!(!k2.decl(&s, &env, 3, 3, 0) && k2.has_spent_all(), "reason {}", k2.reason);
+        let values = k2.heap.vals.len();
+        assert!(values > 6_000_000 && values < 1 << 23, "{} values", values);
+    }
+
+    /// A number says in 32 bits where its limbs begin. Long before they are used up a session has no room for another.
+    #[test]
+    fn a_session_has_room_for_so_many_large_numbers() {
+        let s = three();
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut k2 = K2::new(&s, levels, known(&s));
+        let mut limbs: Vec<u32> = Vec::zeroed(1 << 25);
+        limbs[(1 << 25) - 1] = 1;
+        for k in 0..4 {
+            assert!(k2.heap.is_worn() == (k == 3), "with {} of them", k);
+            limbs[0] = k;
+            assert!(k2.heap.number(&limbs).is_ok(), "number {}", k);
+        }
+        limbs[0] = 4;
+        assert!(k2.heap.number(&limbs).is_err());
+        // One that is there already takes no room.
+        limbs[0] = 3;
+        assert!(k2.heap.number(&limbs).is_ok());
     }
 
     /// `fun x => x` is wanted to have a type that names `y`. It keeps its value when `y` is gone, but not that type.

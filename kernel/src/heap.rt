@@ -103,24 +103,39 @@ pub const OP_SHIFT: u32 = 8;
 /// `Value::unfold` of what doesn't.
 pub const NO: u32 = 0xffff_ffff;
 
+/// In a build by `tools/small-limits.sh` it is 7: every limit of a session is so many powers of two smaller then, and small files come
+/// to all of them.
+pub const SMALL: u32 = 0;
+
 /// A place of `close` and `far`: a value's number, and above it nine bits of its hash.
-const ID_BITS: u32 = 23;
+const ID_BITS: u32 = 23 - SMALL;
 const ID: u32 = (1 << ID_BITS) - 1;
 
+/// How many values a session may hold when a declaration starts. More values are found again in a longer
+/// session, and fewer of them are in a processor's cache. On Mathlib, with 8 threads: 2^20 values
+/// take 169.4 G instructions and 8.28 s, 2^19 170.9 G and 8.11 s, 2^18 173.6 G and 8.02 s, 2^17
+/// 177.5 G and 8.04 s.
+const SESSION: usize = 1 << 18 >> SMALL;
 /// How many values one declaration may make before it is handed to K0.
-const MOST: usize = 6_000_000;
+const MOST: usize = 6_000_000 >> SMALL;
 /// How many terms a comparison without evaluation looks at before it is left.
 const ROOM: u32 = 256;
 /// `far` starts, and starts again, at this many places.
 const FAR: usize = 1 << 12;
+/// `Heap::left` of a declaration that has to stop.
+const NONE: i64 = -(1 << 40);
 /// Two-power of how many values are copied for the price of an argument evaluated.
-const COPIED: u32 = 2;
+pub const COPIED: u32 = 2;
+/// How many words a session may hold of arguments, or of large numbers, when a declaration starts: a value says in 32 bits
+/// where its own begin. One declaration adds as many arguments at most: 16 million evaluations pay for four each, and six
+/// million values may have eight that nobody pays for. Numbers can be made without a step, so `number` itself sees to it that there are no more.
+const WORDS: usize = 1 << 27 >> SMALL;
 /// The arrays of a session that grew them past so many values are given back: one large
 /// declaration made them, and one of sixteen threads'.
-const KEPT: usize = 1 << 19;
+const KEPT: usize = 1 << 19 >> SMALL;
 
 /// How many levels are kept from one session to the next, beside the store's.
-const LEVELS: usize = 1 << 16;
+const LEVELS: usize = 1 << 16 >> SMALL;
 /// How many steps the canonical form of a level may take.
 const CANONICAL: u64 = 10_000;
 
@@ -135,16 +150,20 @@ const OPEN_BITS: u32 = 10;
 const LIST_BITS: u32 = 10;
 /// Frames are counted anew, with `opens` empty, once a thread has used this many: a declaration
 /// uses fewer than as many again, since its steps of evaluation pay for them.
-const CTX_KEPT: u32 = 1 << 31;
+const CTX_KEPT: u32 = 1 << 31 >> 3 * SMALL;
 
 /// `args` starts with this many words of stack. They hold frames, and the arguments of
 /// applications being made; every nested evaluation takes one at least. The first `EIGHT` hold
 /// nothing, and `args` always has room for as many words more than it has: eight are read at once
 /// where fewer are a frame's or a run's.
-const STACK: usize = 1 << 18;
+const STACK: usize = 1 << 18 >> SMALL;
 
 /// Room for the values of nearly every session, so that they seldom move.
-const VALUES: usize = 3 << 16;
+const VALUES: usize = 3 << 16 >> SMALL;
+/// The last time that room is asked for: whoever comes so far has more values than a declaration may, and stops
+/// (`make_room`). What was begun by then ends within the stack, and all have numbers of `ID_BITS` bits.
+const LAST: usize = VALUES << 5;
+const _: () = assert!(SESSION + MOST < LAST && LAST + 4 * STACK < 1 << ID_BITS);
 /// So many places are tried for a value that is looked for next to its newest part, from one on
 /// that its hash tells among so many, a power of two.
 const TRIED: usize = 6;
@@ -157,9 +176,9 @@ const EIGHT: usize = 8;
 /// meets its arguments is applied.
 const AS_IS: u64 = 1 << 52;
 /// How many bits of a key count: a term, its levels above it, and `AS_IS`.
-const KEY_BITS: u32 = 53;
+const KEY_BITS: u32 = 53 + SMALL;
 /// More sets of levels than this don't fit into a key.
-const SUBS: usize = 1 << 20;
+const SUBS: usize = 1 << 20 >> SMALL;
 
 /// A key that no term has.
 const NO_KEY: u64 = 0xffff_ffff_ffff_ffff;
@@ -228,6 +247,14 @@ impl Closed {
     fn of(self, kept: u64) -> u32 {
         let v = self.0 ^ kept;
         if v <= ID as u64 { v as u32 } else { 0 }
+    }
+
+    /// Keeps the value of the key that so much is kept of. Not 0, which is none, nor a number that would reach into the key.
+    #[inline(always)]
+    fn keep(&mut self, kept: u64, v: u32) {
+        if v.wrapping_sub(1) < ID {
+            self.0 = kept | v as u64;
+        }
     }
 }
 
@@ -672,6 +699,11 @@ impl Heap {
         self.vals.len() > self.most || self.left < 0
     }
 
+    /// Whether the session holds so much that the next declaration needs another. For large numbers it has half of the room at least.
+    pub fn is_worn(&self) -> bool {
+        self.vals.len() > SESSION || self.args.len() > WORDS || self.bigs.len() > WORDS / 2
+    }
+
     /// How many arguments were evaluated for this declaration.
     pub fn evaluated(&self) -> u64 {
         (self.given - self.left) as u64
@@ -692,9 +724,19 @@ impl Heap {
 
     // Making values.
 
+    /// With small limits: ends the program where there are more values than numbers for them, or more words than a part of the
+    /// places that is as small. Otherwise nothing.
+    #[inline(always)]
+    fn fits(&self) {
+        if SMALL != 0 && (self.vals.len() >> ID_BITS != 0 || (self.args.len() | self.bigs.len()) >> (32 - SMALL) != 0) {
+            panic!("a session has more than there are numbers for");
+        }
+    }
+
     fn add(&mut self, slot: usize, v: Value) -> u32 {
-        // Below 2^23: `eval` and `k2::step` stop a declaration at `most`.
+        // Below 2^23: `k2::step` stops a declaration at `most`, and `make_room` an evaluation at `LAST`.
         let id = self.vals.len() as u32;
+        self.fits();
         self.vals.push(v);
         self.put_far(slot, v.kind, id);
         if self.vals.len() >= self.room_for {
@@ -717,6 +759,11 @@ impl Heap {
     /// that there is room for, and for `words` words besides: `add_eight` has to ask for nothing.
     #[inline(never)]
     fn make_room(&mut self, words: usize) {
+        // An evaluation looks at `left` alone, and one of them can make more values than a declaration may. From `LAST` on nothing
+        // is evaluated any more, whatever `left` gets back when a limit is taken away.
+        if self.vals.len() > self.most {
+            self.left = NONE;
+        }
         if self.vals.len() >= self.room_for {
             self.room_for = if self.room_for == 0 { VALUES } else { 2 * self.room_for };
             let mut close: Pages<u32> = Pages::zeros(2 * self.room_for + SPREAD + TRIED);
@@ -962,6 +1009,7 @@ impl Heap {
     fn add_eight(&mut self, tag: u32, kind: u32, a: u32, c: u32, run: Eight, n: usize, values: bool) -> u32 {
         // Below 2^23, as in `add`.
         let id = self.vals.len();
+        self.fits();
         let b = self.args.len();
         // In bounds: `make_room` has left room for this value and for eight words more than its run
         // has.
@@ -1003,6 +1051,7 @@ impl Heap {
 
     /// The words as a run, which no value has.
     pub fn run_of(&mut self, words: &[u32]) -> Run {
+        self.left -= words.len() as i64 >> COPIED;
         self.make_room(words.len());
         let at = self.args.len() as u32;
         self.args.extend_from_slice(words);
@@ -1096,12 +1145,12 @@ impl Heap {
     }
 
     /// A number by its limbs, the lowest first and none of them a zero on top.
-    pub fn number(&mut self, limbs: &[u32]) -> u32 {
+    pub fn number(&mut self, limbs: &[u32]) -> Result<u32, Stop> {
         let n = limbs.len();
         if n <= 2 {
             let low = if n > 0 { limbs[0] } else { 0 };
             let high = if n > 1 { limbs[1] } else { 0 };
-            return self.make(T_NAT, low, high, 0, 0);
+            return Ok(self.make(T_NAT, low, high, 0, 0));
         }
         let h = top24(hash_of(limbs));
         let mask = self.far.len() - 1;
@@ -1115,14 +1164,17 @@ impl Heap {
             if there & !ID == mark {
                 let v = self.vals[(there & ID) as usize];
                 if v.kind & TAG == T_BIG && v.b as usize == n && self.bigs[v.a as usize..v.a as usize + n] == *limbs {
-                    return there & ID;
+                    return Ok(there & ID);
                 }
             }
             slot = (slot + 1) & mask;
         }
+        if self.bigs.len() + n > WORDS {
+            return Err(Stop::Later);
+        }
         let a = self.bigs.len() as u32;
         self.bigs.extend_from_slice(limbs);
-        self.add(slot, Value { kind: T_BIG | (h << HASH_SHIFT), a, b: n as u32, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 })
+        Ok(self.add(slot, Value { kind: T_BIG | (h << HASH_SHIFT), a, b: n as u32, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 }))
     }
 
     /// The limbs of a value that is a number, where they lie, and of any other nothing. `room` takes those of a small one.
@@ -1269,7 +1321,11 @@ impl Heap {
             return Ok(0);
         }
         while self.own.len() < n {
-            let level = self.levels.param((s.names.nodes.len() + self.own.len()) as u32)?;
+            let name = s.names.nodes.len() + self.own.len();
+            if name > 0xffff_ffff {
+                return Err(Stop::Later);
+            }
+            let level = self.levels.param(name as u32)?;
             let level = self.first_level(s, level)?;
             self.own.push(level);
         }
@@ -1953,18 +2009,14 @@ impl Heap {
     #[inline(never)]
     fn eval_new_head(&mut self, t: &Node, kept: u64, slot: usize) -> u32 {
         let v = self.eval_other(t);
-        if v != 0 {
-            self.heads[slot] = Closed(kept | v as u64);
-        }
+        self.heads[slot].keep(kept, v);
         v
     }
 
     #[inline(never)]
     fn eval_new_closed(&mut self, t: &Node, kept: u64, slot: usize) -> u32 {
         let v = if t.head & 15 == APP { self.eval_app(t) } else { self.eval_other(t) };
-        if v != 0 {
-            self.closed[slot] = Closed(kept | v as u64);
-        }
+        self.closed[slot].keep(kept, v);
         v
     }
 
@@ -2319,7 +2371,7 @@ impl Heap {
         }
         if kind == BIGNAT {
             let limbs = nat::from_decimal(&s.text[t.a as usize..(t.a + t.b) as usize]);
-            return Ok(self.number(&limbs));
+            return self.number(&limbs);
         }
         if kind == STR {
             return Ok(self.make(T_STR, t.a, t.b, 0, 0));

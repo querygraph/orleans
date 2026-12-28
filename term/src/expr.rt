@@ -195,9 +195,17 @@ pub fn let_in(nondep: bool, ty: u32, value: u32, body: u32, t: Node, v: Node, b:
     Node { head, a: ty, b: value, c: body, mask: t.mask | v.mask | (b.mask >> 1), copy: 0 }
 }
 
+/// The most that a block's number of parameters, fields or premises, or a projection's index, is kept as. A term with so many
+/// binders takes 13 GB, so a larger number is as wrong as this one, and four of them add up in 32 bits.
+const COUNTED: u32 = 1 << 29;
+
+pub fn counted(number: u32) -> u32 {
+    if number < COUNTED { number } else { COUNTED }
+}
+
 pub fn proj(structure: u32, index: u32, of: u32, e: Node) -> Node {
     let head = head(Kind::Proj, e.head & CARRIED, e.loose());
-    Node { head, a: structure, b: index, c: of, mask: e.mask, copy: 0 }
+    Node { head, a: structure, b: counted(index), c: of, mask: e.mask, copy: 0 }
 }
 
 pub fn mdata(of: u32, e: Node) -> Node {

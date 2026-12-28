@@ -580,6 +580,56 @@ def bad_field_too_large(f):
     field(f, HUGE)
 
 
+def structure(f, fields, by_the_rule):
+    """`T` holds a number. Its constructor says that it has so many fields, and its recursor's rule the other number. A larger theorem, which is looked at
+    before that block, has `T.rec` at a variable, where the constructor is made with its fields."""
+    f.nat()
+    nat, x, of, pi, fun, t = f.const("Nat"), f.var, f.of, f.pi, f.fun, f.const("T")
+    u = f.name("u")
+    motive, minor = pi(t, f.sort(f.level(param=u))), pi(nat, of(x(1), of("T.mk", x(0))))
+    rule = {"ctor": f.name("T.mk"), "nfields": by_the_rule, "rhs": fun(motive, minor, nat, of(x(1), x(0)))}
+    f.block("T", [("mk", pi(nat, t), fields)], eta=True, recs=[{
+        "all": [f.name("T")], "isUnsafe": False, "k": False, "levelParams": [u], "name": f.name("T.rec"), "numIndices": 0, "numMinors": 1,
+        "numMotives": 1, "numParams": 0, "rules": [rule], "type": pi(motive, minor, t, of(x(2), x(0)))}])
+    seven = of(f.const("T.rec", [f.one]), fun(t, nat), fun(nat, f.number(7)), x(0))
+    for _ in range(60):
+        seven = of("Nat.add", f.number(0), seven)
+    f.axiom("n", of("N", f.number(7)))
+    f.theorem("asked", pi(t, of("N", seven)), fun(t, f.const("n")))
+
+
+@case
+def good_structure(f):
+    structure(f, 1, 1)
+
+
+@case
+def bad_many_fields(f):
+    structure(f, (1 << 29) - 1, (1 << 32) - 1)
+
+
+@case
+def bad_many_fields_by_the_rule(f):
+    structure(f, 1, (1 << 32) - 1)
+
+
+@case
+def bad_short_recursor(f):
+    # The recursor says that it has a motive and two minor premises, and its type has one binder. Whoever goes down four finds the upper half of the
+    # literal where a term should be. The theorem is looked at before the block.
+    f.nat()
+    nat, x, of, pi, fun, t = f.const("Nat"), f.var, f.of, f.pi, f.fun, f.const("T")
+    f.block("T", [("mk", t, 0)], recs=[{
+        "all": [f.name("T")], "isUnsafe": False, "k": False, "levelParams": [f.name("u")], "name": f.name("T.rec"), "numIndices": 0, "numMinors": 2,
+        "numMotives": 1, "numParams": 0, "rules": [{"ctor": f.name("T.mk"), "nfields": 0, "rhs": fun(nat, x(0))}],
+        "type": pi(nat, of(fun(nat, nat), f.number(4000000000 << 32)))}])
+    three = of(f.const("T.rec", [f.one]), f.number(3))
+    for _ in range(60):
+        three = of("Nat.add", f.number(0), three)
+    f.axiom("n", of("N", f.number(7)))
+    f.theorem("asked", of("N", three), f.const("n"))
+
+
 def main(out):
     for to, cases in ((out, CASES), (os.path.join(out, "left"), LEFT)):
         os.makedirs(to, exist_ok=True)

@@ -10,13 +10,14 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 36] = [
+const CASES: [(&str, &str); 40] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
     ("good_slow_last", include_str!("cases/good_slow_last.ndjson")),
     ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
+    ("good_structure", include_str!("cases/good_structure.ndjson")),
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
@@ -30,6 +31,8 @@ const CASES: [(&str, &str); 36] = [
     ("bad_joined_by_others", include_str!("cases/bad_joined_by_others.ndjson")),
     ("bad_joined_by_type", include_str!("cases/bad_joined_by_type.ndjson")),
     ("bad_later_one", include_str!("cases/bad_later_one.ndjson")),
+    ("bad_many_fields", include_str!("cases/bad_many_fields.ndjson")),
+    ("bad_many_fields_by_the_rule", include_str!("cases/bad_many_fields_by_the_rule.ndjson")),
     ("bad_missing", include_str!("cases/bad_missing.ndjson")),
     ("bad_name_too_large", include_str!("cases/bad_name_too_large.ndjson")),
     ("bad_negative", include_str!("cases/bad_negative.ndjson")),
@@ -39,6 +42,7 @@ const CASES: [(&str, &str); 36] = [
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
     ("bad_proofs_too_large", include_str!("cases/bad_proofs_too_large.ndjson")),
     ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
+    ("bad_short_recursor", include_str!("cases/bad_short_recursor.ndjson")),
     ("bad_slow_power", include_str!("cases/bad_slow_power.ndjson")),
     ("bad_slow_sum_too_large", include_str!("cases/bad_slow_sum_too_large.ndjson")),
     ("bad_sum_too_large", include_str!("cases/bad_sum_too_large.ndjson")),

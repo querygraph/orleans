@@ -580,14 +580,14 @@ impl Checker {
         self.terms.instantiate_rev(s, &mut self.levels, e, params)
     }
 
-    fn fresh_aux(&mut self, s: &Store, b: &mut Block, of: usize, ctor: u32) -> u32 {
-        let name = self.fresh_name(s);
+    fn fresh_aux(&mut self, s: &Store, b: &mut Block, of: usize, ctor: u32) -> Result<u32, Stop> {
+        let name = self.fresh_name(s)?;
         if b.virt_type.len() == 0 {
             b.virt_base = name;
         }
         b.virt_type.push(of as u32);
         b.virt_ctor.push(ctor);
-        name
+        Ok(name)
     }
 
     /// `replace_if_nested`.
@@ -673,7 +673,7 @@ impl Checker {
             let j = self.terms.constant(s, &self.levels, j_name, &i_levels)?;
             let jas = self.mk_app(s, j, &args[0..i_nparams])?;
             let at = b.types.len();
-            let aux_name = self.fresh_aux(s, b, at, NONE);
+            let aux_name = self.fresh_aux(s, b, at, NONE)?;
             let mut aux_ty = self.terms.instantiate_lparams(s, &mut self.levels, jdecl.ty, &j_lparams, &i_levels)?;
             aux_ty = self.instantiate_pi_params(s, aux_ty, &args[0..i_nparams])?;
             aux_ty = self.mk_binding(s, PI, as_, aux_ty, false)?;
@@ -698,7 +698,7 @@ impl Checker {
                 let mut ty = self.terms.instantiate_lparams(s, &mut self.levels, c_ty, &c_lparams, &i_levels)?;
                 ty = self.instantiate_pi_params(s, ty, &args[0..i_nparams])?;
                 ty = self.mk_binding(s, PI, as_, ty, false)?;
-                ctor_names.push(self.fresh_aux(s, b, at, c as u32));
+                ctor_names.push(self.fresh_aux(s, b, at, c as u32)?);
                 ctor_tys.push(ty);
                 c += 1;
             }
@@ -1070,7 +1070,7 @@ impl Checker {
                     name = NONE;
                 }
                 if name == NONE {
-                    name = self.fresh_name(s);
+                    name = self.fresh_name(s)?;
                 }
                 b.frecs.push(NO_DECL);
                 b.rec_names.push(name);
@@ -1499,7 +1499,7 @@ impl Checker {
         b.is_rec = self.is_rec(s, b)?;
         let mut i = 0;
         while i < b.types.len() {
-            let more = self.words_at(s);
+            let more = self.words_at(s)?;
             self.extra.words.push(b.nparams as u32);
             self.extra.words.push(b.nindices[i] as u32);
             self.extra.words.push((b.types.len() - b.norig) as u32);
@@ -1670,7 +1670,7 @@ impl Checker {
                     it = t.b;
                     arity += 1;
                 }
-                let more = self.words_at(s);
+                let more = self.words_at(s)?;
                 self.extra.words.push(b.types[i].name);
                 self.extra.words.push(j as u32);
                 self.extra.words.push(b.nparams as u32);
@@ -1745,7 +1745,7 @@ impl Checker {
             let name = if b.frecs[0] == NO_DECL {
                 // The kernel's name for it, if the file has the name at all.
                 let found = find_name(s, &[&text]);
-                if found == NONE { self.fresh_name(s) } else { found }
+                if found == NONE { self.fresh_name(s)? } else { found }
             } else {
                 let at = s.decls[b.frecs[0]].params as usize;
                 if s.lists[at] == 0 || !name_is(s, s.lists[at + 1], 0, &text) {
@@ -1759,7 +1759,7 @@ impl Checker {
         }
         b.rec_lparams.extend_from_slice(&b.lparams);
         b.rec_levels.extend_from_slice(&b.levels);
-        b.rec_params_at = self.words_at(s);
+        b.rec_params_at = self.words_at(s)?;
         self.extra.words.push(b.rec_lparams.len() as u32);
         self.extra.words.extend_from_slice(&b.rec_lparams);
         Ok(())
@@ -1980,7 +1980,7 @@ impl Checker {
                 minor_idx += 1;
                 j += 1;
             }
-            let more = self.words_at(s);
+            let more = self.words_at(s)?;
             self.extra.words.push(b.nparams as u32);
             self.extra.words.push(b.nindices[d_idx] as u32);
             self.extra.words.push(cs.len() as u32);
@@ -2107,12 +2107,12 @@ impl Checker {
         self.extra.decls.truncate(0);
         self.extra.words.truncate(0);
         self.extra.of.clear();
-        b.rec_params_at = self.words_at(s);
+        b.rec_params_at = self.words_at(s)?;
         self.extra.words.push(b.rec_lparams.len() as u32);
         self.extra.words.extend_from_slice(&b.rec_lparams);
         i = 0;
         while i < b.norig {
-            let more = self.words_at(s);
+            let more = self.words_at(s)?;
             self.extra.words.push(b.nparams as u32);
             self.extra.words.push(b.nindices[i] as u32);
             self.extra.words.push(nnested as u32);
@@ -2152,7 +2152,7 @@ impl Checker {
         while i < b.norig {
             let mut j = 0;
             while j < ctor_tys[i].len() {
-                let more = self.words_at(s);
+                let more = self.words_at(s)?;
                 self.extra.words.push(b.types[i].name);
                 self.extra.words.push(j as u32);
                 self.extra.words.push(b.nparams as u32);
@@ -2175,7 +2175,7 @@ impl Checker {
         }
         i = 0;
         while i < b.types.len() {
-            let more = self.words_at(s);
+            let more = self.words_at(s)?;
             self.extra.words.push(b.nparams as u32);
             self.extra.words.push(b.nindices[i] as u32);
             self.extra.words.push(nmotives);
@@ -2489,11 +2489,11 @@ impl Checker {
         // The parameters' names are `u` and `v`: the file's, or made here if it has none.
         let mut u_name = find_name(s, &[b"u"]);
         if u_name == NONE {
-            u_name = self.fresh_name(s);
+            u_name = self.fresh_name(s)?;
         }
         let mut v_name = find_name(s, &[b"v"]);
         if v_name == NONE {
-            v_name = self.fresh_name(s);
+            v_name = self.fresh_name(s)?;
         }
         let u = self.levels.param(u_name)?;
         let v = self.levels.param(v_name)?;

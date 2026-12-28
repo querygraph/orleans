@@ -1,6 +1,7 @@
 //! Small tables that forget: what was found last is mostly asked for again soon, and a table that
 //! fits a processor's own cache answers in less time than one that has everything.
 
+use crate::heap::SMALL;
 use crate::term::Memo;
 
 const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -28,7 +29,7 @@ pub struct Pairs {
 }
 
 const PAIR_BITS: u32 = 12;
-const MANY: u64 = 1 << 14;
+const MANY: u64 = 1 << 14 >> SMALL;
 
 impl Pairs {
     pub fn new() -> Pairs {
