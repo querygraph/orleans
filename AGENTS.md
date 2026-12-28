@@ -160,6 +160,8 @@ It has 8 processors on 4 cores and 16 GB. When `mathlib` begins, 12 GB of those 
 none of that. Orleans tells on standard error what Linux did, and the Arena publishes it. Count the whole of Mathlib and not a part: twice a part has misled us. The threads matter too: with eight, K2 finds less again than with two.
 Look into GOALS.md before a trial: it has what was tried and dropped, with figures.
 
+The clock of Docker's machine jumps back by 0.11 s every 20 seconds (PluPlu, 28 December 2026), so whatever goes by the time of day may say too little: `date`, GNU `time`, and `time` in bash. Take `CLOCK_MONOTONIC`, or what Orleans itself says of a file of 256 MB or more ("checked at").
+
 To choose among several small changes, build them in the combinations of a fractional factorial design and
 give the times to `tools/factorial.py`: one build against another needs four times the runs.
 Look at `/proc/buddyinfo` before a timed run: a run wants 4.9 GB of huge pages, and where cached files fill the

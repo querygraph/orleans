@@ -1148,6 +1148,11 @@ then the processors are the limit. From memory Mathlib takes 8.3 s and 65 s of p
 time on 170,000 declarations, and the plan is 8.4 s shorter for it; at 1.3 GB it is 27.0 s for 387,562, and 22.2 s less. So the early check costs a fifth to a half more than the same work in the plan, which has the order of namespaces and
 nobody beside it who fills the last cache with other rows. The other 3 s are Linux's, for a file that isn't in memory yet. The host was busy with other things for some of the runs, so single ones differ by up to 3 s.
 
+*In a memory full of files*, as in the Arena, timed on 28 December (GOALS.md has the table): Mathlib takes 9.06 s, where `ece6885`, with a second reader beside each thread and without section 21 and the order of 17.9, takes 10.05. The last piece comes after 3.0 s, not 5.2. This way of reading goes to the Arena before Astra's review, as the user decided.
+
+*Tried and left: giving the file back.* Once a chunk is decoded nobody reads it again, so `watch` told Linux after each 16 chunks that it needn't keep them (`fadvise64` with `POSIX_FADV_DONTNEED`), and stayed within 40 chunks of what the others had begun. The file then holds 100 MB at a time, not 6.7 GB. Linux
+took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time. But the last piece came after 5.5 s, so more was checked early, in the file's order: 0.17 ± 0.05 s slower in all. It is on the branch `give-back-3`.
+
 *What it says of its machine*: for a file of 256 MB or more Orleans writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
 program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory
 was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28").
@@ -1236,7 +1241,7 @@ and with the quotient moved, on three builds, and each accepts the three and no 
 Files of format 3.2 are checked as before: the same answers as by `cdbd67e` on the Arena's 505 tests, the 114 cases of `tools/cases.sh` and lojok's 3,336 files; of 49,841 broken copies and 1,760 files with their
 declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree on every declaration of Lean 4.38's `Lean` and of `mathlib`, which takes 166.5 G instructions on 2 threads, where `cdbd67e` takes 166.2.
 
-## 21. K2 for the types in inductive blocks (2026-12-28): built on a branch, for review
+## 21. K2 for the types in inductive blocks (2026-12-28): built, for review
 
 Section 20 and claims 19 to 23 are on the branch `cases`.
 
@@ -1283,5 +1288,5 @@ K0's later steps for the block rest on the types being right and on nothing that
 - *Wrong records.* 5,236 blocks, all but 298 with one wrong number, flag, list or term, and 24,949 theorems behind them that compute by it (`genwreck.py` of the review): the blocks get the same answers with K2 first and with K0 alone (50 are marked unsafe and weren't asked), and nothing crashes or goes on without end.
 - *Names that aren't there yet* (`genseen.py` of the review). In 260 files a constructor's type has a constructor or the recursor of its own block, or a projection from its type, inside a term that a larger theorem uses as well. The first trial
   accepts 129 of them. This form refuses all, as Lean does, and accepts the 100 right files beside them.
-- The review read the change line by line, by the claims above; Astra has not seen it yet.
-- *Not done:* the whole set of checks, and a time. Nothing is proved.
+- The review read the change line by line, by the claims above, and a second reader attacked it again before it went to the Arena. Neither has found a way to a false statement. Astra has not seen it yet: the user decided on 28 December that it needn't wait for that.
+- *Not done:* a time of its own. Together with the new way of reading (18.5) and the order of 17.9 Mathlib takes 9.06 s where it took 10.05. Nothing is proved.

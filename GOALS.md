@@ -1689,10 +1689,30 @@ instructions. It ran on a slower machine. Our tests of 0.3 s or more took a medi
 some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our VM has 60 GB and shows none of this.
 
 *What small pages cost, and who should get the huge ones.* On our VM, eight threads, six rounds: with small pages for the terms' rows Mathlib takes 0.60 ± 0.21 s longer than 8.48 s, for the reader's two tables 0.36 ± 0.11 s, for both 0.95 ± 0.18 s. The reader's tables are touched first and so get the pages that are free. Rows first would,
-by our estimate, give the rows two thirds more of theirs and the tables hardly any: about even. Three builds that make the pages in another order (rows first, or each part of a table only when a thread needs it) are no faster where memory is free, 0.15 ± 0.10 s slower. So the order stays, and what helps is that memory stays free: that waits as `give-back-3` (DESIGN.md 18.6).
+by our estimate, give the rows two thirds more of theirs and the tables hardly any: about even. Three builds that make the pages in another order (rows first, or each part of a table only when a thread needs it) are no faster where memory is free, 0.15 ± 0.10 s slower. So the order stays. What would help is that memory stays free, but the first trial of that is slower (above).
 Where Linux's 13 s go while `mathlib` is read there can only be guessed from its counts for our six largest files (a fit within 9%, each file left out in turn): 3.5 to 6 s for the file itself, 3 to 5 s for making room for huge pages (7,487 times that a thread waited for one), 2 to 6 s for 225,000 switches between threads.
 
-**The next version, 2026-12-28, 10:20.** `6c8c8b3` has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It compares 40 names with
+**The way a file is read, and the types in blocks, 2026-12-28, 13:00.** Two changes that stood on branches since the night go into the next version, which follows the one of the next paragraph. One light thread asks the disk ahead, and the eight others read for themselves (DESIGN.md 18.2). And K0
+asks K2 first for the types of constructors and recursors (DESIGN.md 21). The user decided that they needn't wait for Astra's review if every check passes. A third Claude had read both for faults. It found no way to a false statement. It found that a true equation with a number too large for Lean gets through in an
+inductive type as well: 13 of the 46 files that it made for that are accepted (DESIGN.md 17.8). On Mathlib this version takes 156.0 G instructions with two threads, where the one in the Arena (`ece6885`) takes 168.8.
+
+*Timed with the file from the disk*, 12:23 to 12:33, eight threads, in a container with 8 processors and 16 GB, which other files had filled before each run, as in the Arena. The means of nine rounds for Mathlib and four for `cslib`, by the clock that doesn't jump (AGENTS.md):
+
+| | `ece6885` | this version | and what has been read goes back to Linux |
+| --- | --- | --- | --- |
+| Mathlib, seconds | 10.05 | 9.06 | 9.23 |
+| processor time | 79.0 | 71.2 | 72.6 |
+| of that in Linux | 8.5 | 8.3 | 7.3 |
+| taken back by Linux meanwhile | 7.6 GB | 7.6 GB | 1.0 GB |
+| the last piece of the file after | 5.2 s | 3.0 s | 5.5 s |
+| accepted by then or soon after | 253,000 | 199,000 | 365,000 |
+| `cslib`, seconds | 3.82 | 3.64 | 3.57 |
+| processor time | 29.7 | 28.4 | 27.8 |
+
+(The build that was timed has the code of the last column, switched off.) *Giving the pages back is dropped*: Mathlib takes 0.17 ± 0.05 s longer. It does what it was made for, and saves Linux 1.0 s of processor time. But the thread that asks ahead then stays within 40 chunks of the others, the file comes as slowly as they read it, and they check
+nearly twice as much in the file's order, which is dearer than the plan's: 2.4 s more. If it comes back, the asking mustn't wait for the giving.
+
+**The version before that, 2026-12-28, 10:20.** `6c8c8b3` has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It compares 40 names with
 Lean's, and by 128 bits of a SHA-256. It closes the two ways to a false statement that were found this morning (the next two paragraphs). On Mathlib it takes 163.1 G instructions with two threads and 165.2 G with four, where the version in the Arena takes 168.6 and 171.5.
 With the file in memory and eight threads it takes 8.5 s where that one takes 9.0, and 67.2 s of processor time where that takes 70.7: in the same rounds 0.48 ± 0.09 s less, the mean of twelve runs and six.
 
@@ -1743,12 +1763,12 @@ Sorting what a thread takes doesn't get that back. By types only within so many 
 stands far apart in the file. Offering K2 only larger declarations early doesn't either: 168.9 to 169.8 G for four limits, and 169.2 without one, with four threads and the file at 600 MB a second.
 
 **The types in inductive blocks, 2026-12-28, 05:45**. K0 checked these blocks alone. When it asks K2 first for the types of constructors and recursors, Mathlib takes 156.1 G instructions on two threads, not
-163.1 (DESIGN.md 21). The first trial accepted wrong files, one of them a proof of `False`: a session keeps the values of closed terms, and a constructor's type found one that names what isn't there yet. Now K0 looks at every name first. This waits
-for Astra's review.
+163.1 (DESIGN.md 21). The first trial accepted wrong files, one of them a proof of `False`: a session keeps the values of closed terms, and a constructor's type found one that names what isn't there yet. Now K0 looks at every name first. Astra's
+review is still to come.
 
 **Files from a disk, 2026-12-27, 22:50.** One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.2, 18.5). At 1.2 GB a second (in the Arena's run of
 `a22effb` the file came at 1.85) Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
-`cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
+`cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. Astra's review is still to come.
 
 **The last test with one right answer.** Orleans declined the Arena's `perf/discarded-argument-chain`, a chain of 128 definitions the last of which does nothing with its argument. In a second try K2 now goes into any
 definition's arguments for a 256th of its steps and then unfolds, and accepts it in 0.02 s (DESIGN.md 17.7).
@@ -1802,11 +1822,11 @@ by its nature.
 ### Next
 
 1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena: 7.52 s on a slow machine that day, 6.00 s the run before, where Corn takes 5.74 and PluPlu 5.80. What decides is processor time, 54 s to Corn's 36. 13 of ours are Linux's, on a machine
-   with hardly any free memory (above). Two changes for that are written and wait for Astra's review: the threads read the file themselves (`reader-3`), and what has been read goes back to Linux (`give-back-3`). The rest goes to memory that isn't in a cache, a quarter to the reader.
+   with hardly any free memory (above). In the next version the threads read the file themselves. Giving back what has been read has to be made without a wait first (branch `give-back-3`). The rest goes to memory that isn't in a cache, a quarter to the reader.
    Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576 values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
    The Arena ranks by instructions: at 178.4 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory and one thread 162 G: 30 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
-   Next: K2 checks the types within inductive blocks too (`types-3`, 4.3% fewer, waits for Astra), and a set of a constant's universe parameters. With `types-3` all that K0 still does for inductive types is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
+   Next: a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
    An application's text and row in one step is lojok's way and takes 63 instructions, where ours are 171. It fits one thread. With chunks decoded side by side a third of a chunk's operands are in the chunk before it, so the rows would have to be made one chunk after another.
    A node of 16 bytes cost slean as many cycles as one of 24.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
