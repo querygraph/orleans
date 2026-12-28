@@ -10,7 +10,7 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 49] = [
+const CASES: [(&str, &str); 50] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
@@ -45,6 +45,7 @@ const CASES: [(&str, &str); 49] = [
     ("bad_name_too_large", include_str!("cases/bad_name_too_large.ndjson")),
     ("bad_negative", include_str!("cases/bad_negative.ndjson")),
     ("bad_nested_named_elsewhere", include_str!("cases/bad_nested_named_elsewhere.ndjson")),
+    ("bad_nested_name_taken", include_str!("cases/bad_nested_name_taken.ndjson")),
     ("bad_nested_negative", include_str!("cases/bad_nested_negative.ndjson")),
     ("bad_other_way_round", include_str!("cases/bad_other_way_round.ndjson")),
     ("bad_power", include_str!("cases/bad_power.ndjson")),
@@ -110,6 +111,16 @@ fn verdicts_are_leans() {
                 assert!(verdict(text, kernels, threads) == Some(name.starts_with("good_")), "{}, {} threads", name, threads);
             }
         }
+    }
+}
+
+/// Lean refuses this one for a name: the file has one that Lean would make for the copy of a nested type.
+#[unconfined]
+#[test]
+fn nothing_is_said_of_a_file_with_leans_own_names() {
+    let text = include_str!("cases/unsure_nested_name_taken.ndjson");
+    for kernels in [Kernels::K0, Kernels::K2First, Kernels::Both] {
+        assert!(verdict(text, kernels, 1).is_none());
     }
 }
 

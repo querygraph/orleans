@@ -5,7 +5,8 @@
 
 One file for each way through the program that has gone wrong once, or could without any other test
 seeing it. Lean accepts `good_` ones and refuses `bad_` ones: ask it again after any change here
-(`leanchecker --from-export FILE`, 4.38), and list a new file in `cli/src/verdicts.rt`. Those in `left/` are true, and
+(`leanchecker --from-export FILE`, 4.38), and list a new file in `cli/src/verdicts.rt`. Of an `unsure_` one, which Lean refuses,
+Orleans says nothing. Those in `left/` are true, and
 K2 takes them though Lean refuses them for the size of a number.
 """
 import os, sys
@@ -143,6 +144,7 @@ BARE = set()
 
 def case(f):
     CASES[f.__name__] = f
+    return f
 
 
 def left(f):
@@ -242,6 +244,28 @@ def bad_nested_named_elsewhere(f):
     # one isn't, keeps its name, and that is declared already.
     box(f, under="Elsewhere")
     tree(f)
+
+
+def taken(f):
+    # So Lean calls the constructor of the `Box` that it copies for `Tree`.
+    f.axiom("_nested.Box_1.mk", f.A)
+    f.definition("taken", f.A, f.const("_nested.Box_1.mk"))
+
+
+@case
+def unsure_nested_name_taken(f):
+    # Lean refuses `Tree`, for the name is declared already: `Tree` needs it, so that Lean's replay comes to it first.
+    taken(f)
+    box(f)
+    tree = f.const("Tree")
+    f.block("Tree", [("node", f.pi(f.of("P", f.const("taken")), f.of("Box", tree), tree), 2)], nested=1, recursive=True)
+
+
+@case
+def bad_nested_name_taken(f):
+    # Whatever Lean says of the name, this block is wrong by itself.
+    taken(f)
+    bad_nested_negative(f)
 
 
 @case

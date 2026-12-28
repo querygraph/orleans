@@ -1290,7 +1290,14 @@ impl Checker {
         self.declare_recursors(s, env, b)?;
         self.check_recursors(s, env, b)?;
         self.restore_env(s, env, b)?;
-        self.compare(s, b)
+        self.compare(s, b)?;
+        if b.types.len() > b.norig && self.known.nested != NONE {
+            // Lean names the copies of nested types and their constructors under `_nested`, and refuses the block if the file has
+            // such a name for something else. Here they have none that a file could take, so it isn't known whether Lean would
+            // take this block, in which nothing else is wrong.
+            return Err(Stop::Later);
+        }
+        Ok(())
     }
 
     /// `check_inductive_types`.
