@@ -1621,6 +1621,23 @@ its cores and its last cache. The Arena publishes that and tells nothing else ab
 about one standard error). From memory, one run each: `navier-stokes-euler` 42.6 → 2.7 s, `cedar` 8.0 → 1.3 s, `con-leche` 6.8 → 1.1 s. Another project's nightly job ran on the VM for most of that time, so
 the seconds may be too high.
 
+**What the Arena measured of it, 2026-12-28, 00:30.** `a22effb` (version 2026-12-27.4, pull request 634): `mathlib` in 6.00 s, 174.0 G instructions, 44.4 s of processor time, 5.41 GB. 501 right, none wrong, one declined as before.
+All 514 tests take 41 s, before 63. By time it is 3rd of 33: Corn 5.74 s, PluPlu 5.80, Orleans 6.00, BLean 8.50, AITP 8.50. By instructions it is 7th, for PluPlu's new version needs 173.0 G.
+
+| | before | now |
+| --- | --- | --- |
+| `cslib` | 3.74 s | 2.38 s |
+| `navier-stokes-euler` | 13.93 s | 1.37 s |
+| `cedar` | 2.43 s | 0.77 s |
+| `con-leche` | 1.93 s | 0.72 s |
+| `reachability` | 1.47 s | 1.22 s |
+| `std` | 0.62 s | 0.52 s |
+
+*Its machine, by our own report*: an AMD EPYC at 4.29 GHz with 8 processors on 4 cores, so eight threads share four of them, and a last cache of 32 MB. The file came within 3.7 s this time, and the processors had next to nothing to wait for: 26.8 s of their
+time went by meanwhile, 6.9 of them in Linux. For more than half of the huge pages that we asked for there was none (1,930 of 3,467), and 7,532 times a thread waited while Linux looked for one. After that, 17.4 s with 0.3 in Linux, and none refused.
+Without any huge page a run on our VM needs 30% more processor time. The Arena runs its tests by name, and its 16 GB are full of files when `cedar`, the first large one, begins: 149 refused there, 147 for `con-leche`, 1,121 for `cslib`. None is refused
+after `mathlib` has ended and left its memory free. So the next thing to try is to give a file's pages back once they are read (DESIGN.md 18.5).
+
 **Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second, which is about what the file
 came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
 `cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
@@ -1630,7 +1647,7 @@ definition's arguments for a 256th of its steps and then unfolds, and accepts it
 
 **Large numbers, 2026-12-28.** PluPlu and Orleans swapped how long each declaration of Mathlib takes them, one thread each. Most differ by the machines alone. A few proofs by reflection stood out: `den_duplication_ne_zero_or_…`
 of the elliptic curves' formulas took 105 ms for 44,000 evaluations, half of it for hashing large numbers, 32 bits after another, and a quarter for copying them. K2 now reads a number where it lies and hashes it in four chains: 48 ms, and the
-Arena's `gf3-matrix-product` takes 3.4 s of processor time, not 4.9. The other difference is inductive types, which K0 checks: 2.0 s of the 62 for those of 0.2 ms or more, where PluPlu needs about half. K0 goes through the types of a
+Arena's `gf3-matrix-product` takes 3.4 s of processor time, not 4.9. The other difference is inductive types, which K0 checks: 2.0 s of the 62 for those of 0.2 ms or more. K0 goes through the types of a
 structure's fields three times from nothing, as Lean does: for the constructor, for each field, and for the recursor made from them.
 
 **Small changes that don't show, 2026-12-27, 23:03.** Eight builds in turn, Mathlib from memory, seven rounds, seconds of processor time as the mean of the best four: the base 69.0; without classes 64.5; sessions of 2^17, 2^16,
@@ -1649,10 +1666,10 @@ takes 9.5 to 10.2, 9.5 to 9.8 and 10.1 to 10.7 s, and 9.0 to 9.9 with all.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. The new way of reading is built, on branch `fast`.
-   Behind it is processor time, 56 s to Corn's 36: ours goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
+1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena, 0.3 s behind the first. What decides now is processor time, 44 s to Corn's 36: 7 of them are Linux's, and I think that most of those go to memory (above).
+   The new way of reading, on branch `fast`, needs fewer threads. The rest goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
    values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
-   The Arena ranks by instructions: at 165 to 175 G Orleans is 6th, before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
+   The Arena ranks by instructions: at 174.0 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
    Next: an application's text and row in one step (lojok's way: 63 instructions each, ours 175, so 8 to 10 G), K0's recursors compared
    with the constructors and not generated (up to 5 G), a set of a constant's universe parameters.
