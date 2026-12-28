@@ -1,0 +1,122 @@
+//! What both kernels say of one declaration after another, whatever they say of the others.
+//!
+//! A replay ends with the first record that isn't right, so a file asks the kernels one question. Here nothing ends, and a file can have
+//! as many wrong declarations as it likes, if nothing rests on them: `tools/changed-copies.c` writes changed copies of all definitions and
+//! theorems of an export behind them. K2 checks the right ones too, for what it keeps of one declaration must not help the next past an error.
+//! Of a block of inductive types only K0 says something, and Lean has to be asked for the other opinion (`tools/each.lean`).
+
+use super::*;
+
+/// What there is to say of a declaration that K2 accepts, or of a block of inductive types, by its number or that of its first type.
+#[derive(Clone, Copy, Drop)]
+pub struct Said {
+    pub decl: u32,
+    pub by_k0: ByK0,
+}
+
+/// What K0 says of it.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ByK0 {
+    Accepted,
+    /// A fault of K2's, or a true statement that Lean's way misses.
+    Refused,
+    /// It stopped at the end of its patience.
+    Undecided,
+}
+
+/// Asks K2 about every definition and theorem of the store, and K0 about each that K2 accepts and whose name ends with a part that begins with
+/// `mark`, and about each block whose first type has such a name: what it says of these, and how many there are with such names. Of what K0 alone is
+/// asked about only that is named which it accepts or leaves. Nobody checks the axioms of the file, nor types without a mark.
+pub fn compare(store: &mut Store, run: &Run, threads: usize, mark: &str) -> Result<(Vec<Said>, usize), Stop> {
+    let short = prepare(store, threads, true, |store| plan(store, threads, run.v438, true, true, &[], false));
+    let store: &Store = store;
+    let plan = match short {
+        Some(plan) => plan,
+        // Only a short plan is ever refused.
+        None => match plan(store, threads, run.v438, true, false, &[], false) {
+            Some(plan) => plan,
+            None => return Err(Stop::Later),
+        },
+    };
+    let _ = plan.light.set(plan.order_light(store));
+    let shares = Shares::new(threads, plan.heavy.len(), plan.heavy.len() + plan.lights, RUN);
+    let mut all = Vec::new();
+    let mut asked = 0;
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for part in 0..threads {
+            let (plan, shares) = (&plan, &shares);
+            handles.push(scope.spawn_with_stack(STACK, move || ask(store, plan, shares, part, run, mark)));
+        }
+        for handle in handles {
+            let (said, count) = handle.join()?;
+            all.extend_from_slice(&said);
+            asked += count;
+        }
+        Ok(())
+    })?;
+    all.sort_unstable_by_key(|said| said.decl);
+    Ok((all, asked))
+}
+
+/// The part of `compare` that the thread `part` does.
+fn ask(store: &Store, plan: &Plan, shares: &Shares, part: usize, run: &Run, mark: &str) -> Result<(Vec<Said>, usize), Stop> {
+    let mut checker = checker(store, plan, run)?;
+    let light = plan.light.wait();
+    let mut all = Vec::new();
+    let mut asked = 0;
+    while let Some(at) = shares.take(part) {
+        let place = if at < plan.heavy.len() { plan.heavy[at] } else { light[at - plan.heavy.len()] };
+        let d = plan.units[place as usize] as usize;
+        let decl = store.decls[d];
+        let is_block = decl.kind == DeclKind::Induct;
+        if decl.kind == DeclKind::Axiom || !is_block && !is_plain(decl.kind) || decl.flags & (UNSAFE | PARTIAL) != 0 {
+            continue;
+        }
+        let first = if is_block { first_type(store, d) } else { d };
+        let is_marked = ends_with(store, store.decls[first].name, mark);
+        asked += is_marked as usize;
+        checker.begin_record(place, run.patience);
+        let by_k2 = !is_block && run.kernels != Kernels::K0;
+        if by_k2 {
+            checker.k2.sound = plan.is_sound(d, place as usize);
+            if !checker.k2.decl(store, &plan.env, d, place, run.budget) {
+                continue;
+            }
+        }
+        if !is_marked {
+            continue;
+        }
+        let checked = if is_block { check_block(store, plan, &mut checker, place as usize) } else { checker.check_plain_k0(store, &plan.env, d) };
+        let by_k0 = match checked {
+            _ if checker.is_left() => ByK0::Undecided,
+            Ok(()) => ByK0::Accepted,
+            Err(_) if !by_k2 => continue,
+            Err(_) => ByK0::Refused,
+        };
+        all.push(Said { decl: first as u32, by_k0 });
+    }
+    Ok((all, asked))
+}
+
+/// The first type of the block that the inductive type `d` is of, by its own list. A replay comes to a block by any of its types.
+fn first_type(store: &Store, d: usize) -> usize {
+    let more = store.decls[d].more as usize;
+    if store.lists[more + 3] == 0 {
+        return d;
+    }
+    match store.decl_of[store.lists[more + 4] as usize] as usize {
+        0 => d,
+        of => of - 1,
+    }
+}
+
+/// Whether the last part of the name begins with `mark`.
+fn ends_with(store: &Store, name: u32, mark: &str) -> bool {
+    let last = store.names.nodes[name as usize];
+    if name == 0 || last.is_number() {
+        return false;
+    }
+    let (start, end) = last.text();
+    store.text[start..end].starts_with(mark.as_bytes())
+}

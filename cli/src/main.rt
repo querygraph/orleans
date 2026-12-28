@@ -2,10 +2,11 @@
 
 //! `orleans stat FILE`: read an export, and say what it holds and what reading took.
 //! `orleans check FILE`: say whether Lean's kernel takes it.
+//! `orleans compare MARK FILE`: say of each declaration that is marked as a question what both kernels say of it.
 
 use orleans_export::{CHUNK, Failure, What, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
-use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, Stop, replay};
+use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, Stop, compare, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
 use std::fs;
@@ -124,7 +125,7 @@ fn digest(store: &Store) -> u64 {
     h
 }
 
-const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format takes 4.38's rules for any file of format 3.2, and 4.37's for any of 3.1, where it also\naccepts some true files that this Lean refuses.";
+const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n       orleans compare MARK FILE.ndjson [THREADS] [--lean=4.37|4.38]   (what both kernels say of each declaration whose name ends with a part that begins with MARK)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format takes 4.38's rules for any file of format 3.2, and 4.37's for any of 3.1, where it also\naccepts some true files that this Lean refuses.";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -210,10 +211,11 @@ fn nat_max_size() -> Option<u64> {
 fn main() {
     let mut arguments = env::args().skip(1);
     let Some(command) = arguments.next() else { usage() };
-    if command != "stat" && command != "check" && command != "only" && command != "pins" {
+    if command != "stat" && command != "check" && command != "only" && command != "pins" && command != "compare" {
         usage();
     }
-    let only = if command == "only" {
+    // The name to look for, or the mark.
+    let only = if command == "only" || command == "compare" {
         match arguments.next() {
             Some(name) if name.len() > 0 => name,
             _ => usage(),
@@ -319,6 +321,41 @@ fn main() {
                 Err(_) => println!("partial: the file's levels are too many or too deep"),
             }
             std::process::exit(3);
+        }
+        Ok((mut store, info)) if command == "compare" => {
+            let run = Run {
+                v438: info.lean_4_38,
+                nat_max,
+                trace: env::var("ORLEANS_TRACE").is_ok(),
+                slow: false,
+                only: "",
+                kernels: kernels_asked(false),
+                budget: steps_asked("ORLEANS_BUDGET", 0) * 1000,
+                patience: steps_asked("ORLEANS_PATIENCE", PATIENCE),
+                early: &[],
+                tell: false,
+            };
+            let Ok((all, asked)) = compare(&mut store, &run, threads, &only) else {
+                println!("undecided: the file's levels are too many or too deep");
+                std::process::exit(2)
+            };
+            let (mut accepted, mut refused) = (0, 0);
+            for said in &all {
+                let name = name_of(&store, store.decls[said.decl as usize].name);
+                match said.by_k0 {
+                    ByK0::Accepted => {
+                        accepted += 1;
+                        println!("accepted {}", name);
+                    }
+                    ByK0::Refused => {
+                        refused += 1;
+                        println!("K2 alone {}", name);
+                    }
+                    ByK0::Undecided => println!("undecided {}", name),
+                }
+            }
+            println!("{} asked: {} accepted, {} by K2 alone, {} undecided by K0", asked, accepted, refused, all.len() - accepted - refused);
+            std::process::exit(if refused != 0 { 4 } else { 0 });
         }
         Ok((store, info)) if command == "pins" => {
             // The fingerprints of the native names in this file, as lines for `PINS`.

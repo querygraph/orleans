@@ -26,6 +26,10 @@ use crate::share::Shares;
 use orleans_term::decl::{PARTIAL, UNSAFE};
 use orleans_term::{Decl, DeclKind, Kind, Store};
 
+mod compare;
+
+pub use compare::{ByK0, Said, compare};
+
 const NONE: usize = 0xffff_ffff_ffff;
 
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -1509,15 +1513,9 @@ struct Pass<'a> {
     k2_alone: bool,
 }
 
-/// Checks places of `pass` as the thread `part` of those that share them, until none is left. Those that K0 leaves
-/// for later go to `later`.
-fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usize, run: &Run, later: &mut Vec<u32>) -> Found {
-    let (slow, only) = (run.slow, run.only);
-    let mut found = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, accepted: 0, disputed: 0 };
-    let mut checker = match Checker::new(store, plan.known) {
-        Ok(checker) => checker,
-        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), checked: 0, accepted: 0, disputed: 0 },
-    };
+/// A thread's own two kernels.
+fn checker(store: &Store, plan: &Plan, run: &Run) -> Result<Checker, Stop> {
+    let mut checker = Checker::new(store, plan.known)?;
     checker.has_stack(STACK);
     checker.trace = run.trace;
     checker.nat_max = run.nat_max;
@@ -1528,6 +1526,31 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
     checker.tally.on = run.tell;
     checker.tally.names = run.slow;
     checker.rules(plan.v438);
+    Ok(checker)
+}
+
+/// The verdict on a block of inductive types or on the quotient, which has this place, or on what the replay itself refuses there.
+fn check_block(store: &Store, plan: &Plan, checker: &mut Checker, place: usize) -> Result<(), Stop> {
+    let d = plan.units[place] as usize;
+    if plan.broken[place] != 0 {
+        return Err(Stop::Reject(reject::IND_MISMATCH));
+    }
+    if plan.v438 && store.decls[d].kind == DeclKind::Induct {
+        return checker.check_type(store, &plan.env, d);
+    }
+    let (from, to) = unit(store, d);
+    checker.check_block(store, &plan.env, from, to)
+}
+
+/// Checks places of `pass` as the thread `part` of those that share them, until none is left. Those that K0 leaves
+/// for later go to `later`.
+fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usize, run: &Run, later: &mut Vec<u32>) -> Found {
+    let (slow, only) = (run.slow, run.only);
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, accepted: 0, disputed: 0 };
+    let mut checker = match checker(store, plan, run) {
+        Ok(checker) => checker,
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), checked: 0, accepted: 0, disputed: 0 },
+    };
     checker.k2_alone = pass.k2_alone;
     // What is known to be long is left without a look.
     if !pass.k2_alone && plan.long.len() == 0 {
@@ -1554,15 +1577,10 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
         checker.k2.sound = run.kernels != Kernels::K0 && plan.is_sound(d, place);
         found.checked += 1;
         let started = if slow { Some(Instant::now()) } else { None };
-        let checked = if plan.broken[place] != 0 {
-            Err(Stop::Reject(reject::IND_MISMATCH))
-        } else if plan.v438 && store.decls[d].kind == DeclKind::Induct {
-            checker.check_type(store, &plan.env, d)
-        } else if is_plain(store.decls[d].kind) {
+        let checked = if plan.broken[place] == 0 && is_plain(store.decls[d].kind) {
             checker.check_plain(store, &plan.env, d)
         } else {
-            let (from, to) = unit(store, d);
-            checker.check_block(store, &plan.env, from, to)
+            check_block(store, plan, &mut checker, place)
         };
         if checker.is_left() {
             if pass.k2_alone {

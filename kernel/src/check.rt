@@ -3555,7 +3555,7 @@ impl Checker {
         r
     }
 
-    fn check_plain_k0(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
+    pub fn check_plain_k0(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
         let decl = self.decl(s, d);
         self.begin(SAFE_MODE);
         self.check_constant_val(s, env, d)?;

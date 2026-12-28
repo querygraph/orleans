@@ -107,6 +107,8 @@ and the VM killed it.
 - `ORLEANS_KERNELS=both` runs both kernels on everything. The verdict is K0's,
   and the exit code is 4 if K2 accepted a declaration that K0 doesn't; standard error names it. It says nothing about
   the order in which Lean replays a file: for that, compare `--lean=4.37`, which is K0 alone, with Lean.
+- `tools/changed-copies.sh BINARY EXPORT [SEED]` writes a changed copy of each definition and theorem of an export of format 3.2, and asks K2, K0 and Lean's own kernel
+  about each by itself: a whole library is some 200,000 questions in a few minutes, where the mutators ask one a file. K0 is compared with Lean both ways. Take another seed each time.
 - `tools/small-limits.sh OUTPUT` builds Orleans with all limits of a K2 session 128 times smaller, for the tools that take a binary. It may decline more, and not decide
   otherwise or crash. Until 28 December 2026 a session could have more values than numbers for them, and no other check came near that.
 - `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict

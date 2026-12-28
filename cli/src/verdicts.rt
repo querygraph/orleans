@@ -5,7 +5,7 @@
 
 use orleans_export::{read_bytes, read_file_by};
 use orleans_kernel::check::{NAT_MAX_SIZE, name_text};
-use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, replay};
+use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, compare, replay};
 use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
@@ -109,6 +109,29 @@ fn verdicts_are_leans() {
                 assert!(verdict(text, kernels, threads) == Some(name.starts_with("good_")), "{}, {} threads", name, threads);
             }
         }
+    }
+}
+
+/// In the first file there are two theorems that K2 accepts, and K0 takes only the first, for it computes otherwise in the second. In the other
+/// file one type is right and one is wrong, and types are for K0 alone. Of what K0 alone refuses nothing is said but that it was asked.
+#[unconfined]
+#[test]
+fn both_kernels_are_compared() {
+    let theorems = include_str!("cases/left/bad_by_rule_k.ndjson");
+    let types = include_str!("cases/bad_nested_negative.ndjson");
+    for (text, kernels, mark, wanted) in [
+        (theorems, Kernels::K2First, "one", Some(ByK0::Accepted)),
+        (theorems, Kernels::K2First, "two", Some(ByK0::Refused)),
+        (theorems, Kernels::K0, "one", Some(ByK0::Accepted)),
+        (theorems, Kernels::K0, "two", None),
+        (types, Kernels::K2First, "Box", Some(ByK0::Accepted)),
+        (types, Kernels::K2First, "Tree", None),
+    ] {
+        let Ok((mut store, _)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
+        let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, patience: PATIENCE, early: &[], tell: false };
+        let Ok((all, asked)) = compare(&mut store, &run, 1, mark) else { panic!("it can't be asked") };
+        assert!(asked == 1, "{} declarations are called {}", asked, mark);
+        assert!(all.first().map(|said| said.by_k0) == wanted && all.len() == wanted.is_some() as usize, "of {}", mark);
     }
 }
 

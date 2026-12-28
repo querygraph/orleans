@@ -27,4 +27,4 @@ pub mod term;
 pub use check::Kernels;
 pub use early::Early;
 pub use level::{Levels, Stop};
-pub use replay::{Answer, Outcome, PATIENCE, Run, replay};
+pub use replay::{Answer, ByK0, Outcome, PATIENCE, Run, compare, replay};
