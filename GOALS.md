@@ -1619,7 +1619,7 @@ its cores and its last cache. The Arena publishes that and tells nothing else ab
 about one standard error). From memory, one run each: `navier-stokes-euler` 42.6 → 2.7 s, `cedar` 8.0 → 1.3 s, `con-leche` 6.8 → 1.1 s. Another project's nightly job ran on the VM for most of that time, so
 the seconds may be too high.
 
-**Files from a disk, 2026-12-27, 22:50.** One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.2, 18.5). At 1.2 GB a second, which is about what the file
+**Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second, which is about what the file
 came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
 `cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
 
@@ -1642,7 +1642,7 @@ takes 9.5 to 10.2, 9.5 to 9.8 and 10.1 to 10.7 s, and 9.0 to 9.9 with all.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. The new way of reading is built (above).
+1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. The new way of reading is built, on branch `fast`.
    Behind it is processor time, 56 s to Corn's 36: ours goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
    values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
    The Arena ranks by instructions: at 165 to 175 G Orleans is 6th, before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
