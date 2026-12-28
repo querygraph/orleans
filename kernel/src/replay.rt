@@ -285,39 +285,44 @@ fn mix_hash(h: u64, k: u64) -> u64 {
     (h ^ k).wrapping_mul(M)
 }
 
-/// `Name.hash` of a name and of its prefixes, each kept in `hashes`, where 0 is for one that
-/// nobody has asked for.
-fn name_hash(store: &Store, hashes: &mut Vec<u64>, name: u32) -> u64 {
-    if name == 0 {
-        return 1723;
+/// `Name.hash` of the name without parts.
+const ANONYMOUS: u64 = 1723;
+
+/// `Name.hash` of a name, from that of the name before its last part.
+fn hash_after(store: &Store, pre: u64, name: u32) -> u64 {
+    let node = store.names.nodes[name as usize];
+    if node.is_number() {
+        mix_hash(pre, node.number())
+    } else {
+        let (start, end) = node.text();
+        mix_hash(pre, murmur(&store.text[start..end], 11))
     }
-    if hashes[name as usize] == 0 {
-        let node = store.names.nodes[name as usize];
-        let pre = name_hash(store, hashes, node.pre);
-        hashes[name as usize] = if node.is_number() {
-            mix_hash(pre, node.number())
-        } else {
-            let (start, end) = node.text();
-            mix_hash(pre, murmur(&store.text[start..end], 11))
-        };
+}
+
+/// Sees to `Name.hash` of a name and of all that it goes on from, each in `hashes`, where 0 is for
+/// one that nobody has asked for. A name may have as many parts as the file has names, so they wait
+/// in `parts`, which is empty before and after.
+fn name_hash(store: &Store, hashes: &mut Vec<u64>, parts: &mut Vec<u32>, name: u32) {
+    let mut n = name;
+    while hashes[n as usize] == 0 {
+        parts.push(n);
+        n = store.names.nodes[n as usize].pre;
     }
-    hashes[name as usize]
+    let mut hash = hashes[n as usize];
+    while let Some(n) = parts.pop() {
+        hash = hash_after(store, hash, n);
+        hashes[n as usize] = hash;
+    }
 }
 
 /// `Name.hash` of every name of the store: a `NameSet` of Lean is walked by it.
 fn name_hashes(store: &Store) -> Vec<u64> {
     let mut hashes: Vec<u64> = Vec::new();
-    hashes.push(1723);
+    hashes.push(ANONYMOUS);
     let mut k = 1;
     while k < store.names.nodes.len() {
-        let node = store.names.nodes[k];
-        let pre = hashes[node.pre as usize];
-        if node.is_number() {
-            hashes.push(mix_hash(pre, node.number()));
-        } else {
-            let (start, end) = node.text();
-            hashes.push(mix_hash(pre, murmur(&store.text[start..end], 11)));
-        }
+        let pre = hashes[store.names.nodes[k].pre as usize];
+        hashes.push(hash_after(store, pre, k as u32));
         k += 1;
     }
     hashes
@@ -659,13 +664,16 @@ struct Single {
     sc: Scratch,
     /// `name_hash`'s.
     hashes: Vec<u64>,
+    parts: Vec<u32>,
     spare: Vec<u32>,
 }
 
 impl Single {
     fn new(store: &Store) -> Single {
         let sc = Scratch { seen: Seen::new(), low: 0, marks: Vec::new(), work: Vec::new(), keys: Vec::new() };
-        Single { sc, hashes: Vec::zeroed(store.names.nodes.len()), spare: Vec::new() }
+        let mut hashes = Vec::zeroed(store.names.nodes.len());
+        hashes[0] = ANONYMOUS;
+        Single { sc, hashes, parts: Vec::new(), spare: Vec::new() }
     }
 
     /// Adds declaration `d`'s set to `list`.
@@ -675,7 +683,7 @@ impl Single {
         used_set(store, &[], &mut self.sc, d, list);
         let mut k = from;
         while k < list.len() {
-            name_hash(store, &mut self.hashes, store.decls[list[k] as usize].name);
+            name_hash(store, &mut self.hashes, &mut self.parts, store.decls[list[k] as usize].name);
             k += 1;
         }
         sort_set(store, &self.hashes, list, from, &mut self.spare);
@@ -1349,7 +1357,7 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
             let (from, to) = unit(store, units[k] as usize);
             let mut j = from;
             while j < to {
-                weights[k] += own[j];
+                weights[k] = weights[k].saturating_add(own[j]);
                 j += 1;
             }
             k += 1;
@@ -1726,4 +1734,43 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
         Outcome::Accepted
     };
     (Answer { outcome, checked, disputed }, later)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert, panic};
+    use super::*;
+
+    /// What Lean 4.37 says of `Nat`, `Nat.add` and a name that ends with a number, and the same for each part of a name
+    /// that has a million of them: with a call for each the stack would run out.
+    #[test]
+    fn a_name_of_a_million_parts_has_its_hash() {
+        let mut store = Store::new();
+        let Ok(nat) = store.name_text(0, b"Nat") else { panic!() };
+        let Ok(add) = store.name_text(nat, b"add") else { panic!() };
+        let Ok(a) = store.name_text(0, b"a") else { panic!() };
+        let Ok(a_3) = store.name_number(a, 3) else { panic!() };
+        let mut name = add;
+        let mut k = 0;
+        while k < 500_000 {
+            let Ok(number) = store.name_number(name, k) else { panic!() };
+            let Ok(text) = store.name_text(number, b"x") else { panic!() };
+            name = text;
+            k += 1;
+        }
+        store.freeze();
+        let all = name_hashes(&store);
+        assert!(all[nat as usize] == 11442535297760353691 && all[add as usize] == 17073733886952259026 && all[a_3 as usize] == 3823345046469395326);
+        let mut hashes = Vec::zeroed(all.len());
+        hashes[0] = ANONYMOUS;
+        let mut parts = Vec::new();
+        for n in [a_3, name / 2, name] {
+            name_hash(&store, &mut hashes, &mut parts, n);
+        }
+        let mut k = 0;
+        while k < all.len() {
+            assert!(hashes[k] == all[k], "{}", k);
+            k += 1;
+        }
+    }
 }
