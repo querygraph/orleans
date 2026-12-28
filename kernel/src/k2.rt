@@ -43,6 +43,9 @@ const FUEL: u64 = 500_000;
 const EVALS: u64 = 32;
 /// How many it takes on the arguments of an abbreviation before it unfolds both sides.
 const PROBE: u64 = 256;
+/// In a second try, of how many parts of the steps that are left one goes into any definition's arguments. After a chain
+/// of 128 definitions that hand them on, three fifths are still there.
+const PARTS: u64 = 256;
 /// How deep K2's functions call themselves.
 const DEPTH: u32 = 20_000;
 /// How many values a session may hold when a declaration starts. With what is allowed a
@@ -2310,7 +2313,8 @@ impl K2 {
             }
             // One head: its arguments first. Lean unfolds an abbreviation on both sides without
             // looking at them, and so never compares the branches of a matcher that aren't
-            // taken: where an argument is a function, a few steps are all it gets.
+            // taken: where an argument is a function, a few steps are all it gets. In a second try
+            // that holds of every definition, since what it does with its arguments may be nothing.
             if rx.n == ry.n && rx.n > 0 {
                 if hx == hy {
                     if left && s.decls[ux.a as usize].hint == HINT_ABBREV && (vx.top() == 0 && vy.top() == 0 || self.eager) && !is_field(s, ux, rx.n) {
@@ -2337,8 +2341,14 @@ impl K2 {
                         }
                     }
                     let proofs = if ux.tag() == T_CONST { self.proofs_of(s, ux.a) } else { 0 };
-                    let short = left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx);
-                    let yes = if short { self.probe(s, env, rx, ry, proofs, PROBE, depth)? } else { self.same_args(s, env, rx, ry, proofs, depth)? };
+                    let most = if left && s.decls[ux.a as usize].hint == HINT_ABBREV && self.has_function(rx) {
+                        PROBE
+                    } else if left && self.second {
+                        if self.fuel / PARTS > PROBE { self.fuel / PARTS } else { PROBE }
+                    } else {
+                        0
+                    };
+                    let yes = if most != 0 { self.probe(s, env, rx, ry, proofs, most, depth)? } else { self.same_args(s, env, rx, ry, proofs, depth)? };
                     if yes {
                         return Ok(true);
                     }
