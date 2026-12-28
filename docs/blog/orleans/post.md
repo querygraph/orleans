@@ -2,43 +2,42 @@
 
 ![On the New Orleans waterfront at sunset, a robot, Alexy and a green alien watch a brown pelican fly past a huge golden sun. A red paddlewheel steamboat passes St. Louis Cathedral.](assets/orleans-headboard-waterfront.png)
 
-*December 26, 2026, with the results of December 27 · by Alexy Khrabrov*
+*December 26, 2026, with the results of the evening of December 27 · by Alexy Khrabrov*
 
 Orleans checks Lean proofs. It is written in [Rattle](https://rattle.fast/), and it began as a rewrite of [slean](https://github.com/vjeux/slean), which is all of Lean 4 in Rust. Its goals have said from the first day that it has to beat slean.
 
-Now it does. The [Lean Kernel Arena](https://arena.lean-lang.org/) compares programs that check Lean proofs, in public and on the same files. The largest of those files is the whole of Mathlib. In the table of December 27, Orleans gets through it in **8.35 seconds**, and slean in 10.80. No checker written in Rust is faster there.
+Now it does. The [Lean Kernel Arena](https://arena.lean-lang.org/) compares programs that check Lean proofs, in public and on the same files. The largest of those files is the whole of Mathlib. Orleans gets through it in **7.57 seconds**. slean took 10.80 on the morning of December 27, and its new version, on the board since that evening, takes 44.51. No checker written in Rust is faster than Orleans there.
 
-These are single runs. The next Rust checker, AITP, is only 0.15 seconds behind, so on another day it could be in front. More telling is how quickly Orleans got there. Its first commit is from 1:27 pm on Christmas Day. Its first entry was merged the next morning and took 60.7 seconds. The one on the board is its fourth, merged on the morning of December 27.
+These are single runs, and the Arena's machines differ in speed. The next Rust checker, AITP, is less than a second behind, so on another day it could be in front. More telling is how quickly Orleans got there. Its first commit is from 1:27 pm on Christmas Day. Its first entry was merged the next morning and took 60.7 seconds. The one on the board is its fifth, merged on the afternoon of December 27.
 
 ## How long does it take?
 
-Mathlib is a file of 6.7 GB there, with 838,926 declarations. Of the 37 checkers on the board, 31 get through it. These are the first twelve to finish, and then Lean's own kernel.
+Mathlib is a file of 6.7 GB there, with 838,926 declarations. Of the 40 checkers on the board, 33 get through it. These are the first twelve to finish, then slean and Lean's own kernel.
 
 | Checker | Written in | Mathlib | Instructions, billions | Right verdicts, of 502 |
 | --- | --- | ---: | ---: | ---: |
-| pluplu | C++ | 8.30 s | 197 | 502 |
-| **Orleans** | **Rattle** | **8.35 s** | **165** | **500** |
+| Corn | C | 5.74 s | 291 | 469 |
+| pluplu | C++ | 6.85 s | 184 | 502 |
+| BLean | Blood | 7.09 s | 224 | 502 |
+| **Orleans** | **Rattle** | **7.57 s** | **175** | **501** |
 | AITP | Rust | 8.50 s | 238 | 502 |
-| slean | Rust | 10.80 s | 326 | 495 |
+| lojok | Mojo | 10.62 s | 99 | 502 |
 | rpylean | RPython | 10.90 s | 371 | 469 |
-| BLean | Blood | 11.06 s | 468 | 502 |
+| Gruszka | Rust | 13.27 s | 412 | 497 |
+| Sieve | Rust | 13.44 s | 202 | 502 |
 | Diesis | C# | 13.53 s | 86 | 502 |
-| Sieve | Rust | 16.61 s | 196 | 502 |
-| Gruszka | Rust | 19.06 s | 410 | 497 |
+| hyperlean | Rust | 18.53 s | 290 | 500 |
 | soulgem | Lean | 19.51 s | 368 | 502 |
-| LeanOx | OxCaml | 21.63 s | 1,051 | 502 |
-| leap-kernel | Rust | 21.86 s | 481 | 493 |
+| slean | Rust | 44.51 s | 2,497 | 497 |
 | Lean's own kernel | C++ | 649.23 s | 7,245 | 470 |
 
-These are the Arena's own measurements, one run each, as its board showed them on the morning of December 27, 2026. Each program uses as many threads as its author chose. The first four use eight, Sieve and Gruszka four. A checker with fewer than 502 right may have declined a file and not judged it wrongly. Orleans declined two of the 502 and got none wrong.
+These are the Arena's own measurements, one run each, as its board showed them on the evening of December 27, 2026. Since that day it runs parallel checkers with [eight workers](https://github.com/leanprover/lean-kernel-arena/pull/620). A checker with fewer than 502 right may have declined a file and not judged it wrongly. Orleans declined one of the 502 and got none wrong. Corn declined 33.
 
-**Thirteen checkers written in Rust get through Mathlib, and Orleans finishes ahead of all thirteen.** Only [pluplu](https://github.com/firstpair/pluplu) is faster, by a twentieth of a second. It is ours too, in C++.
+**Thirteen checkers written in Rust get through Mathlib, and Orleans finishes ahead of all thirteen.** Three in other languages are faster. [Corn](https://github.com/intgrah/corn), in C, is new. [pluplu](https://github.com/firstpair/pluplu), in C++, and [BLean](https://github.com/querygraph/blean), in Blood, are our own.
 
-This order won't last. The Arena may soon [run every parallel checker with eight workers](https://github.com/leanprover/lean-kernel-arena/pull/620), and those that use four today would gain from it. slean is about to change more. The version in the table accepts one of the Arena's false proofs. Its authors have [proposed a new one](https://github.com/leanprover/lean-kernel-arena/pull/618) that gets it right and takes the same steps as Lean's own kernel, in the same order. By their measurements it takes 58 seconds.
+The order changes by the hour. That morning Orleans was second, a twentieth of a second behind pluplu and 2.7 seconds ahead of BLean. By the evening all three were faster, and Orleans was fourth. slean changed more. Its old version accepted one of the Arena's false proofs. [The new one](https://github.com/leanprover/lean-kernel-arena/pull/618) gets it right, and it takes the same steps as Lean's own kernel, in the same order. That is slower.
 
-Orleans also finishes ahead of [BLean](https://github.com/querygraph/blean), its sibling in Blood, by 2.7 seconds. BLean still has the better verdicts: all 502 right.
-
-But instructions are what the Arena ranks by, not seconds. There Orleans is **6th**, up from 16th the day before. It needs 165 billion for Mathlib, about half of slean's 326 billion. Two of the five ahead of it are in Rust, lean-meat and bee-lean. They need fewer than half of our instructions, on one thread, and take 55 and 65 seconds.
+But instructions are what the Arena ranks by, not seconds. There Orleans is **6th** of the 33, with 175 billion for Mathlib. Two of the five ahead of it are in Rust, lean-meat and bee-lean. They need fewer than half of our instructions, on one thread, and take 55 and 65 seconds.
 
 ## The language can prove its programs
 
@@ -78,7 +77,7 @@ Rattle came without a package registry. We built one, and the tools to go with i
 
 **rat and the den are now multilingual.** Since December 26 they take packages for [Blood](https://blood.fast/) too, and the first one is in. One signature covers both languages, and a change in either has to pass the checks of the whole den. As far as we know, it is the first registry that proves packages in more than one language.
 
-Tools need a demanding customer, and Orleans is ours. It is 28,000 lines of Rattle in five packages, built and tested with rat. Its big-number package is now in the den as [orleans_nat](https://den.rattle.fast/p/orleans_nat.html). Run `rat add orleans_nat`, and your own Rattle program has it.
+Tools need a demanding customer, and Orleans is ours. It is 27,000 lines of Rattle in five packages, built and tested with rat. Its big-number package is now in the den as [orleans_nat](https://den.rattle.fast/p/orleans_nat.html). Run `rat add orleans_nat`, and your own Rattle program has it.
 
 Orleans also finds what is missing. `rat run` couldn't hand a file to a program, which is awkward for one whose whole job is to read a file. A day later it can: `rat run --with FILE`. Another gap is still open. slean does its big numbers with a Rust crate, num-bigint. The den has a copy that Rox changed, but Rattle can't compile it yet, so we wrote our own. Such gaps go on [our list](https://github.com/querygraph/orleans/blob/main/UPSTREAM.md), and since rat, Rox and the den are ours too, that is where we fix them.
 
@@ -90,7 +89,9 @@ One of its shortcuts passed all 505 of the Arena's tests that we run at home, an
 
 The repaired shortcut still had a hole: it accepted a proof of `False`. We closed it before that version was merged into the Arena. The embarrassing part is that we already had a test file for just this mistake. Orleans had turned the file away for something else, a gap in its numbering, so the kernel never saw it, and we had counted that as a pass. Now every bad file has to be shown to reach the kernel.
 
-Other people's tests find what ours don't. lojok publishes 3,336 small files with their verdicts. The version on the board crashes on five of them, and all five are correct. It also takes 85 that Lean refuses: 31 equations that are true but too large for Lean, and 54 files with mistakes in their JSON. None of them proves anything false. The next version doesn't crash on any, and it takes none that Lean refuses.
+Other people's tests find what ours don't. lojok publishes 3,336 small files with their verdicts. The version on the board that morning crashed on five of them, and all five are correct. It also took 85 that Lean refuses: 31 equations that are true but too large for Lean, and 54 files with mistakes in their JSON. None of them proved anything false. The version there now crashes on none, and of these files it takes none that Lean refuses.
+
+That isn't the end of it. We know of a few more true equations, too large for Lean, that Orleans accepts. [We list them](https://github.com/querygraph/orleans/blob/main/DESIGN.md#178-limits-and-what-may-differ-between-two-runs).
 
 ## What it is not
 
@@ -114,9 +115,9 @@ The build downloads the Rattle compiler, 158 MB. `Init` is the first part of Lea
 
 ## What we'll work on
 
-Instructions come first, because the Arena ranks by them. lojok gets through Mathlib with 52 billion, and we need 165. Our reader spends almost three times as many on a line of the file, and so does our kernel on each value that it computes.
+The clock comes first now. Since this version, our threads check proofs while they wait for the file. But 5.3 of the 7.57 seconds still go by before the last of the file is there. Corn reads the whole file before it checks anything, and it is done with both in 5.74. So the disk can go faster than we let it.
 
-Then the clock. In the Arena, our eight threads spend almost a third of their time waiting, as far as we can tell for the file to come off the disk. In the next version they check proofs while they wait. On our own machine, with the disk slowed down to match, that takes a run from 12.3 seconds to 10.2.
+Then the instructions, because the Arena ranks by them. lojok gets through Mathlib with 99 billion, and we need 175. Our reader spends almost three times as many as lojok's on a line of the file.
 
 Then come the proofs, one package after another, until `rat prove` accepts all five.
 
