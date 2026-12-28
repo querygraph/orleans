@@ -45,3 +45,7 @@ and Diesis. Its rules are those of Lean 4.38's
 `type_checker.cpp` and `inductive.h`, or it gives up; for a file of format 3.1 they are 4.37's where
 the two differ in what a reduction gives (DESIGN.md 19).
 
+`kernel/src/k2/cases.rt` (a trial, DESIGN.md 20) follows no file either. From sieve (Apache 2.0, `crates/flk-kernel/src/compute/stdlib_probe.rs`) is the idea to
+prove a rule for a library's function by running the function's own definition with symbols. To do that for each place where a program looks at something, and to
+make a table of it, is partial evaluation as in the textbooks.
+
