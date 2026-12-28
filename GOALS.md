@@ -1104,6 +1104,8 @@ thread's later declarations, by their numbers. `Lean438.ndjson`, 8 threads:
 the suites as before. Closed pairs are few in Mathlib, where terms are
 under binders and so are made, not the file's: the memory that would count
 is of made terms, which is K1's values kept across declarations.
+Taken out on 2026-12-27: a pair was kept without its direction, and by Lean
+4.37's rules `X` can be found to be `Y` and `Y` not `X` (DESIGN.md 17.9).
 
 **Where Mathlib's time is, and mode 3, 2026-12-26.** Under K0, 167 of the
 Arena's `mathlib` test's 820,355 declarations take 388 s of the 1,170 s;
@@ -1575,15 +1577,65 @@ the 58% that later declarations find again.
 By function (`9c51276`, one thread, 162.5 G): the reader 29 G; K2's evaluation 70 G, 30.5 of it `eval_app` in 114 M calls; its checking and comparing 45 G; K0 10 G,
 nine of them for inductive types. No single place is left that could give 5%.
 
+**What the Arena measured of it, 2026-12-27, 16:52.** `cdbd67e` (version 2026-12-27.3, pull request 627): `mathlib` in 7.57 s, 174.9 G instructions, 56.0 s of processor time, 5.48 GB. 501 right, one
+declined. By instructions it is still 6th, of 33. By time it is 4th: Corn 5.74 s (new, in C), PluPlu 6.85, BLean 7.09, Orleans 7.57, AITP 8.50; slean's new kernel takes 44.5 s. I had expected 6.7 to 7.8 s.
+The last of the file came from the disk after 5.27 s, and other checkers' times show that this disk can do more than twice that. Why it doesn't for us, and what to try, is in DESIGN.md 18.5. The 10 G more
+are nearly all the early check's, in whose order declarations share less. `cslib`, the other large file that comes from the disk, took 3.74 s, where the version before took 2.85; `std` 0.62 s, before 0.77.
+
+**Files of the older format with K2 first, 2026-12-27** (DESIGN.md 19). On files of format 3.1 K0 was alone, and the Arena has four large ones: `navier-stokes-euler` took 14.8 s there,
+where the fastest checker takes 1.9 s. With `--lean=format` K2 now comes first for them too, by Lean 4.37's rules:
+
+| instructions, 2 threads | K0 alone | K2 first |
+| --- | --- | --- |
+| `navier-stokes-euler` | 1,691 G | 53.1 G |
+| `cedar` | 251 G | 22.5 G |
+| `con-leche` | 191 G | 22.1 G |
+| `reachability` | 76 G | 79.0 G |
+
+Lean 4.37 misses that some levels are one universe, its comparison isn't transitive, and its replay goes through the names in the order of their hashes. So Orleans accepts true statements
+there that Lean 4.37 refuses. `--lean=4.37` is still that Lean's own answer.
+
+*Nothing waits behind a long record.* `reachability` has four long proofs by computation, which K2 gives up and K0 decides. What stood behind one of them in a thread's run waited for it, and K0
+began a record anew that had used up its patience while others waited. Now a thread without work takes half of what another has still to begin (`kernel/src/share.rt`), and K0 goes on in
+place when nothing waits any more: 14 s of processor time, not 19. The first version of this could run for ever on a file with one wrong and one endless record; `bad_endless_behind_slow` is that file.
+
+*One more number that Lean refuses.* In the last 512 of the 2^18 steps of its patience K0 compared the operands of a sum and didn't try to compute them first, so a true equation with a number past
+Lean's limit could be accepted. Every build up to `cdbd67e` does that; found by reading, not by a check. K0's patience is a parameter now (`ORLEANS_PATIENCE`), and a test runs our whole files with
+1, 100 and 1,000 steps of it: it fails without the fix.
+
+*What a second reader found.* The two changes to K0's patience had passed every check, and a second Claude, asked to read them for faults, found two. A wrong record could be put off without a word, so that an endless one behind it
+never stopped; and K0 could decline a right file if its patience ended while it computed a number. A small file shows the second for 1,536 of 1,700 patiences. Both are mended, and a test tries every patience for two files.
+Reading the repair, the same reader found a third fault, in every build since 26 December: the equal pairs that K0 kept from one record to the next (`KEEP_EQUAL`, above) had no direction, so that `--lean=4.37` accepted a true theorem
+that Lean 4.37 refuses. The pairs are gone, and a replay now counts what it accepted: if a record is missing, it declines. So such a rule is read by somebody else before it lands, and a limit is tried at every value and not at three.
+Its last look found one weakness more, which stays for now: K2 joins what it finds equal into classes, so after `g A = g B` and `g B = h B` it accepts `g A = h B` without computing the number that Lean refuses (the last form in
+DESIGN.md 17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new. A trial without the classes closes it; what that costs isn't measured yet.
+
+*What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
+its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.
+
+*Timed on 8 processors*, against `cdbd67e` in turn: Mathlib is as fast as before (from memory 8.29 s to 8.19, 12 runs each; from the disk 9.52 to 9.70, 6 runs each; the mean differences are
+about one standard error). From memory, one run each: `navier-stokes-euler` 42.6 → 2.7 s, `cedar` 8.0 → 1.3 s, `con-leche` 6.8 → 1.1 s. Another project's nightly job ran on the VM for most of that time, so
+the seconds may be too high.
+
+**Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
+
+- *Values with two lifetimes*, BLean's way: those without variables stay for a long session, and the others are forgotten between declarations once there are more than so many. On a sixteenth of the
+  checking (7.76 G) that costs 0.4% more instructions with 2^17 of them, 0.9% with 2^16, 2.2% with 2^15, 3.7% with 2^14 and 6.4% with 2^13. Simulated caches miss 3% less often at the second level and 4% at the third with
+  2^15. Too little, so it is dropped. Our values take less of the time than BLean's: 37% of what misses cost is the store's rows.
+- *Terms of a session's own*, copied from the store when a session first evaluates them: it would take 199 M rows where the file has 119 M, if it takes each closed term whole. Not begun; it has to pay for
+  itself by a reader without masks and copies.
+- *The tables of copies* cost the reader a third of its time and none of its instructions: on one thread it takes 11.0 to 13.4 s with them, 7.0 to 7.9 s without, for 31.4 and 31.3 G. That is waiting for memory.
+
 ### Next
 
-1. **Time and instructions on `mathlib`**. The Arena ranks by the second: at 165 G Orleans is 6th,
-   before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. 32 G are the
-   reader's, 9 G K0's on inductive types, the rest K2's: 78 G to check, 57 G to compare. Time goes to
-   memory that isn't in a cache: a quarter to the reader, 2 of 49 s of the checking to inductive types.
-   Next: an application's text and row in one step (lojok's way: 63 instructions each, ours 166, so about 5 G), K0's recursors compared
-   with the constructors and not generated (7.5 G for all blocks now, 5 G less perhaps), a set of a constant's universe parameters.
-   A node of 16 bytes cost slean as many cycles as one of 24, so it comes last.
+1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. So first: a file that comes as fast as the disk
+   can give it (DESIGN.md 18.5). Then processor time, 56 s to Corn's 36: ours goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
+   values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
+   The Arena ranks by instructions: at 165 to 175 G Orleans is 6th, before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
+   reader's, 9 G K0's on inductive types, the rest K2's.
+   Next: an application's text and row in one step (lojok's way: 63 instructions each, ours 175, so 8 to 10 G), K0's recursors compared
+   with the constructors and not generated (up to 5 G), a set of a constant's universe parameters.
+   A node of 16 bytes cost slean as many cycles as one of 24.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
@@ -1596,8 +1648,9 @@ nine of them for inductive types. No single place is left that could give 5%.
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
-6. **K2 for files of format 3.1**: `navier-stokes-euler` takes 14.8 s in the Arena with K0 alone, and pluplu 2.3 s. A first
-   trial takes 61.5 G instructions there, not 1,691, and `con-leche` 23.2 G, not 191. The branch `older-files` has it, and the design that Astra has to see first.
+6. **Proofs by computation**: of the 63 s that all of the Arena's tests take there, 23 s are eleven small files in which one proof runs a program (`reachability`, `perf/magma-…`, `perf/gf3-matrix-product`,
+   and six wrong ones). K2 makes a value for every step of it, and gives most of them to K0. A trial machine that evaluates closed terms in a heap of its own takes `perf/magma-list-deep-n36` from 40 s to 9, and
+   `perf/magma-string-pair-n9` from 3 s to 47. Its design isn't written yet, and Astra has to see it first.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.

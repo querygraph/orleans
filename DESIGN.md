@@ -806,9 +806,10 @@ and the values of the variables it reads, in small tables that forget (4, 8 or 1
 ### 17.4 The claim that the shortcuts rest on
 
 Section 5.2 forbids an equivalence manager for Lean 4.37, and section 7 lists more that K1 may never do,
-because 4.37's `is_def_eq` isn't transitive. `tests/oracle/chains.py` shows it with 18 files about one
+because 4.37's `is_def_eq` isn't transitive. `tests/oracle/chains.py` shows it with 20 files about one
 proposition whose recursor computes at a proof written as a constructor's application and at no other:
-4.37 accepts `A = B` and `B = C` and refuses `A = C`.
+4.37 accepts `A = B` and `B = C` and refuses `A = C`. It isn't symmetric either: a variable under a binder gets the
+type of the right side, so in two of the files 4.37 finds that `X` is `Y` and not that `Y` is `X`.
 
 Lean 4.38 has taken away what made that possible:
 
@@ -836,7 +837,7 @@ What K2 does by this claim, and what it would have to give up without it:
 | a function is checked against the wanted type, and keeps that as its type if it has no variables | the function's own type is made and compared |
 | a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
 
-All 18 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
+All 20 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
 
 ### 17.5 Checking
 
@@ -898,22 +899,29 @@ shift without variables that it makes (`Heap::grown`), and before it accepts a d
 or takes more steps than are left, the declaration is K0's. *Claim:* a sum gets past the limit only from numbers near it. On Mathlib that costs nothing that
 can be measured, and K2 leaves as many declarations to K0 as before, 552.
 
-lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and so do the ten `bad_…_too_large` in `cli/src/cases`. The build that the Arena
-has (`6957560`) accepts all ten. Known to be left, all of them true equations that Lean refuses for a number's size:
+lojok's 52 files about these limits get Lean's verdicts (`tools/lojok.sh`), and so do the ten `bad_…_too_large` in `cli/src/cases`. `6957560`, which was
+in the Arena for eight hours, accepts all ten. Known to be left, all of them true equations that Lean refuses for a number's size:
 
 - two abbreviations with a variable in them, of which Lean unfolds both before it looks at their arguments, and then has a power without variables; K2 compares the arguments;
 - an abbreviation that unfolds to a function or a function type with the power inside it, as `g n := fun _ => 2 ^ n`: K2 compares what the two functions hold, two equal
   numbers, and never makes the power (found in Astra's review);
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
-- `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps.
+- `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps;
+- `big + 1 = big + (0 + 1)`, where `big` comes to `2 ^ (2 ^ 40)` by a recursion of more than 512 steps: K0 stops on the way, doesn't know that there is a power at its end, and
+  compares the arguments;
+- `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two functions hold the same,
+  so K2 has them in one class of equal values (17.4), says yes to the third, and never makes the power. The type that a function keeps can do the same. The three may stand in one declaration, or in three
+  that the same thread checks in one session (found in the second Claude's review, 17.9). Runs confirm it: four files with this form are accepted, one of them always with one thread but in one of three runs with
+  four. In format 3.2 the Arena's build of 27 December, `cdbd67e`, accepts them too; in format 3.1 it doesn't, as K0 decided alone there.
 
-For such a file, if it takes about as many steps as the budget, the answer could differ from run to run. K0 alone refuses the first three.
+For such a file the answer could differ from run to run: where it takes about as many steps as the budget, and for the last form with the thread that gets a declaration, and when. K0 alone refuses the first three forms
+and the last.
 
 ### 17.9 Sessions and the order of work
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
-a file in which every record comes after what it names (`Store.in_order`), the records are checked in no order that
-matters: the 512 largest first, then runs of up to 1,024 of one namespace. Anything that isn't accepted there is checked again in Lean's order of replay,
+a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
+the 512 largest first, then runs of up to 1,024 of one namespace. By claim 5 that doesn't matter, but for the last form in 17.8: what K2 found for one record of a session counts for the next. Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for
@@ -923,10 +931,23 @@ its test: its four long proofs stand next to each other, and one thread took the
 *K0's patience.* K0 leaves a record for later after 2^18 steps, for a record before it may be wrong and not checked yet, and by a wrong one its reductions need not end. If no record
 waits for a thread any more and none was left, K0 goes on instead (`Shares::goes_on`). Every record that isn't done is then in the hands of a thread that won't leave it. The first wrong one among them
 stands behind right ones only, so K0 checks it as Lean does and rejects it, and that ends all behind it (`Env::failed`). Once a record was left, all long ones are, and are checked anew when
-every thread is done: the wrong one may be the one that was left. The first version of this rule asked only whether a record waits, and never ended on
-`cli/src/cases/bad_endless_behind_slow.ndjson`. No verdict depends on how much patience there is, and `patience_changes_no_verdict` tries that with little
-(`ORLEANS_PATIENCE` for a whole file). It found a fault that is older: near the end of its patience K0 no longer tried to compute an operation on numbers first (17.8), and could accept a true equation with a number
-that Lean refuses, if it was done before the end. In a short plan that ends with the first long record (a file of fewer than 4,096), and behind one that is known to be long, K0's patience always has its end.
+every thread is done: the wrong one may be the one that was left. In a short plan that ends with the first long record (a file of fewer than 4,096), and behind one that is known to be long, K0's patience always has its end.
+
+*Claim: no verdict depends on how much patience there is.* K0, unlike K2, begins every record from nothing: whatever it found for one doesn't count for the next. It leaves a record only where `spend` refuses a step (`Checker::left`), and it has asked `Shares` before. Up to there it takes the steps that it takes
+with patience without end. So what it says of any other record counts, and a rejection counts at once. A record that can't be decided ends all behind it as well, for what that says is nothing, and need not end. Within the 512
+steps for a number (17.8) the patience isn't looked at, and nobody is asked.
+
+A file is accepted if as many records were accepted as the plan has. If one is missing though nobody rejected or put off anything, the fault is Orleans's, and it says so and declines (`Stop::Lost`).
+
+Two versions before this one were wrong, and never in the Arena. The first asked only whether a record waits, and never ended on `cli/src/cases/bad_endless_behind_slow.ndjson`. The second took every failure past the end of the patience
+for a record left: one that was found wrong with its very last step was put off and nobody told, and the endless one behind it went on (`bad_endless_behind_quick`, at one patience). In that version K0 could also be told to go on in the
+middle of a number, and then had neither patience nor that leave at the next step: it declined the right file `good_slow_last` for 1,536 of the 1,700 patiences from 1 on. A review found both by reading (a second Claude), after every check
+here had passed. Now `patience_may_end_at_any_step` tries each end for these two files, and `patience_changes_no_verdict` three for every file (`ORLEANS_PATIENCE` for any other).
+
+Two faults are older, and in the Arena up to `cdbd67e`. Near the end of its patience K0 no longer tried to compute an operation on numbers first, and could accept a true equation with a number that Lean refuses.
+And K0 kept pairs of closed terms that it had found equal for the later records of the same thread, without saying which of the two had been on the right. By Lean 4.37's rules that matters (17.4): after a theorem that asks whether
+`X` is `Y`, the thread accepted one that asks whether `Y` is `X`, which Lean 4.37 refuses. It is true, but with `--lean=4.37` Orleans is to say what that Lean says, and with several threads, or another patience, the answer could be another.
+The same review found it, when it read the repair, and then the last form in 17.8. The pairs saved 5% of K0's time on Lean 4.38's `Lean` and nothing on Mathlib, and are gone; `cli/src/cases/older/one_way.ndjson` and `one_way_late.ndjson` are two such files.
 
 ### 17.10 Evidence
 
@@ -1023,24 +1044,53 @@ What was tried and left:
 - Both kernels on all of Mathlib, Lean and Init (3.2): the substitution kernel accepts every declaration that K2 accepts. Lean 4.37's Mathlib is accepted by
   4.37's rules, and ten large files are read to the same digests, in chunks of other sizes too.
 
-## 19. K2 for files of format 3.1 (proposed 2026-12-27), for review
+### 18.5 What the Arena's run of it showed
+
+`cdbd67e` ran there on 2026-12-28, 00:44 UTC: 7.57 s, 174.9 G instructions, 56.0 s of processor time, 5.48 GB. The version before took 8.35 s, 165.1 G and
+45.7 s. The last chunk had come after 5.27 s, 396,196 declarations were accepted by then, and the rest took 2.2 s. So the file came at 1.28 GB a second, and
+that decides most of the time.
+
+**The disk can do more.** Corn, a new checker in C, reads the whole file first and checks then, and takes 5.74 s for both with 35.7 s of processor time. If 200 of its 291 G
+instructions are for checking, its file came in 2.7 s at most. PluPlu has 16 threads that read, twice ours, 2 MB at a time and past the system's
+cache, into 48 places, and takes 6.85 s. The four machines weren't the reason: a step that every job has in common took 0.41 s on ours, and 0.59, 0.62 and 0.48 s on
+Corn's, PluPlu's and BLean's.
+
+*What I think happens*: sixteen threads share eight processors there. One that reads sleeps while the disk works, several times for each chunk, and each time it has to wait for a processor
+that a decoding or checking thread is using. So the disk often has nothing to do. The effect is there in the container too, when its disk may give 1.85 GB a second: the version before has the file after 3.7 s, which is that limit, and
+`9c51276`, with eight threads that read and eight that check, after 4.6 to 4.8. At 1.2 GB a second both take 5.7 s, for there the limit holds whatever the threads do. I had chosen that number from the Arena's
+times, as if they were the disk's.
+
+*`cslib` got slower*: 3.74 s and 27.6 s of processor time, where the version before took 2.85 s and 18.8 s, on a machine that ran the small tests 10 to 20% slower. Its 2.75 GB came at 1.46 GB a second. Before, by the processor
+time that its check needs, they must have come at 2.4 or more. `std` (0.7 GB) went from 0.77 to 0.62 s. Only 4 G instructions more were run on `cslib`, so each took 38% longer. That can be our way of reading, or the machine in
+those four seconds: one run of each doesn't say.
+
+PluPlu has compared its way with the one it had before, on a file that isn't in memory, and found it faster. That says nothing yet about any one part of it, because three things changed at once: sixteen threads
+read ahead, they read past the system's cache, and records are checked meanwhile.
+
+*What follows*, to be tried and timed: one light thread asks the system for each chunk well before its turn (`readahead`, 24 chunks ahead), so that the disk's queue is full whatever the others do, and says how far the
+file has come. The eight that decode and check read a chunk themselves once it is there, and no more threads work than there are processors. The measurements have to be made without a limit on the disk, or with one of 3 GB a second.
+
+*What the next run will tell*: for a file of 256 MB or more Orleans now writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
+program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, and how many huge pages were given and refused. It also
+names the processor, on how many cores its eight threads run, and how large the last cache is: we know none of these three of the Arena's machine for sure.
+
+## 19. K2 for files of format 3.1 (2026-12-27)
 
 ### 19.1 Why
 
-K0 is alone on these files, and that is slow. The Arena has four large ones; a trial (K2 first, the plan in Lean's order as now) against what the Arena
-counted for `6957560`:
+K0 was alone on these files, and that was slow. The Arena has four large ones:
 
-| | K0 alone, in the Arena | trial, our counter |
+| | K0 alone, in the Arena (`6957560`) | K2 first, our counter |
 | --- | --- | --- |
-| `navier-stokes-euler` | 1,691 G, 14.8 s | 61.5 G |
-| `cedar` | 251 G, 2.6 s | 25.5 G |
-| `con-leche` | 191 G, 2.2 s | 23.2 G |
-| `reachability` | 76 G, 2.2 s | 9.0 G, with four times the steps for K2 |
+| `navier-stokes-euler` | 1,691 G, 14.8 s | 53.1 G |
+| `cedar` | 251 G, 2.6 s | 22.5 G |
+| `con-leche` | 191 G, 2.2 s | 22.1 G |
+| `reachability` | 76 G, 2.2 s | 79.0 G |
 
-Of 125,000 declarations of `navier-stokes-euler` K2 gave up 439, nearly all because they stand before the constants of literals. `reachability` has three
-proofs by computation that take 2.2 M reductions together, and K2 stops at 500,000 steps.
+K2 gives up few of their declarations, nearly all because they stand before the constants of literals. `reachability` has four long proofs by computation, on
+which it spends its budget; K0 decides them, side by side since 17.9's last rule.
 
-### 19.2 What would change
+### 19.2 What it does
 
 - *Who asks for what.* `--lean=format`, as the Arena runs it, asks K2 first for format 3.1 too. `--lean=4.37`, and a file of that Lean without the
   option, still get K0 alone: that is Lean 4.37's own answer, with what that Lean misses.
@@ -1071,30 +1121,38 @@ proofs by computation that take 2.2 M reductions together, and K2 stops at 500,0
 
 16. **No reduction of K2 tells two equal values apart** (claim 5, for 4.37's rules). In 17.4 three changes of 4.38 make that so. Here: levels are compared completely by K2;
     a recursor of a proposition that has neither eta nor rule K stays, wherever its premise is a proof, `Acc.rec` among them (`K2::iota`, as in 4.38); and
-    `Quot.lift` stays if the quotient is a proposition, and `Quot.ind` with it, though its result is a proof anyway (`K2::quot`). The 18 files of `tests/oracle/chains.py` are about the second.
+    `Quot.lift` stays if the quotient is a proposition, and `Quot.ind` with it, though its result is a proof anyway (`K2::quot`). The 20 files of `tests/oracle/chains.py` are about the second.
 17. **A flag that K2 goes by is right in a file that is accepted**: if it is set, 4.37 allows what it stands for. The flags follow from the number of universe parameters, constructors and
     indices and from `isRec`. K0 checks each block, makes the recursors itself and compares all of these; one that differs is a rejection or no verdict. The other way round
     it doesn't hold: 4.37 projects from some types whose flag isn't set, one without large elimination for example. There K2 finds less, and K0 decides.
 18. **What is accepted beyond Lean 4.37 is true.** By claim 15 that is so whatever the file. The observed extensions are of three kinds; that there are no others is not
     claimed. Lean 4.37's comparison isn't transitive: it takes two values of `Unit` for equal, and
-    not two of `Unit × Unit`. Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
+    not two of `Unit × Unit`. Nor is it symmetric (17.4). Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
     `Quot.lift` when it looks for what a declaration needs, so a theorem that names `Quot.lift` and not `Quot` may come before the quotient, and fails; the short plan goes by the file's order.
     Of twelve such theorems that differ only in their name, Lean accepts three and refuses nine: it goes through the names in the order of their hashes.
     Orleans would accept such files with `--lean=format` and still refuse them with `--lean=4.37`. In the trial none of the Arena's 43 tests of format 3.1 changed its outcome.
 
-### 19.4 What has to be shown before it lands
+### 19.4 What has been shown
 
-- Both kernels on all of the four files, on Lean 4.37's `Lean` and Mathlib, and on every small file of format 3.1: nothing that K2 accepts and K0 doesn't, but for claim 18's.
-- Broken copies of files of format 3.1 against Lean 4.37's own verdict, the crafted files (`tests/oracle`) as format 3.1, and the chains with `Quot`.
-- The order, which running both kernels says nothing about, since that takes the short plan too: exact `--lean=4.37` against Lean on every small file, and files that name `Quot.lift` and not `Quot`,
-  with the quotient before the theorem and behind it.
-- A full plan that loses, after a failure, an extension that the short plan had accepted.
-- That the build does nothing else on files of 3.2: the same instructions on `mathlib` and the same verdicts.
+For files of format 3.1, against the verdicts of Lean 4.37.0. The numbers are of `52464d0` and `8354dbc`, which have the same kernels. After them only K0's patience and its memory of equal pairs changed (17.9). What was
+repeated with the version that lands, and with what result, is in its pull request to the Arena.
 
-Shown so far, on `0bf9774`:
+- *Both kernels on every declaration* of the Arena's four large files, of two smaller exports, and of Lean 4.37's `Lean` and Mathlib: K2 accepts nothing that K0 doesn't.
+- *Small files.* 3,105: our own, cases about numbers, and lojok's, written as format 3.1. Each was asked of Lean, of exact Orleans (`--lean=4.37`, K0 alone), of Orleans with K2 first, and by `--lean=format`.
+  Exact Orleans refuses none that Lean accepts. It declines 190 of them, mostly because inductive types can't be checked from what the converted file says of them, and accepts one that Lean refuses, a true theorem on which Lean says "deep recursion detected".
+  K2 first accepts four more, whose two levels are one universe (claim 18). `--lean=format` refuses 30 that Lean accepts, as their `Nat`, `Bool` or `String` isn't Lean's own.
+- *Broken copies.* 51,269 copies of 401 accepted files, one record changed in each: five are accepted that Lean refuses. Three are copies of a file whose two levels are one universe,
+  and two of chains of equalities that Lean's comparison doesn't follow to their end; both kinds are in claim 18.
+- *The order*, which running both kernels says nothing about, since that takes the short plan too. 4,686 files with their
+  declarations moved or made circular: 2,384 are taken, 1,999 refused and 303 declined; none is accepted that exact Orleans and Lean refuse. One thread, four threads and the early check answer alike.
+- *A full plan loses what the short plan had accepted* beyond Lean 4.37, if another record fails: `the_full_plan_forgets_what_the_short_one_accepted` in `cli/src/verdicts.rt`.
 
-- *1,289 small files*, each checked exactly, with both kernels, by `--lean=format`, with everything offered early, and by Lean 4.37.0. Exact Orleans says what Lean says wherever it decides, but for four files of
-  `tests/oracle` (`level-identity-us6-…`, `level-sharing-…-us6`), where Lean goes by whether two levels are one object in memory; the build without this section answers those four the same. `--lean=format` accepts 22 that Lean refuses, all of claim 18:
-  7 for a level, 4 of `chains.py` and 2 for types with one value because Lean's comparison isn't transitive, and 9 for the order of names above.
-- *37,552 broken copies* of 401 accepted files, one record changed in each, K2 first by the rules of 4.37 and without the look at Lean's own constants: two are accepted that Lean refuses, both for a level.
-  Lean was asked about all that Orleans accepted, by either way, and about a tenth of what it refused.
+Before, on the trial build `0bf9774`: 1,289 small files, each checked exactly, with both kernels, by `--lean=format` and with everything offered early. Exact Orleans says what Lean says wherever it decides, but for
+four files of `tests/oracle` (`level-identity-us6-…`, `level-sharing-…-us6`), where Lean goes by whether two levels are one object in memory; the build without this section answers those four the same.
+`--lean=format` accepts 22 that Lean refuses, all of claim 18: 7 for a level, 4 of `chains.py` and 2 for types with one value because Lean's comparison isn't transitive, and 9 for the order of names. Those nine are the twelve
+theorems of claim 18 less the three that Lean accepts, exported with the constants of texts. Without these constants there is no short plan, and the order is Lean's: Astra ran the same twelve so, as exported
+and with the quotient moved, on three builds, and each accepts the three and no other. And of
+37,552 broken copies of 401 accepted files, one record changed in each, two are accepted that Lean refuses, both for a level.
+
+Files of format 3.2 are checked as before: the same answers as by `cdbd67e` on the Arena's 505 tests, the 114 cases of `tools/cases.sh` and lojok's 3,336 files; of 49,841 broken copies and 1,760 files with their
+declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree on every declaration of Lean 4.38's `Lean` and of `mathlib`, which takes 166.5 G instructions on 2 threads, where `cdbd67e` takes 166.2.

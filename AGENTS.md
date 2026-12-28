@@ -81,8 +81,8 @@ Rattle.
 - A struct or enum can't go out of scope without `#[derive(Drop)]`.
   `Vec::zeroed` takes only primitive element types; above 4 MiB its pages cost
   nothing until touched.
-- Rattle's library has no `mmap`, `madvise`, `pread` or prefetch, and can't
-  start a process.
+- Rattle's library has no `mmap`, `madvise` or prefetch, and can't start a process. It has what `std::os::linux` lists,
+  `readahead` among it, and `read_exact_at`.
 - The VM's transparent huge pages are in `madvise` mode: a program gets only those it asks for,
   which `Vec` never does and `orleans_term::Pages` does. Make large arrays with it.
 - A page of 4 KiB that is read before it is written costs the threads together about 0.2 ms at the

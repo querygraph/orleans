@@ -36,7 +36,7 @@ repositories; Rattle's entries are reports.
 
 ## Rattle
 
-- **No `mmap`, `madvise` or `pread`** in `std::os::linux`. The library's own `map_pages` asks for
+- **No `mmap` or `madvise`** in `std::os::linux`. The library's own `map_pages` asks for
   huge pages, but only for a mapping of exactly one (see "huge pages for large arrays" below).
 - **No prefetch that a program can write.** Resolving a term reads its children, which may be far back in the store. The backends and the
   interpreter have the operation, and `bit_extract`, `bit_deposit`, `fence` and `shuffle_by` beside it, but no source lowers to them yet
@@ -170,6 +170,9 @@ SIGILL. Neither says which it was: exit code 133 is the stack, 132 the panic.
 
 ## Rattle: a file that comes from a disk (2026-12-27)
 
-Orleans reads a file of 6.7 GB that the Arena's machine doesn't have in memory yet. Three things would have helped, and the library has none of
-them: `posix_fadvise` or `readahead`, to ask for a part before it is needed (Orleans has threads that do nothing but read instead, `export/src/ahead.rt`);
-`O_DIRECT`, which `OpenOptions::custom_flags` refuses (`library/third_party/rust/std/src/fs/options.rt:139`); and a priority for a thread.
+Orleans reads a file of 6.7 GB that the Arena's machine doesn't have in memory yet. One thing would help that the library doesn't allow: reading
+past the system's cache. `OpenOptions::custom_flags` refuses `O_DIRECT` (`library/third_party/rust/std/src/fs/options.rt:139`), and so does the contract of
+`linux::open` (`may_open` in `logic/linux/signatures`).
+
+I had written here that the library can't ask for a part of a file ahead of time either, and has no priority for a thread. That was wrong:
+`std::os::linux` has `readahead`, `fadvise64`, `pread64`, and `setpriority` for the calling thread.
