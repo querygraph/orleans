@@ -1047,7 +1047,7 @@ impl Cases {
         }
         let at = self.fixed.len() as u32;
         let tag = k.heap.look(v).tag();
-        let word = if tag == T_NAT || tag == T_BIG { self.big(k.heap.limbs(v))? } else { 0 };
+        let word = if tag == T_NAT || tag == T_BIG { self.big(k.heap.limbs(v, &mut [0; 2]).to_vec())? } else { 0 };
         self.fixed.push(Fixed { value: v, word });
         self.fixed_of.put(v as u64, at);
         Ok(at)
