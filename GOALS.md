@@ -1681,6 +1681,13 @@ after `mathlib` has ended and left its memory free. So the next thing to try is 
 program, and the four new checks above on it or on trial builds of the same kernels. It takes 168.8 G instructions on Mathlib by our counter, 1.5% more. Its time isn't measured: so small a difference is lost among the runs. Known and left: true statements with numbers past Lean's limit (DESIGN.md 17.8), a few of format
 3.1 (19.3), and two crashes on malformed files (above).
 
+**What the Arena measured of it, 2026-12-28, 08:29.** Every test with one right answer is right (502), and the two that we decline may end either way. `mathlib`: 7.52 s, 178.4 G instructions, 54.5 s of processor time, 5.52 GB; 3rd of 34 by time, behind Corn (5.74 s) and PluPlu (5.80), and 7th by
+instructions. It ran on a slower machine. Our tests of 0.3 s or more took a median of 1.69 times as long as in the run before, for the same instructions, and `perf/magma-list-deep-n36`, on one thread, 14.3 s and not 8.5. BLean, measured in the same round, took 1.10 times as long and lojok 1.37 times.
+
+*Memory is short there.* This version reports what Linux did. `mathlib` found 2.6 GB free and 11.7 GB full of files. While it was read, Linux took back 7.7 GB of those, a quarter of it in threads that had to wait for it, and half of the huge pages were refused. `cslib` is the same on a smaller scale: 0.9 GB free,
+2.9 GB taken back. `navier-stokes-euler` comes after `mathlib` has left 4.9 GB free: nothing taken back, no huge page refused. For each GB of file and memory together Linux's own work takes 0.6 to 0.7 s of processor time where memory is free, 1.1 for `mathlib` and 1.2 for `cslib`. So the shortage costs these two
+some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our VM has 60 GB and shows none of this.
+
 **The next version, 2026-12-28, 06:32.** It has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It takes 163.2 G instructions on
 Mathlib with two threads, where the version before takes 168.6. Everything that one was checked with ran on this very program, and the two new sets above; nothing is accepted that Lean refuses. Its time isn't measured.
 
