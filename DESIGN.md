@@ -1242,9 +1242,117 @@ and with the quotient moved, on three builds, and each accepts the three and no 
 Files of format 3.2 are checked as before: the same answers as by `cdbd67e` on the Arena's 505 tests, the 114 cases of `tools/cases.sh` and lojok's 3,336 files; of 49,841 broken copies and 1,760 files with their
 declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree on every declaration of Lean 4.38's `Lean` and of `mathlib`, which takes 166.5 G instructions on 2 threads, where `cdbd67e` takes 166.2.
 
-## 21. K2 for the types in inductive blocks (2026-12-28): built, for review
+## 20. Proofs by computation (2026-12-27): a trial, for review
 
-Section 20 and claims 19 to 23 are on the branch `cases`.
+Nothing of this is on `main`. It is on the branch `cases` (`kernel/src/k2/cases.rt`), and does nothing unless `ORLEANS_CASES` gives it steps.
+
+### 20.1 Why
+
+`decide` proves a statement by running a program: the kernel has to find that a closed term of type `Bool` comes to `true`. Some of the Arena's tests are such programs, with millions of steps, and so are four proofs in
+`reachability`. K2 makes a value for every step and keeps it, so it uses up its 500,000 steps. Then K0 decides by substitution, with the caches that Lean has, and takes about as long as Lean:
+
+| Seconds in the Arena, 27 December, 16:52 | Orleans | Lean | the quickest |
+| --- | --- | --- | --- |
+| `perf/magma-list-deep-n36` | 8.98 | 18.89 | 0.03 |
+| `perf/magma-list-pair-n21` | 2.72 | 11.48 | 0.03 |
+| `perf/gf3-matrix-product` | 2.57 | 1.62 | 0.21 |
+| `reachability` | 1.47 | declined | 0.12 |
+| `perf/magma-string-pair-n9` | 0.77 | 1.47 | 0.06 |
+
+It is no matter of `mathlib`, where K2 runs out of steps on two declarations. It is one of G1: every input faster than every other checker.
+
+### 20.2 What others do, and what was tried here
+
+- PluPlu, sieve, AITP, doppio and lojok each have something of their own for these programs: a machine by need beside the kernel (PluPlu), a compiler for closed terms (AITP), a head machine inside `whnf` (doppio), rules for
+  library functions such as `List.get` (PluPlu, sieve). sieve proves each of its rules before the first use, by running the file's own definition with symbols in its own machine. That is where this section comes from.
+- (A) A machine by need for K2's closed values (branch `closed`): `reachability` 23.4 → 4.9 s, `magma-list-deep-n36` 40.5 → 8.7 s, and `magma-string-pair-n9` 3.1 → 46.7 s, which is why it isn't used.
+- (B) A head machine in K0's `whnf`: `Init` took 51 s and not 40.
+- (C) Rules for library functions, proved as sieve does it: not built. Each new version of the library could need others.
+- (D) What sieve does for its rules, for every definition that a program calls: this trial.
+
+### 20.3 The idea
+
+What a program does next mostly depends on one thing that it looks at: is this list empty, is that number 0? So K2 runs the program with *variables* in the places of its data, by its own rules, down to where it looks at one
+of them. That is a **state**: a value with variables, and the variables are its **registers**. For each constructor that the one looked at may be, K2 goes on to the next state, once, when the first such data
+comes. From then on a step is a look into a table.
+
+`xs[i]!` is an example. By the definitions, an element that is passed costs K2 four unfoldings, three recursors and two projections. Here it is two states:
+
+- *get* with the registers `xs` and `i` looks at `xs`. Is that `x :: rest`, it goes to *found*;
+- *found* with `x`, `rest` and `i` looks at `i`. Is that 0, the answer is `x`. Is it `n + 1`, it goes to *get* with `rest` and `n`.
+
+Nobody has written these two down: they are what is left of `List.get!Internal`, its `brecOn` and its matchers, when K2 has reduced them.
+
+### 20.4 States
+
+- *What a register holds* is data: whatever the program computes with. A function, an instance or anything else whose value has no register stays in the state, so that the program is specialised to it. A proof is replaced by one
+  variable that stands for every proof, and a type by one that says nothing of the registers in it (`Cases::role`, `part`).
+- *From a state on.* K2's own functions do the reductions: `unfold`, `iota`, `beta`, `zeta`, a projection of a constructor (`step`). They go on until a recursor or a projection looks at a register, or something is there: a number, a
+  constructor's application, a function (`derive`). A list or a tree without registers counts as data too, and is put into one: else each of its elements would be a state.
+- *What the next registers are made of* is a **plan** in terms of those before: a register as it is, a number, a constructor's application, a part of the program that waits, or a function that holds some registers.
+- *What it gives up:* a program that looks at a proof (`Eq.rec` on data, `Acc.rec`), or at a type; quotients; more than 64 registers, 4,096 states or 2^26 words of memory; whatever K2 itself gives up while it finds a
+  state. Then K2 goes on as if nobody had asked.
+
+### 20.5 The machine
+
+A word is a number below 2^63 or the place of a cell. A cell is a constructor with its fields, a function with what it holds, a large number, a part of the program that waits (its state and its registers), or one of K2's closed values that nobody has looked
+at yet. A cell that waits is evaluated when somebody looks at it, once, and then holds what came of it. What waits for the value is on a stack: which state looked, with its registers, or which operation needs its second number. When
+the memory is full, the cells that something still leads to are copied to a new one.
+
+### 20.6 Where it is asked
+
+In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has tried 2^16 steps of `whnf`. Its answer is a constructor of `Bool`, and that is remembered as what the value comes to.
+
+### 20.7 Why the answer is right
+
+19. **A reduction stays one if something is put in the place of a variable.** So a state's transition holds for whatever its registers hold. It is found with K2's own rules, the ones of section 17, less those that look at more than the
+    head: rule K, eta for the premise of a recursor, and quotients.
+20. **A register holds something that is equal, by reductions, to what stands in its place in the program.** At first it is that itself. Evaluating it is a chain of reductions inside an argument, and by need or not makes no
+    difference to what it comes to.
+21. **What is left out isn't needed.** For a proof or a type a state has a variable that no word belongs to. No reduction gets past such a variable, and if the program looks at one, the machine gives up. So whatever it finds
+    it finds for anything that may stand there, and it doesn't matter whether `role` was right that this was a proof.
+22. **Nothing of a state gets into K2's own values.** Its variables have numbers from 3,500 on, and K2 stops where one of its own would get there (`Heap::fresh`). The variable that stands for every proof has a
+    proposition for its type of which K2 takes whatever is applied to a proof of it for another proof, so nothing else may ever be that variable. The first version let K2's own numbers go on to 4,093, so a theorem under 3,500 binders
+    `Prop` could have met it; found when this claim was written down. What K2 keeps for a value is kept by the value, so what it finds for one with registers is never
+    taken for one without.
+23. **Numbers.** Every operation goes through the function that K2 uses too, with Lean's limit; past it the machine gives up. By need, a number that nobody asks for isn't computed, as in Lean's `whnf`.
+    What the machine doesn't do is put a power, product or shift on the list that `K2::measure` goes through (17.8), since each one that the answer depends on has been computed.
+
+### 20.8 What has to be shown before it lands
+
+- *Each state is compared with what it was made from* (`Cases::is_of`, always on). To make a state takes some 200 lines and many decisions: what is data, what is code, which parts get a register. To see that it is right takes 40 lines
+  and none: with the parts in the places of the registers it has to be the value that K2's reductions came to, one of K2's values against another, except where a variable of claim 21 stands.
+- *A second program that follows the first* (tests only): the machine writes down each step, and a small checker replays them with terms. It puts what the registers hold into the state, takes the reductions one by one, and compares with the next
+  state. It has to find a wrong branch, a wrong index and a wrong constructor that we put into copies of such a record.
+- *Both ways.* With `ORLEANS_CASES_ALL` every question of this kind goes to the machine and to K2, and the answers are compared: on the Arena's tests, on lojok's files, on `mathlib`.
+- *Broken copies* of the files with such proofs, Lean asked about whatever is accepted.
+- Time and memory on every test, against the build without it.
+
+### 20.9 Measured so far
+
+One run each, one thread, beside other work on the machine:
+
+| Seconds | K2, then K0 (as on `main`) | with the machine, after 2^16 steps of K2 |
+| --- | --- | --- |
+| `magma-list-deep-n36` | 40 to 53 | 0.38 |
+| `magma-list-pair-n21` | 21.7 to 24.1 | 0.24 |
+| `magma-string-pair-n9` | 4 to 5.3 | 0.28 |
+| `magma-list-deep-n21` | 2.0 to 3.3 | 0.15 |
+| `magma-list-pair-n7` | 0.37 | 0.06 |
+| `gf3-matrix-product` | 6 | the same: its time goes into numbers of 600,000 bits, and it doesn't ask for a `Bool` |
+
+The left column is from hours with other work on the machine, the right one mostly from a quieter minute, so the ratio is a little flattered. `reachability` isn't tried yet.
+
+### 20.10 Open
+
+- Only `Bool.true` is asked for. A comparison of two numbers, or of two lists, could go the same way.
+- Rule K and quotients, for programs over `Fin` with casts, `Multiset` and `Finset`.
+- *A wrong proof by computation takes as long as before*, since only K0 refuses, and it goes Lean's way: the Arena's five wrong ones of this kind take 0.8 to 1.5 s each, others' best 0.01 to 0.06 s. K2 or the machine could refuse
+  where it has a reason that no kernel can get past: a type that a term has and the one that it has to have come to two different constructors, or to two numbers, or to one inductive type at arguments of which one pair does. If Lean's rules made these
+  equal, `false = true` would hold by `rfl`. So Lean may run out of time on such a declaration but can't accept it. That is a new kind of verdict for K2 and needs a section of its own; here only the question whether the argument holds.
+- A step takes about 85 ns. The plans are read word by word; most of them are two or three registers.
+
+## 21. K2 for the types in inductive blocks (2026-12-28): built, for review
 
 ### 21.1 Why
 
