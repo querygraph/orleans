@@ -1748,13 +1748,14 @@ Numbers were tried too: 80,000 random statements about numbers of up to 1,103 bi
 Of the 5,820 true ones with a variable K2 gives up 687, and K0 refuses 145 and leaves 433 without an answer. On the 3,000 K0 says what Lean says every time.
 What stays open is Lean's as well: an axiom counts for what it says. A file that declares `Quot`, `Iff` or `Nonempty` itself and adds Lean's axioms `Quot.sound`, `propext` or `Classical.choice` over them proves `False`, in Orleans as in Lean.
 
-**Small faults that wait for the next version.** None of them lets anything false through, and no test of the Arena shows one.
+**Six small faults, repaired 2026-12-28, 13:00.** None of them let anything false through, and no test of the Arena showed one.
 
-- A header with a Lean between those whose libraries we have (4.38.0, say) makes `--lean=format` refuse a file whose prelude has changed since, where it should decline. The first Arena on a new Lean would see honest files refused.
-- The prints read metadata as part of a term, so an honest export with `--export-mdata` is refused.
-- A `partial` constant under one of the quotient's names is refused in format 3.2, where Lean skips it.
-- A recursor in another block's record is refused in format 3.1, where Lean goes by the names. So is `Eq` if its constructor has the unsafe mark.
-- A raw control character within a text is read; Lean refuses the line.
+- By `--lean=format` a file whose prelude isn't Lean's own is refused only if its header names one of the seven Leans whose libraries we have (`pins::LEANS`). For any other it is declined. It went by "4.34 to 4.38" before, and the first Arena on 4.38.0 would have seen honest files refused.
+- The prints leave metadata out, so an honest export with `--export-mdata` is taken.
+- A `partial` definition called like one of the quotient's four constants is left out in format 3.2, as Lean's replay does.
+- In format 3.1 a recursor that stands in another type's record is declined. Lean goes by the names there, and we refused it.
+- A byte below 0x20 in a string refuses the line in format 3.1 too, as Lean 4.37's reader does. In the first line, which that Lean doesn't look at, it makes the file declined.
+- By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
 the plan marked the quotient's record as done, which nobody had looked at: with `Quot : False` in it a file of 1.4 KB proves `False`. It concerns only files of format 3.1 that have 268 MB or more and come from a slow disk, and two versions in the Arena, `a22effb` and `ece6885`: the ones before gave K2 nothing of that format early. The second Claude found it while it asked what the kernels take for granted about a name. Now
