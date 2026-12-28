@@ -7,6 +7,18 @@ use std::fs;
 /// on the same processors took.
 const NAMES: [&str; KINDS] = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"];
 const KINDS: usize = 8;
+/// What `/proc/vmstat` has counted, in our words and by Linux's names. A huge page (`orleans_term::Pages`) is given at once, or refused where
+/// there is none, and either way a thread may have waited while the system moved memory about for one. Pages of files are taken back by a
+/// thread of the system's, or by one that asked for memory and has to wait for it.
+const COUNTED: [(&str, &[u8]); COUNTS] = [
+    ("page faults", b"pgfault "),
+    ("huge pages given", b"thp_fault_alloc "),
+    ("refused", b"thp_fault_fallback "),
+    ("waited for", b"compact_stall "),
+    ("pages taken back", b"pgsteal_kswapd "),
+    ("by a thread that waited", b"pgsteal_direct "),
+];
+const COUNTS: usize = 6;
 
 /// The machine's times so far, and this process's own.
 #[derive(Clone, Copy, Drop)]
@@ -14,16 +26,17 @@ pub struct Times {
     processors: [u64; KINDS],
     /// How often a processor went from one thread to another.
     switches: u64,
-    /// Huge pages (`orleans_term::Pages`): how many were given at once, how often there was none to give, and how often a
-    /// thread waited while the system moved memory about for one.
-    huge: [u64; 3],
+    counts: [u64; COUNTS],
+    /// Megabytes that are free now, and that have pages of files.
+    free: u64,
+    files: u64,
     /// Milliseconds of all its threads: in its own code, and in the system's.
     own: u64,
     system: u64,
 }
 
 impl Times {
-    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, huge: [0; 3], own: 0, system: 0 };
+    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, counts: [0; COUNTS], free: 0, files: 0, own: 0, system: 0 };
 
     pub fn now() -> Times {
         let mut processors = [0; KINDS];
@@ -36,16 +49,24 @@ impl Times {
                 k += 1;
             }
         }
-        let mut huge = [0; 3];
+        let mut counts = [0; COUNTS];
         if let Ok(facts) = fs::read("/proc/vmstat") {
-            huge = [fact(&facts, b"thp_fault_alloc "), fact(&facts, b"thp_fault_fallback "), fact(&facts, b"compact_stall ")];
+            let mut k = 0;
+            while k < COUNTS {
+                counts[k] = fact(&facts, COUNTED[k].1);
+                k += 1;
+            }
+        }
+        let (mut free, mut files) = (0, 0);
+        if let Ok(facts) = fs::read("/proc/meminfo") {
+            (free, files) = (field(line(&facts, b"MemFree:"), 1) / 1024, field(line(&facts, b"Cached:"), 1) / 1024);
         }
         let (mut own, mut system) = (0, 0);
         if let Ok(stat) = fs::read("/proc/self/stat") {
             let rest = after_name(&stat);
             (own, system) = (10 * field(rest, 12), 10 * field(rest, 13));
         }
-        Times { processors, switches, huge, own, system }
+        Times { processors, switches, counts, free, files, own, system }
     }
 
     /// What has come to them since `before`, in words. Linux may take back some of the time that a processor was idle.
@@ -57,21 +78,19 @@ impl Times {
             text.push_str(&format!(" {} {},", NAMES[k], self.processors[k].saturating_sub(before.processors[k])));
             k += 1;
         }
-        let [given, refused, waits] = self.huge;
-        let [given_before, refused_before, waits_before] = before.huge;
-        text.push_str(&format!(
-            " {} switches; huge pages: {} given, {} refused, {} waited for",
-            self.switches.saturating_sub(before.switches),
-            given.saturating_sub(given_before),
-            refused.saturating_sub(refused_before),
-            waits.saturating_sub(waits_before)
-        ));
+        text.push_str(&format!(" {} switches", self.switches.saturating_sub(before.switches)));
+        k = 0;
+        while k < COUNTS {
+            text.push_str(&format!(", {} {}", self.counts[k].saturating_sub(before.counts[k]), COUNTED[k].0));
+            k += 1;
+        }
+        text.push_str(&format!("; memory at first: {} MB free, {} MB with files", before.free, before.files));
         text
     }
 }
 
 /// What Linux says of the first processor: its name and its speed now, how many processors its chip shows and on how many
-/// cores, and how large its last cache is.
+/// cores, how large its last cache is, and whom it gives huge pages.
 pub fn processor() -> String {
     let Ok(facts) = fs::read("/proc/cpuinfo") else { return String::from("unknown") };
     let mut cache = 0;
@@ -79,13 +98,16 @@ pub fn processor() -> String {
         cache = field(&size, 0);
     }
     let name = std::str::from_utf8(line(&facts, b"model name\t: ")).unwrap_or("unknown");
+    // The one in brackets counts.
+    let huge = fs::read("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or(Vec::new());
     format!(
-        "{} at {} MHz, {} processors on {} cores, last cache {} KB",
+        "{} at {} MHz, {} processors on {} cores, last cache {} KB, huge pages: {}",
         name,
         field(line(&facts, b"cpu MHz\t\t: "), 0),
         field(line(&facts, b"siblings\t: "), 0),
         field(line(&facts, b"cpu cores\t: "), 0),
-        cache
+        cache,
+        std::str::from_utf8(line(&huge, b"")).unwrap_or("unknown")
     )
 }
 

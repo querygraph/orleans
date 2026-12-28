@@ -1126,9 +1126,9 @@ read ahead, they read past the system's cache, and records are checked meanwhile
 *What follows*, to be tried and timed: one light thread asks the system for each chunk well before its turn (`readahead`, 24 chunks ahead), so that the disk's queue is full whatever the others do, and says how far the
 file has come. The eight that decode and check read a chunk themselves once it is there, and no more threads work than there are processors. The measurements have to be made without a limit on the disk, or with one of 3 GB a second.
 
-*What the next run will tell*: for a file of 256 MB or more Orleans now writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
-program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, and how many huge pages were given and refused. It also
-names the processor, on how many cores its eight threads run, and how large the last cache is: we know none of these three of the Arena's machine for sure.
+*What it says of its machine*: for a file of 256 MB or more Orleans writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
+program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory
+was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28").
 
 ## 19. K2 for files of format 3.1 (2026-12-27)
 
