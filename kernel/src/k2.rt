@@ -103,7 +103,8 @@ pub struct K2 {
     /// function type where one is needed, 4 nothing to unfold where there should be, 5 a constant
     /// that isn't safe, 7 `eagerReduce`, 8 a type that isn't found to be the wanted one, 9 a
     /// constant that isn't before it, or a term that no file should have, 10 out of evaluations or
-    /// of variables, 11 a projection, 12 a theorem whose type isn't a proposition.
+    /// of variables, 11 a projection, 12 a theorem whose type isn't a proposition, 13 variables under
+    /// `eagerReduce` in a session that isn't its own.
     pub reason: u32,
     /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
     eager: bool,
@@ -123,6 +124,14 @@ pub struct K2 {
     pub sound: bool,
     /// Whether this is a declaration's second try, in which comparisons look for a `short_way`.
     second: bool,
+    /// Whether the session is one declaration's alone. What it finds by a short way, or of variables under `eagerReduce`,
+    /// isn't for others; and what others found of them without isn't for it.
+    alone: bool,
+    /// How many variables were made and kept pairs taken in the session.
+    met: u64,
+    /// Whether a closed value keeps what it comes to by rule K, and two types were compared for that with a variable or a kept
+    /// pair. Under `eagerReduce` Lean compares them again, and may have to compute a number.
+    by_rule_k: bool,
     /// The fuel of a try, and how much of it went into short ways that led nowhere.
     given: u64,
     in_vain: u64,
@@ -290,6 +299,9 @@ impl K2 {
             counts: [0; 7],
             sound: false,
             second: false,
+            alone: false,
+            met: 0,
+            by_rule_k: false,
             given: 0,
             in_vain: 0,
             base: 0,
@@ -342,9 +354,9 @@ impl K2 {
         }
         // Where one of the constants of a literal's data isn't declared yet, Lean doesn't see
         // through it, and a session that has made such data knows more. What the last declaration left in
-        // `grown` nobody has measured, and this one would take it for measured. And what a second try found
-        // equal by a short way, this one might only find by way of a number that is too large.
-        if self.heap.is_worn() || self.rules.len() > RULES || self.has_data && place < self.data_base || self.heap.grown.len() > 0 || self.second {
+        // `grown` nobody has measured, and this one would take it for measured. And what was found in a session
+        // that was one declaration's alone, this one might only find by way of a number that is too large.
+        if self.heap.is_worn() || self.rules.len() > RULES || self.has_data && place < self.data_base || self.heap.grown.len() > 0 || self.alone {
             self.new_session();
         }
         self.second = false;
@@ -353,6 +365,14 @@ impl K2 {
         if self.try_decl(s, env, d, place) {
             return true;
         }
+        // The second: some array of the session is full, and what others left there is no reason to go the short ways below.
+        if self.reason == 13 || self.reason == 10 && self.heap.left >= 0 {
+            self.new_session();
+            self.alone = true;
+            if self.try_decl(s, env, d, place) {
+                return true;
+            }
+        }
         // Whoever gives it a budget asks again, with all steps.
         if !self.has_spent_all() || budget != 0 {
             return false;
@@ -360,6 +380,7 @@ impl K2 {
         // Lean's order of unfolding may have been the long way. What the first try left would take the
         // room of the second.
         self.new_session();
+        self.alone = true;
         self.second = true;
         self.try_decl(s, env, d, place)
     }
@@ -372,6 +393,8 @@ impl K2 {
 
     /// Starts a new session.
     fn new_session(&mut self) {
+        self.alone = false;
+        self.by_rule_k = false;
         self.has_data = false;
         self.heap.reset();
         self.pairs.clear();
@@ -687,7 +710,7 @@ impl K2 {
             self.step(depth)?;
             let dom = self.heap.domain(s, env, v)?;
             let mark = self.heap.scope();
-            let x = self.heap.fresh(val.top(), dom)?;
+            let x = self.variable(val.top(), dom)?;
             let body = self.heap.body(s, env, v, x)?;
             let yes = self.is_proof(s, env, body, depth + 1)?;
             self.heap.leave(mark);
@@ -715,7 +738,7 @@ impl K2 {
             self.step(depth)?;
             let dom = self.heap.domain(s, env, ty)?;
             let mark = self.heap.scope();
-            let x = self.heap.fresh(val.top(), dom)?;
+            let x = self.variable(val.top(), dom)?;
             let body = self.heap.body(s, env, ty, x)?;
             let yes = self.is_prop(s, env, body, depth + 1)?;
             self.heap.leave(mark);
@@ -799,7 +822,7 @@ impl K2 {
             let sort = self.type_of(s, env, dom, depth + 1)?;
             let l = self.level_of(s, env, sort, depth)?;
             let mark = self.heap.scope();
-            let x = self.heap.fresh(val.top(), dom)?;
+            let x = self.variable(val.top(), dom)?;
             let body = self.result(s, env, v, x, depth)?;
             let sort = self.type_of(s, env, body, depth + 1)?;
             let m = self.level_of(s, env, sort, depth)?;
@@ -873,7 +896,7 @@ impl K2 {
             }
             levels.push(level);
             let x = if reads(s, t.b) {
-                let x = self.heap.fresh(top, part)?;
+                let x = self.variable(top, part)?;
                 top = larger(top, self.heap.look(x).top());
                 x
             } else {
@@ -1005,7 +1028,7 @@ impl K2 {
             let dom = self.heap.eval_as_is(s, env, &frame, t.a)?;
             self.check_type(s, env, dom, depth)?;
             let x = if reads(s, t.b) {
-                let x = self.heap.fresh(top, dom)?;
+                let x = self.variable(top, dom)?;
                 top = larger(top, self.heap.look(x).top());
                 x
             } else {
@@ -1089,13 +1112,27 @@ impl K2 {
             return self.check_against(s, env, x, wanted, depth + 1);
         }
         // `eagerReduce _ _`: while its type is compared, numbers are computed in terms with free
-        // variables too.
+        // variables too. So more of these is equal and reduces further than others find in this session, and
+        // Lean may compute a number on the way that they never met.
         let found = self.check(s, env, x, depth + 1)?;
+        if !self.alone && (self.by_rule_k || self.heap.look(found).top() != 0 || self.heap.look(wanted).top() != 0) {
+            return Err(self.fail(13));
+        }
         let before = self.eager;
         self.eager = true;
         let same = self.same(s, env, found, wanted, depth + 1);
         self.eager = before;
         if same? { Ok(()) } else { Err(self.fail(7)) }
+    }
+
+    /// `Heap::fresh`. Under `eagerReduce` nobody but a declaration with a session to itself has a variable: without any,
+    /// everything is as it is otherwise.
+    fn variable(&mut self, top: u32, ty: u32) -> Result<u32, Stop> {
+        if self.eager && !self.alone {
+            return Err(self.fail(13));
+        }
+        self.met += 1;
+        self.heap.fresh(top, ty)
     }
 
     fn is_eager(&self, s: &Store, x: u32) -> bool {
@@ -1139,8 +1176,9 @@ impl K2 {
     /// A function against a function type, down the binders of both. `false` says that the
     /// type isn't of a shape for this, and nothing was found.
     ///
-    /// A domain that is the wanted one as it stands is a type, since the wanted one is. Any
-    /// other is checked to be a type before it is compared, as Lean does with each.
+    /// Each domain is checked to be a type, as in Lean, also where it is the wanted one as it stands. That one is a
+    /// type, but what Lean has to compute to say so may be a number past its limit; and the function
+    /// is `OK` afterwards for whoever meets it without that type.
     ///
     /// The function keeps the wanted type only if that has no variables: another could name one that the function
     /// doesn't have, and whose scope ends before the function is met again.
@@ -1164,15 +1202,15 @@ impl K2 {
             let t = s.nodes[term as usize];
             let p = s.nodes[want as usize];
             let dom = self.heap.eval_as_is(s, env, &frame, t.a)?;
+            self.check_type(s, env, dom, depth)?;
             if !self.heap.are_one(t.a, &frame, p.a, &other) && !self.heap.is_in(s, env, &other, p.a, dom)? {
                 let wanted = self.heap.eval_in(s, env, &other, p.a)?;
-                self.check_type(s, env, dom, depth)?;
                 if !self.same(s, env, dom, wanted, depth + 1)? {
                     return Err(self.fail(8));
                 }
             }
             let x = if reads(s, t.b) || reads(s, p.b) {
-                let x = self.heap.fresh(top, dom)?;
+                let x = self.variable(top, dom)?;
                 top = larger(top, self.heap.look(x).top());
                 x
             } else {
@@ -1636,7 +1674,12 @@ impl K2 {
                     let keep = if rec.params < n { rec.params } else { n };
                     let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep })? };
                     let its = self.type_of(s, env, made, depth + 1)?;
-                    if self.same(s, env, app, its, depth + 1)? {
+                    let met = self.met;
+                    let same = self.same(s, env, app, its, depth + 1);
+                    if self.met != met && !self.eager && w.top() == 0 {
+                        self.by_rule_k = true;
+                    }
+                    if same? {
                         rule = 0;
                     }
                 }
@@ -1976,6 +2019,7 @@ impl K2 {
     fn same_pair(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
         let found = self.pairs.get(key(a, b), self.fuel);
         if self.counts_here(found) {
+            self.met += 1;
             return Ok(found != NOT_EQUAL);
         }
         self.counts[SAME] += 1;
@@ -1988,11 +2032,11 @@ impl K2 {
         Ok(r)
     }
 
-    /// Whether what was found of a pair answers for it now. While `eagerReduce` is compared more is computed, so
-    /// what was found equal then counts only then, and what wasn't found equal otherwise may be so then.
+    /// Whether what was found of a pair answers for it now. While `eagerReduce` is compared more is computed: what was found
+    /// then counts only then, and what was found otherwise only otherwise, since Lean may compute a number then that is too large.
     #[inline(always)]
     fn counts_here(&self, found: u32) -> bool {
-        found == EQUAL || found != 0 && (found == EQUAL_EAGERLY) == self.eager
+        found != 0 && (found == EQUAL_EAGERLY) == self.eager
     }
 
     /// Where the kinds of two values settle it: 1 equal, 2 not, 0 not settled.
@@ -2054,7 +2098,7 @@ impl K2 {
             if !self.same(s, env, dx, dy, depth + 1)? {
                 return Ok(false);
             }
-            let v = self.heap.fresh(top, dx)?;
+            let v = self.variable(top, dx)?;
             let bx = self.result(s, env, x, v, depth)?;
             let by = self.result(s, env, y, v, depth)?;
             return self.same(s, env, bx, by, depth + 1);
@@ -2080,7 +2124,7 @@ impl K2 {
                         return Ok(false);
                     }
                 }
-                v = self.heap.fresh(top, dx)?;
+                v = self.variable(top, dx)?;
                 top = larger(top, self.heap.look(v).top());
             } else if !self.same_in(s, env, nx.a, &fx, ny.a, &fy, depth)? {
                 self.heap.close(fx);
@@ -2292,6 +2336,7 @@ impl K2 {
                 y = ny;
                 let found = self.pairs.get(key(x, y), self.fuel);
                 if self.counts_here(found) {
+                    self.met += 1;
                     return Ok(found != NOT_EQUAL);
                 }
                 let shape = self.same_shape(s, env, x, y, depth)?;
@@ -2420,7 +2465,7 @@ impl K2 {
             return Ok(false);
         }
         let mark = self.heap.scope();
-        let v = self.heap.fresh(larger(self.heap.look(f).top(), self.heap.look(other).top()), dom)?;
+        let v = self.variable(larger(self.heap.look(f).top(), self.heap.look(other).top()), dom)?;
         let bf = self.heap.body(s, env, f, v)?;
         let bo = self.heap.apply_one(other, v)?;
         let r = self.same(s, env, bf, bo, depth + 1)?;
@@ -2523,7 +2568,7 @@ impl K2 {
         if wv.tag() == T_PI || wv.tag() == T_TLAM {
             let dom = self.heap.domain(s, env, w)?;
             let mark = self.heap.scope();
-            let x = self.heap.fresh(wv.top(), dom)?;
+            let x = self.variable(wv.top(), dom)?;
             let body = self.result(s, env, w, x, depth)?;
             let r = self.unit_like(s, env, body, depth + 1)?;
             self.heap.leave(mark);
@@ -2556,7 +2601,7 @@ impl K2 {
                 self.heap.leave(mark);
                 return Ok(false);
             }
-            let x = self.heap.fresh(field.top(), dom)?;
+            let x = self.variable(field.top(), dom)?;
             its = self.result(s, env, w, x, depth)?;
         }
         self.heap.leave(mark);
@@ -2611,7 +2656,7 @@ mod tests {
         let s = three();
         let Ok(levels) = Levels::new(&s) else { panic!() };
         let mut k2 = K2::new(&s, levels, known(&s));
-        for (found, eagerly, otherwise) in [(0, false, false), (EQUAL, true, true), (NOT_EQUAL, false, true), (EQUAL_EAGERLY, true, false)] {
+        for (found, eagerly, otherwise) in [(0, false, false), (EQUAL, false, true), (NOT_EQUAL, false, true), (EQUAL_EAGERLY, true, false)] {
             k2.eager = true;
             assert!(k2.counts_here(found) == eagerly);
             k2.eager = false;
