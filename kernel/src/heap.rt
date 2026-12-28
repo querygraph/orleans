@@ -84,6 +84,9 @@ const TOP_SHIFT: u32 = 20;
 /// And between: how many of the open scopes are of this type.
 const SCOPES_SHIFT: u32 = 8;
 const SCOPES: u32 = 0xfff;
+/// The variables that K2 names itself have numbers below this. Those from here on are for `k2::cases`, which
+/// takes them for something that they mustn't be anywhere else.
+pub const OWN: u32 = 3500;
 const NAMING: u32 = 2;
 
 /// What a constant may do at the head of an application.
@@ -1119,7 +1122,7 @@ impl Heap {
         let count = (its >> SCOPES_SHIFT) & SCOPES;
         let own = its >> TOP_SHIFT;
         let number = if NAMING == 0 || NAMING == 2 && top < count { top } else { count };
-        if number >= SCOPES - 1 || count >= SCOPES - 1 {
+        if number >= OWN || count >= SCOPES - 1 {
             return Err(Stop::Later);
         }
         self.vals[ty as usize].bits = its + (1 << SCOPES_SHIFT);
@@ -1847,6 +1850,20 @@ impl Heap {
             }
         }
         true
+    }
+
+    /// The closure of a term with these values in the places of those that it holds.
+    pub fn closure_of(&mut self, tag: u32, term: u32, sub: u32, held: &[u32]) -> Result<u32, Stop> {
+        let from = self.sp;
+        if from + held.len() > STACK {
+            return Err(Stop::Later);
+        }
+        let mut k = 0;
+        while k < held.len() {
+            self.args[from + k] = held[k];
+            k += 1;
+        }
+        Ok(self.make_run(tag, term, sub, from, held.len(), true))
     }
 
     /// The values that a closure holds.
