@@ -223,8 +223,6 @@ tests/loader/win_pi_undef_name.ndjson	decline	reject
 tests/parallel/hang-decl-after-failure.ndjson	decline	reject
 tests/prelude/nat_no_literal_31.ndjson	reject	accept
 tests/prelude/nat_no_literal_32.ndjson	reject	accept
-tests/prelude/optparam_not_id_31.ndjson	decline	reject
-tests/prelude/optparam_not_id_32.ndjson	decline	reject
 tests/prelude/own_add_31.ndjson	reject	accept
 tests/prelude/own_add_32.ndjson	reject	accept
 tests/prelude/str_opaque_31.ndjson	reject	accept
