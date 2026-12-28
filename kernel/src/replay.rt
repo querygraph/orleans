@@ -1433,13 +1433,11 @@ pub struct Answer {
     pub disputed: usize,
 }
 
-/// What one thread found: the first record, by its place, that isn't accepted, and the first
-/// block that was taken as the file gives it.
+/// What one thread found: the first record, by its place, that isn't accepted.
 #[derive(Clone, Copy, Drop)]
 struct Found {
     place: usize,
     outcome: Outcome,
-    given: usize,
     /// How many records this thread checked.
     checked: usize,
     disputed: usize,
@@ -1506,10 +1504,10 @@ struct Pass<'a> {
 /// for later go to `later`.
 fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usize, run: &Run, later: &mut Vec<u32>) -> Found {
     let (slow, only) = (run.slow, run.only);
-    let mut found = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0, disputed: 0 };
+    let mut found = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, disputed: 0 };
     let mut checker = match Checker::new(store, plan.known) {
         Ok(checker) => checker,
-        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), given: NONE, checked: 0, disputed: 0 },
+        Err(stop) => return Found { place: 0, outcome: Outcome::Declined(0, stop), checked: 0, disputed: 0 },
     };
     checker.has_stack(STACK);
     checker.trace = run.trace;
@@ -1557,7 +1555,7 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
             let (from, to) = unit(store, d);
             checker.check_block(store, &plan.env, from, to)
         };
-        if checked != Ok(()) && checker.is_left() {
+        if checker.is_left() {
             if pass.k2_alone {
                 if plan.env.is_moot(place as u32) {
                     // K0 stops for that too, with an inductive type.
@@ -1570,16 +1568,6 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
         }
         let outcome = match checked {
             Ok(()) => Outcome::Accepted,
-            Err(Stop::Given) => {
-                // A block that `inductive` doesn't check yet is as the file has it.
-                if place < found.given {
-                    found.given = place;
-                }
-                if slow {
-                    eprintln!("given: {}", name_text(store, store.decls[d].name));
-                }
-                Outcome::Accepted
-            }
             Err(Stop::Reject(why)) => Outcome::Rejected(d, why),
             Err(stop) => Outcome::Declined(d, stop),
         };
@@ -1590,7 +1578,8 @@ fn work(store: &Store, plan: &Plan, pass: Pass, shares: &Arc<Shares>, part: usiz
             }
         }
         if outcome != Outcome::Accepted {
-            // What comes after the first failure of the replay is never looked at by Lean.
+            // What comes after the first failure of the replay is never looked at by Lean. What comes after a record that
+            // can't be decided says nothing either, and need not end.
             if place < found.place {
                 found.place = place;
                 found.outcome = outcome;
@@ -1707,16 +1696,12 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
         let pass = Pass { heavy: &later, light: &plan.light, total: later.len(), patience: u64::MAX, k2_alone: false };
         go_over(store, plan, pass, run, threads, &mut all);
     }
-    let mut first = Found { place: NONE, outcome: Outcome::Accepted, given: NONE, checked: 0, disputed: 0 };
+    let mut first = Found { place: NONE, outcome: Outcome::Accepted, checked: 0, disputed: 0 };
     let (mut checked, mut disputed) = (0, 0);
-    let mut given = NONE;
     let mut k = 0;
     while k < all.len() {
         if all[k].place < first.place {
             first = all[k];
-        }
-        if all[k].given < given {
-            given = all[k].given;
         }
         checked += all[k].checked;
         disputed += all[k].disputed;
@@ -1724,13 +1709,10 @@ fn check_all(store: &Store, plan: &Plan, run: &Run, threads: usize) -> (Answer, 
     }
     let outcome = if first.place != NONE {
         match first.outcome {
-            // With an unchecked block before it, a rejection isn't Lean's yet either; nor is one
-            // in a file that names a constant which only Lean's kernel has.
-            Outcome::Rejected(d, why) if given < first.place || plan.phantom => Outcome::Declined(d, Stop::Reject(why)),
+            // In a file that names a constant which only Lean's kernel has, a rejection isn't Lean's yet.
+            Outcome::Rejected(d, why) if plan.phantom => Outcome::Declined(d, Stop::Reject(why)),
             outcome => outcome,
         }
-    } else if given != NONE {
-        Outcome::Declined(plan.units[given] as usize, Stop::Given)
     } else if plan.orphan != NONE {
         Outcome::Rejected(plan.orphan, reject::CTOR_MISMATCH)
     } else {

@@ -412,8 +412,8 @@ fn main() {
                     let what = match stop {
                         Stop::TooMany => "too many terms",
                         Stop::TooDeep => "too deep",
-                        Stop::Given => "every plain declaration passes; inductive types were taken as given, from here",
-                        Stop::Reject(_) => "a rejection after inductive types that were taken as given",
+                        Stop::Given => "an inductive type that isn't checked here",
+                        Stop::Reject(_) => "a rejection in a file that names what only Lean's kernel makes",
                         _ => "needs a part of the kernel that isn't built",
                     };
                     if let Stop::Reject(why) = stop {

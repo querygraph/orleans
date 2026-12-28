@@ -10,16 +10,18 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 30] = [
+const CASES: [(&str, &str); 32] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_slow_last", include_str!("cases/good_slow_last.ndjson")),
     ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
     ("bad_classes_too_large", include_str!("cases/bad_classes_too_large.ndjson")),
+    ("bad_endless_behind_quick", include_str!("cases/bad_endless_behind_quick.ndjson")),
     ("bad_endless_behind_slow", include_str!("cases/bad_endless_behind_slow.ndjson")),
     ("bad_field_too_large", include_str!("cases/bad_field_too_large.ndjson")),
     ("bad_grows", include_str!("cases/bad_grows.ndjson")),
@@ -137,6 +139,21 @@ fn the_full_plan_forgets_what_the_short_one_accepted() {
         let (early, answer) = verdict_after_early("orleans-lifted.ndjson", text, 300, 2);
         assert!(has(&early, "lifted"), "K2 hasn't accepted it early");
         assert!(answer == Some(says), "after an early start");
+    }
+}
+
+/// The patience may end at any step: on the way to a number, or with the last step before a record is found wrong. Neither
+/// file needs more than 1,600.
+#[test]
+fn patience_may_end_at_any_step() {
+    for (name, text) in CASES {
+        if name == "good_slow_last" || name == "bad_endless_behind_quick" {
+            for patience in 1..1700 {
+                let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
+                let answer = verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience);
+                assert!(answer == Some(name.starts_with("good_")), "{}, {} steps", name, patience);
+            }
+        }
     }
 }
 

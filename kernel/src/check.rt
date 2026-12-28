@@ -734,12 +734,15 @@ pub struct Checker {
     /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
-    /// How many steps K0 took for this declaration of those that `spend` counts, and how many it
-    /// may while other records wait for a thread.
+    /// How many steps K0 took for this declaration of those that `spend` counts.
     pub spent: u64,
-    patience: u64,
-    /// Where it stops now: at the end of its patience, or before, inside `reduce_nat_soon`.
+    /// After how many it stops: at the end of its patience, which it has for the sake of other records that wait for a
+    /// thread; or where `reduce_nat_soon` ends, wherever the patience does.
     most: u64,
+    /// Whether it is within `reduce_nat_soon`.
+    soon: bool,
+    /// Whether it stopped at the end of its patience. That says nothing of the declaration.
+    left: bool,
     /// What the threads have still to begin, if K0 may go on when that is nothing.
     shares: Option<Arc<Shares>>,
     /// Whether what K2 spends its budget on is left for later, and K0 not asked about it.
@@ -841,8 +844,9 @@ impl Checker {
             nat_max: NAT_MAX_SIZE,
             missing: false,
             spent: 0,
-            patience: u64::MAX,
             most: u64::MAX,
+            soon: false,
+            left: false,
             shares: None,
             k2_alone: false,
         })
@@ -2198,16 +2202,23 @@ impl Checker {
         Ok(())
     }
 
-    /// Whether K0 goes on at the end of its patience (`Shares::goes_on`).
+    /// Whether K0 goes on after its last step: never within `reduce_nat_soon`, and at the end of its patience if no
+    /// record waits (`Shares::goes_on`). Otherwise it leaves this one for later.
     #[inline(never)]
     fn goes_on(&mut self) -> bool {
-        let Some(shares) = &self.shares else { return false };
-        if self.most < self.patience || !shares.goes_on() {
+        if self.soon {
             return false;
         }
-        self.patience = u64::MAX;
-        self.most = u64::MAX;
-        true
+        let goes_on = match &self.shares {
+            Some(shares) => shares.goes_on(),
+            None => false,
+        };
+        if goes_on {
+            self.most = u64::MAX;
+        } else {
+            self.left = true;
+        }
+        goes_on
     }
 
     /// Begins with the record of this place, for which K0 has so much patience.
@@ -2215,13 +2226,15 @@ impl Checker {
         self.limit = place;
         self.missing = false;
         self.spent = 0;
-        self.patience = patience;
         self.most = patience;
+        self.soon = false;
+        self.left = false;
     }
 
-    /// Whether the record that failed was left at the end of K0's patience: that says nothing of it.
+    /// Whether the record was left at the end of K0's patience. Any other answer is the one that K0 gives with patience
+    /// without end: up to there it takes the same steps.
     pub fn is_left(&self) -> bool {
-        self.spent >= self.patience
+        self.left
     }
 
     /// K0's patience is for the sake of these records.
@@ -2322,18 +2335,20 @@ impl Checker {
     }
 
     /// `reduce_nat` within `NAT_SOON` steps, or nothing. If they end on the way to a number that may be too large for
-    /// Lean, it goes on as Lean does. K0's patience doesn't shorten them: it may go on after that.
+    /// Lean, it goes on as Lean does. K0's patience changes nothing here, or the answer would depend on it: it may end
+    /// meanwhile, and that shows at the next step.
     fn reduce_nat_soon(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
-        if self.most < self.patience {
+        if self.soon {
             // Inside another of these, whose steps are for this one too.
             return self.reduce_nat(s, env, e);
         }
-        let soon = self.spent + NAT_SOON;
         let (most, depth, nat_wait, eager) = (self.most, self.depth, self.nat_wait, self.eager);
-        self.most = soon;
+        self.soon = true;
+        self.most = self.spent + NAT_SOON;
         self.unmeasured = false;
         let r = self.reduce_nat(s, env, e);
-        let ran_out = self.spent >= soon;
+        let ran_out = self.spent >= self.most;
+        self.soon = false;
         self.most = most;
         match r {
             Err(Stop::Later) if ran_out && !env.is_moot(self.limit) => {
@@ -3521,7 +3536,7 @@ impl Checker {
         }
         if !yes && self.k2_alone && self.k2.has_spent_all() {
             self.tally.give_up(self.k2.reason, took, 0);
-            self.spent = self.patience;
+            self.left = true;
             return Err(Stop::Later);
         }
         let start = self.tally.start();

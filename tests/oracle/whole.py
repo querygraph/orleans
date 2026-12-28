@@ -19,13 +19,15 @@ HUGE = 1 << 40
 
 
 class Case(proofs.Case):
-    """`A : Type` with `a` and `b`, `P : A → Prop` with `p : P a`, and what a case adds."""
+    """`A : Type` with `a` and `b`, `P : A → Prop` with `p : P a`, and what a case adds; or that alone, if it is `bare`."""
 
-    def __init__(self):
+    def __init__(self, bare=False):
         make.File.__init__(self)
         self.known = {}
         self.one = self.level(succ=0)
         self.prop, self.type = self.sort(0), self.sort(self.one)
+        if bare:
+            return
         self.axiom("A", self.type)
         self.A = self.const("A")
         self.axiom("a", self.A), self.axiom("b", self.A)
@@ -92,12 +94,12 @@ class Case(proofs.Case):
         self.axiom("n", at(x))
         self.theorem("asked", at(y), self.const("n"))
 
-    def slow_number(self, parts):
-        """`slow` is a sum of so many numbers, each found in 40,000 steps: 0, 1, 2 …"""
+    def slow_number(self, parts, steps=40000):
+        """`slow` is a sum of so many numbers, each found in so many steps: 0, 1, 2 …"""
         nat = self.const("Nat")
         lit = lambda n: self.expr(natVal=str(n))
         rec = self.const("Nat.rec", [self.one])
-        number = lambda n: self.of(rec, self.fun(nat, nat), lit(n), self.fun(nat, nat, self.var(0)), lit(40000))
+        number = lambda n: self.of(rec, self.fun(nat, nat), lit(n), self.fun(nat, nat, self.var(0)), lit(steps))
         slow = number(0)
         for n in range(1, parts):
             slow = self.of("Nat.add", number(n), slow)
@@ -134,10 +136,16 @@ class Case(proofs.Case):
 
 
 CASES = {}
+BARE = set()
 
 
 def case(f):
     CASES[f.__name__] = f
+
+
+def bare(f):
+    BARE.add(f.__name__)
+    return f
 
 
 @case
@@ -283,12 +291,39 @@ def bad_slower_power(f):
 
 
 @case
+@bare
+def good_slow_last(f):
+    # The last record that is looked at, the smallest one, needs more steps for a number than K0 takes before it looks
+    # for another way. K0's patience may end meanwhile, and nothing waits behind it.
+    f.nat()
+    nat = f.const("Nat")
+    f.definition("k", f.pi(nat, nat), f.fun(nat, f.number(0)), hints=REGULAR)
+    f.slow_number(1, 700)
+    at = lambda n: f.of("N", f.of("k", f.of("Nat.add", f.const("slow"), f.number(n))))
+    f.definition("Q", f.prop, at(6), hints=REGULAR)
+    f.axiom("n", at(5))
+    f.theorem("asked", f.const("Q"), f.const("n"))
+
+
+@case
 def bad_endless_behind_slow(f):
     # `cast X Y` is wrong, and is found so when 280,000 steps have said which of the two a type is. Who takes it for right meanwhile has
     # a `Type` that holds its own functions, one of them applied to itself, and never finds out whether `c` is a type.
     # So who puts off the first has to put off the second as well. `asked` is small, and so it's the last that is looked at.
     f.nat()
     f.slow_number(7)
+    endless(f)
+
+
+@case
+def bad_endless_behind_quick(f):
+    # The same, and the first is found wrong after 300 steps: few enough to try every end of K0's patience.
+    f.nat()
+    f.slow_number(2, 150)
+    endless(f)
+
+
+def endless(f):
     nat, x = f.const("Nat"), f.var
     two = f.level(succ=f.one)
     large = f.sort(two)
@@ -399,7 +434,7 @@ def bad_field_too_large(f):
 def main(out):
     os.makedirs(out, exist_ok=True)
     for name in CASES:
-        f = Case()
+        f = Case(name in BARE)
         CASES[name](f)
         with open(os.path.join(out, name + ".ndjson"), "w") as file:
             file.write("\n".join(f.lines) + "\n")
