@@ -5,8 +5,9 @@
 # The tests are those `tools/arena.sh build` made in the bench container. Take the bench turn first.
 # Only a case already marked unknown may be declined. A timeout always fails.
 # A test that takes 5 s or more is named, whatever its answer: the Arena kills some after 30.
+# NICE=10 leaves the processors to others first.
 #
-#   [THREADS=4] tools/arena-expected.sh [BINARY-IN-CONTAINER]
+#   [THREADS=4] [NICE=0] tools/arena-expected.sh [BINARY-IN-CONTAINER]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 bin=${1:-/work/bin/orleans}
@@ -18,7 +19,7 @@ awk -F '\t' '
   END { if (!NR || bad) exit 1 }
 ' "$table"
 docker cp "$table" orleans-bench:/tmp/arena-expected.tsv
-docker exec -i orleans-bench bash -s "$bin" "${THREADS:-4}" <<'INNER'
+docker exec -i orleans-bench nice -n "${NICE:-0}" bash -s "$bin" "${THREADS:-4}" <<'INNER'
 bin=$1; threads=$2; bad=0; n=0; none=0; slow=0
 while IFS=$'\t' read -r name want || [ -n "$name" ]; do
   f=/work/arena/tests/$name.ndjson

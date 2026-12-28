@@ -8,6 +8,7 @@
 # code of `leanchecker --from-export` of Lean 4.37.0 and of 4.38.0-rc2 (0 accepts, 1 rejects).
 # Neither Lean reads a file's first line, so each is asked about every file. A case that Orleans
 # declines (exit code 2) fails the check too, unless tests/review2/declines.tsv lists it.
+# NICE=10 leaves the processors to others first.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 box=${ORLEANS_BENCH:-orleans-bench}
@@ -44,7 +45,7 @@ record)
 check)
     answers=$(mktemp)
     trap 'rm -f "$answers"' EXIT
-    docker exec "$box" sh -c "
+    docker exec "$box" nice -n "${NICE:-0}" sh -c "
         cd $dir
         echo \"# \$(sha256sum $bin | cut -c1-16) $bin\"
         for f in *.ndjson; do
