@@ -753,6 +753,59 @@ def bad_by_rule_k(f):
     f.theorem("two", f.Pb, two)
 
 
+def by_a_comparison(f, value, type):
+    """`value : type` by `Eq.rec` at `q x : 2 ^ c x = 2 ^ d x`, for the variable `x` of the binder next to it."""
+    f.nat()
+    equality(f)
+    eagerly(f)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    f.definition("c", pi(nat, nat), fun(nat, f.number(HUGE)), hints=REGULAR)
+    f.definition("d", pi(nat, nat), fun(nat, of("Nat.add", f.number(HUGE - 1), f.number(1))), hints=REGULAR)
+    eq = lambda *sides: of(f.const("Eq", [f.one]), nat, *sides)
+    power = lambda g, k: f.huge(of(g, x(k)))
+    f.axiom("q", pi(nat, eq(power("c", 0), power("d", 0))))
+    two = f.level(succ=f.one)
+    return of(f.const("Eq.rec", [two, f.one]), nat, power("c", 0), fun(nat, eq(power("c", 1), x(0)), type), value, power("d", 0), of("q", x(0)))
+
+
+def use_eagerly(f, first, second):
+    """`two` makes a proof of `S second` from one of `S first`, under `eagerReduce`."""
+    f.axiom("use", f.pi(f.of("S", second), f.Pb))
+    f.theorem("two", f.Pb, f.of("use", f.eagerly(f.of("S", first), f.const("s"))))
+
+
+@left
+def bad_by_rule_k_a_sort(f):
+    # The same with what `P` itself is: `one` has it for a hypothesis, and K2 keeps its sort. `two` is about two proofs of it that nobody has met.
+    kind = by_a_comparison(f, f.prop, f.type)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    f.axiom("T", pi(nat, kind))
+    p = pi(nat, of("T", x(0)))
+    f.axiom("S", pi(p, f.prop))
+    f.axiom("g", p), f.axiom("h", p)
+    f.axiom("s", of("S", f.const("g"))), f.axiom("pb", f.Pb)
+    heavier(f, "one", pi(p, f.Pb), fun(p, f.const("pb")))
+    use_eagerly(f, f.const("g"), f.const("h"))
+
+
+@left
+def bad_by_rule_k_one_value(f):
+    # The same with `K x`, which is `One` by the powers: a type with one value. So `(x : Nat) → K x` has one value too, and K2 keeps that.
+    u, one = f.name("u"), f.const("One")
+    su, x, of, pi, fun = f.sort(f.level(param=u)), f.var, f.of, f.pi, f.fun
+    motive, minor = pi(one, su), of(x(0), f.const("One.mk"))
+    f.block("One", [("mk", one, 0)], eta=True, recs=[{
+        "all": [f.name("One")], "isUnsafe": False, "k": False, "levelParams": [u], "name": f.name("One.rec"), "numIndices": 0, "numMinors": 1,
+        "numMotives": 1, "numParams": 0, "rules": [{"ctor": f.name("One.mk"), "nfields": 0, "rhs": fun(motive, minor, x(0))}],
+        "type": pi(motive, minor, one, of(x(2), x(0)))}])
+    t = pi(f.const("Nat"), by_a_comparison(f, one, f.type))
+    f.axiom("S", pi(t, f.prop))
+    f.axiom("g", t), f.axiom("h", t)
+    f.axiom("s", of("S", f.const("g")))
+    heavier(f, "one", of("S", f.const("h")), f.const("s"))
+    use_eagerly(f, f.const("g"), f.const("h"))
+
+
 @left
 def bad_by_let_eagerly(f):
     # The argument of `use` is a variable, whose value begins with `eagerReduce`. Lean looks at the argument as it is written, and compares without.
