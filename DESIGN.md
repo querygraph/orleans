@@ -833,7 +833,7 @@ declaration, and K2's last for a session. For the same reason a second try (17.7
 reduces further than others find, and Lean may meet a number on the way that they never met. Nor does anything count under it that was found equal without it, so whoever compares two function types under it comes to the variables
 again. What a closed value keeps doesn't say that there was a variable, and the one rule that compares anything for it is K. So `K2::by_rule_k` remembers that a closed value was reduced by this rule after a comparison with a variable or by a kept
 pair, and from then on a declaration with `eagerReduce` leaves the session. None of the 6,288 declarations of Mathlib that use it has a variable there, and 12 come after such a comparison. (A session for each of them would cost 13 G instructions.)
-That leaves one way: where the rule was used under a binder, to find a closed value's type, whether it is a proof, or whether a type has one value only, nothing remembers it (`left/bad_by_rule_k` for the first, 17.8). To remember every comparison with a variable closes it, but then 508 declarations of Mathlib need
+That leaves one way: where the rule was used under a binder, to find whether a closed value is a proof, what its type is, or whether a type has one value only, nothing remembers it (`left/bad_by_rule_k*`, 17.8). To remember every comparison with a variable closes it, but then 508 declarations of Mathlib need
 a session to themselves, and that takes 2.5 G instructions more, 1.5%. Two cheaper forms of it weren't: to let others follow in the new session where nothing speaks against it (0.1 G less), and a second K2 for these declarations, so that the first
 keeps its session (0.4 G more, since the mark stays there too, and more declarations have to go aside). What is wanted is a mark at the value, an open one's too, which whoever reads it hands on.
 
@@ -943,7 +943,7 @@ The repair left smaller ways for one declaration to help another. The next revie
 (`bad_after_second_try`). The one after that found three more, all of them older. A function whose domain was the wanted one as a value was `OK` without a look at that domain, also for whoever met it later without that type (`bad_domain`).
 What was found equal without `eagerReduce` counted under it (`bad_eager_pair`, `bad_eager_closed_pair`). And what `core` keeps didn't say whether it was found under it (`bad_eager_reduct`, `bad_eager_hidden`), nor what a closed value keeps of a comparison for rule K (`bad_eager_closed_reduct`).
 All of these are closed. One way is still known by which one declaration helps another past a number, because closing it costs 1.5% on Mathlib (17.4): what rule K found under a binder of a closed value, met again by a declaration
-that uses `eagerReduce`: its type (`left/bad_by_rule_k`), whether it is a proof, or whether a type has one value only.
+that uses `eagerReduce`: whether it is a proof (`left/bad_by_rule_k`), its type (`left/bad_by_rule_k_a_sort`), or whether a type has one value only (`left/bad_by_rule_k_one_value`).
 
 *False statements* could get through in five ways until 28 December. In each, something was counted in fewer bits than there could be of it, and one thing was taken for another. The same reader found four of them by reading the code, and I found the
 last when I went through every conversion to fewer bits. The first takes a small file, and the others more memory than the Arena's machine has.
@@ -971,13 +971,13 @@ For the same reason nobody goes down the binders of a recursor, or makes a term 
 make K0 read past its arrays and crash (`bad_short_recursor`).
 
 For a file with one of the forms that are left the answer could differ from run to run where a comparison takes about as many steps as it is given: 500,000 for a declaration, and within that 256 for the arguments of an abbreviation if a function is
-among them, for what two functions of one term hold, and for a closed operation that is no power, product or shift. How many it takes depends on what the session holds. With `left/bad_by_rule_k` it depends on whether one thread checks both declarations in one session. K0 alone refuses the first four of the list, and the five by a third type.
+among them, for what two functions of one term hold, and for a closed operation that is no power, product or shift. How many it takes depends on what the session holds. With `left/bad_by_rule_k*` it depends on whether one thread checks both declarations in one session. K0 alone refuses the first four of the list, and the five by a third type.
 
 ### 17.9 Sessions and the order of work
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
-the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but it would find the same again, if it takes no more steps than it is given (17.8). Whatever wouldn't hold for that has a session to itself, but for `left/bad_by_rule_k` (17.4). Anything that isn't accepted there is checked again in Lean's order of replay,
+the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but it would find the same again, if it takes no more steps than it is given (17.8). Whatever wouldn't hold for that has a session to itself, but for `left/bad_by_rule_k*` (17.4). Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for
