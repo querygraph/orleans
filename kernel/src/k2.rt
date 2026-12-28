@@ -27,7 +27,7 @@
 use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
-use crate::kept::{Equals, Fields, Pairs};
+use crate::kept::{Fields, Pairs};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
 use orleans_nat as nat;
@@ -114,7 +114,6 @@ pub struct K2 {
     /// While the type of an argument `eagerReduce _ _` is compared: Lean's `m_eager_reduce`.
     eager: bool,
     pairs: Pairs,
-    equals: Equals,
     fields: Fields,
     /// Each value's weak-head normal form, or 0.
     full: Vec<u32>,
@@ -284,7 +283,6 @@ impl K2 {
             reason: 0,
             eager: false,
             pairs: Pairs::new(),
-            equals: Equals::new(),
             fields: Fields::new(),
             full: Vec::new(),
             recs: Vec::new(),
@@ -378,7 +376,6 @@ impl K2 {
         self.has_data = false;
         self.heap.reset();
         self.pairs.clear();
-        self.equals.clear();
         self.fields.clear();
         self.full.truncate(0);
         self.recs.truncate(0);
@@ -764,11 +761,13 @@ impl K2 {
         }
     }
 
-    /// The type of a value, without checks.
+    /// The type of a value, without checks. A function may keep one that it was found to have
+    /// (`check_down`), which serves only to recognize that type again: two types equal to a third needn't be equal for
+    /// Lean if a number is too large, so here its own is made.
     #[inline(always)]
     fn type_of(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
-        let ty = self.heap.vals[v as usize].ty;
-        if ty != 0 { Ok(ty) } else { self.new_type(s, env, v, depth) }
+        let val = &self.heap.vals[v as usize];
+        if val.ty != 0 && val.tag() != T_LAM { Ok(val.ty) } else { self.new_type(s, env, v, depth) }
     }
 
     fn new_type(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
@@ -780,7 +779,7 @@ impl K2 {
             let f = self.type_of(s, env, val.a, depth + 1)?;
             self.type_at(s, env, f, Run { at: val.b, n: val.c }, depth)?
         } else if tag == T_LAM {
-            self.heap.type_of_function(v)
+            return Ok(self.heap.type_of_function(v));
         } else if tag == T_CONST {
             self.heap.eval_for(s, env, val, s.decls[val.a as usize].ty)?
         } else if tag == T_PROJ {
@@ -950,7 +949,7 @@ impl K2 {
     #[inline(always)]
     fn check(&mut self, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
         let val = &self.heap.vals[v as usize];
-        if val.bits & OK != 0 && val.ty != 0 {
+        if val.bits & OK != 0 && val.ty != 0 && val.tag() != T_LAM {
             return Ok(val.ty);
         }
         self.check_new(s, env, v, depth)
@@ -1972,15 +1971,9 @@ impl K2 {
         if found == 1 || found == 2 && !self.eager {
             return Ok(found == 1);
         }
-        if self.equals.are_one(a, b) {
-            return Ok(true);
-        }
         self.counts[SAME] += 1;
         self.step(depth)?;
         let r = self.same_new(s, env, a, b, depth)?;
-        if r {
-            self.equals.join(a, b);
-        }
         if r || !self.eager {
             self.pairs.put(pair, if r { 1 } else { 2 }, self.fuel);
         }
@@ -2285,9 +2278,6 @@ impl K2 {
                 let found = self.pairs.get(pair, self.fuel);
                 if found == 1 || found == 2 && !self.eager {
                     return Ok(found == 1);
-                }
-                if self.equals.are_one(x, y) {
-                    return Ok(true);
                 }
                 let shape = self.same_shape(s, env, x, y, depth)?;
                 if shape != 0 {

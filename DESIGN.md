@@ -823,6 +823,11 @@ is equal, a value may stand for an equal one anywhere, and Lean, which in the en
 finds what K2 finds by a shorter way, unless it meets one of its limits (17.8). This is about files whose `Nat.add`, `String` and the like are Lean's own, as `--lean=format` makes
 sure: with others, a literal's arithmetic and the definition's own steps could give two answers.
 
+*K2 doesn't use a third value itself any more.* Up to `a22effb` it joined values that it found equal into classes, and took the wanted type that a function had been checked against for the function's own. By the
+claim both are right but for numbers past Lean's limit, and there they accepted true equations that Lean refuses, depending on what the session had seen (17.8). Now it remembers pairs only, and a function's kept
+type only to recognize that very type again. In turn with the build before, seven runs of Mathlib from memory each, it took 64.5 s of processor time against 69.0 (the best four of each). The host was busy with other
+things, so that says only that it costs nothing that shows.
+
 The third value may have a variable of a scope that has ended. Take the whole chain in one scope with all the variables of its values: an equation stays one when there are more variables.
 There the two ends are equal, and if neither has the variable, comparing them as Lean does never needs it, for no step brings in a variable from outside a value's support. The last step is claim 5
 again, and not a matter of course: if Lean had eta for an empty type, a variable of that type would make any two terms equal.
@@ -831,10 +836,9 @@ What K2 does by this claim, and what it would have to give up without it:
 
 | Shortcut | Without the claim |
 | --- | --- |
-| classes of values found equal (`Equals`) | plain pairs |
 | the arguments of two applications of an abbreviation are compared before it is unfolded, if either has variables | only for a definition of a regular height, as Lean does |
 | two functions of one term are equal if what they hold is | down the binders |
-| a function is checked against the wanted type, and keeps that as its type if it has no variables | the function's own type is made and compared |
+| a function is checked against the wanted type down the binders of both | the function's own type is made and compared |
 | a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
 
 All 20 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
@@ -911,20 +915,19 @@ in the Arena for eight hours, accepts all ten. Known to be left, all of them tru
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
 - `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps;
 - `big + 1 = big + (0 + 1)`, where `big` comes to `2 ^ (2 ^ 40)` by a recursion of more than 512 steps: K0 stops on the way, doesn't know that there is a power at its end, and
-  compares the arguments;
-- `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two functions hold the same,
-  so K2 has them in one class of equal values (17.4), says yes to the third, and never makes the power. The type that a function keeps can do the same. The three may stand in one declaration, or in three
-  that the same thread checks in one session (found in the second Claude's review, 17.9). Runs confirm it: four files with this form are accepted, one of them always with one thread but in one of three runs with
-  four. In format 3.2 the Arena's build of 27 December, `cdbd67e`, accepts them too; in format 3.1 it doesn't, as K0 decided alone there.
+  compares the arguments.
 
-For such a file the answer could differ from run to run: where it takes about as many steps as the budget, and for the last form with the thread that gets a declaration, and when. K0 alone refuses the first three forms
-and the last.
+One form more is closed since: `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two
+functions hold the same, so K2 had them in one class of equal values (17.4), said yes to the third, and never made the power. The type that a function keeps could do the same. The three may stand in one declaration, or in three
+that the same thread checks in one session, so with several threads the answer could change from run to run (found in the second Claude's review, 17.9; `cli/src/cases/bad_joined*.ndjson`). `cdbd67e` and `a22effb`, which were in the Arena, accept it.
+
+For a file with one of the forms that are left the answer could differ from run to run where it takes about as many steps as the budget. K0 alone refuses the first three.
 
 ### 17.9 Sessions and the order of work
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
-the 512 largest first, then runs of up to 1,024 of one namespace. By claim 5 that doesn't matter, but for the last form in 17.8: what K2 found for one record of a session counts for the next. Anything that isn't accepted there is checked again in Lean's order of replay,
+the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but only for the same two values, and what it says of them it would find again. Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for

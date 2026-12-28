@@ -37,8 +37,7 @@ checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under
 file line by line. What each idea is from: checking values and not terms, and a function
 down the type it has to have, AITP; whether something can be a proof read off its head's declared
 type, lojok, slean and AITP; two functions compared down their binders in two frames, slean; a
-session of 2^18 values kept across declarations, LeanOx and slean's 4.38 branch; classes of values
-found equal, Lean's own until 4.33 (`equiv_manager.cpp`); an instance's one field evaluated without the others,
+session of 2^18 values kept across declarations, LeanOx and slean's 4.38 branch; an instance's one field evaluated without the others,
 lojok and Diesis; declarations in
 the file's order and in runs, slean and AITP; evaluations kept under a term's first copy, lojok
 and Diesis. Its rules are those of Lean 4.38's

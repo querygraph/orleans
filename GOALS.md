@@ -1608,7 +1608,9 @@ never stopped; and K0 could decline a right file if its patience ended while it 
 Reading the repair, the same reader found a third fault, in every build since 26 December: the equal pairs that K0 kept from one record to the next (`KEEP_EQUAL`, above) had no direction, so that `--lean=4.37` accepted a true theorem
 that Lean 4.37 refuses. The pairs are gone, and a replay now counts what it accepted: if a record is missing, it declines. So such a rule is read by somebody else before it lands, and a limit is tried at every value and not at three.
 Its last look found one weakness more, which stays for now: K2 joins what it finds equal into classes, so after `g A = g B` and `g B = h B` it accepts `g A = h B` without computing the number that Lean refuses (the last form in
-DESIGN.md 17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new. A trial without the classes closes it; what that costs isn't measured yet.
+DESIGN.md 17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new.
+
+*That weakness is gone too*, in the version after `a22effb`. K2 keeps pairs and no classes, and the type that a function was checked against only to recognize that type again. It costs nothing that shows (DESIGN.md 17.4).
 
 *What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
 its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.
@@ -1616,6 +1618,18 @@ its cores and its last cache. The Arena publishes that and tells nothing else ab
 *Timed on 8 processors*, against `cdbd67e` in turn: Mathlib is as fast as before (from memory 8.29 s to 8.19, 12 runs each; from the disk 9.52 to 9.70, 6 runs each; the mean differences are
 about one standard error). From memory, one run each: `navier-stokes-euler` 42.6 → 2.7 s, `cedar` 8.0 → 1.3 s, `con-leche` 6.8 → 1.1 s. Another project's nightly job ran on the VM for most of that time, so
 the seconds may be too high.
+
+**Files from a disk, 2026-12-27, 22:50.** One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.2, 18.5). At 1.2 GB a second, which is about what the file
+came at in the Arena, Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
+`cslib` takes 3.7 s, not 3.9, and with the limit 3.8 either way. This waits for Astra's review.
+
+**The last test with one right answer.** Orleans declined the Arena's `perf/discarded-argument-chain`, a chain of 128 definitions the last of which does nothing with its argument. In a second try K2 now goes into any
+definition's arguments for a 256th of its steps and then unfolds, and accepts it in 0.02 s (DESIGN.md 17.7).
+
+**Small changes that don't show, 2026-12-27, 23:03.** Eight builds in turn, Mathlib from memory, seven rounds, seconds of processor time as the mean of the best four: the base 69.0; without classes 64.5; sessions of 2^17, 2^16,
+2^15 and 2^14 values 67.1, 65.5, 65.0 and 66.6; an application that knows the first copy of its argument 65.7; that with four more small changes 66.3. All are quicker than the base, the smallest as much as the largest. So the base was
+unlucky, or lies badly in the memory for code, and none of them has shown that it is worth its lines. Nor does it help to check only large declarations while the file arrives: with those of 64, 256 and 1,024 rows or more, Mathlib at 1.3 GB a second
+takes 9.5 to 10.2, 9.5 to 9.8 and 10.1 to 10.7 s, and 9.0 to 9.9 with all.
 
 **Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
 
@@ -1628,8 +1642,8 @@ the seconds may be too high.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. So first: a file that comes as fast as the disk
-   can give it (DESIGN.md 18.5). Then processor time, 56 s to Corn's 36: ours goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
+1. **Time and instructions on `mathlib`**. By time Orleans is 4th in the Arena, 1.8 s behind the first, and 5.3 of its 7.6 s go by while the file comes from the disk. The new way of reading is built (above).
+   Behind it is processor time, 56 s to Corn's 36: ours goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
    values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
    The Arena ranks by instructions: at 165 to 175 G Orleans is 6th, before lean-jl (178.7 G), and the next place needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
