@@ -1718,11 +1718,13 @@ impl K2 {
 
     /// A number as `Nat.zero` or `Nat.succ` of a number.
     fn unary(&mut self, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
-        let limbs = self.heap.limbs(v);
+        let mut small = [0; 2];
+        let limbs = self.heap.limbs(v, &mut small);
         if limbs.len() == 0 {
             return self.heap.named(s, env, self.known.nat_zero);
         }
-        let less = self.heap.number(&nat::sub(&limbs, &[1]));
+        let less = nat::sub(limbs, &[1]);
+        let less = self.heap.number(&less);
         let succ = self.heap.named(s, env, self.known.nat_succ)?;
         self.heap.apply_one(succ, less)
     }
@@ -1764,7 +1766,7 @@ impl K2 {
             if i == 0 {
                 return Ok(0);
             }
-            let byte = match nat::to_u64(&self.heap.limbs(i)) {
+            let byte = match nat::to_u64(self.heap.limbs(i, &mut [0; 2])) {
                 Some(i) => if i < bytes.b as u64 { s.text[bytes.a as usize + i as usize] as u64 } else { 0 },
                 None => 0,
             };
@@ -1775,7 +1777,7 @@ impl K2 {
             return Ok(0);
         }
         if op == OP_SUCC {
-            let v = nat::add(&self.heap.limbs(x), &[1]);
+            let v = nat::add(self.heap.limbs(x, &mut [0; 2]), &[1]);
             if nat_bytes(v.len()) > self.nat_max {
                 return Err(self.fail(9));
             }
@@ -1798,14 +1800,15 @@ impl K2 {
                 return Ok(self.heap.small(r));
             }
         }
-        let a = self.heap.limbs(x);
-        let b = self.heap.limbs(y);
+        let (mut small_x, mut small_y) = ([0; 2], [0; 2]);
+        let a = self.heap.limbs(x, &mut small_x);
+        let b = self.heap.limbs(y, &mut small_y);
         if op == OP_BEQ || op == OP_BLE {
-            let c = nat::cmp(&a, &b);
+            let c = nat::cmp(a, b);
             return self.truth(s, env, if op == OP_BEQ { c == 0 } else { c <= 0 });
         }
         // Over Lean's limits: no second try either, for a shorter way that Lean doesn't take.
-        let Ok(r) = nat_big_op((op - 1) as usize, &a, &b, self.nat_max) else { return Err(self.fail(9)) };
+        let Ok(r) = nat_big_op((op - 1) as usize, a, b, self.nat_max) else { return Err(self.fail(9)) };
         Ok(self.heap.number(&r))
     }
 

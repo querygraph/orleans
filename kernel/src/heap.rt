@@ -371,6 +371,26 @@ fn mix(h: u64, x: u64) -> u64 {
     (h.rotate_left(26) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
+/// A hash of a large number. Each multiplication waits for the one before it in its chain, so there are four chains.
+fn hash_of(limbs: &[u32]) -> u64 {
+    let n = limbs.len();
+    let mut h = [mix(T_BIG as u64, n as u64), 1, 2, 3];
+    let mut k = 0;
+    while k + 8 <= n {
+        let mut j = 0;
+        while j < 4 {
+            h[j] = mix(h[j], key(limbs[k + 2 * j], limbs[k + 2 * j + 1]));
+            j += 1;
+        }
+        k += 8;
+    }
+    while k < n {
+        h[0] = mix(h[0], limbs[k] as u64);
+        k += 1;
+    }
+    mix(mix(h[0], h[1]), mix(h[2], h[3]))
+}
+
 /// The best mixed 24 bits.
 fn top24(h: u64) -> u32 {
     (h >> 40) as u32
@@ -1083,13 +1103,7 @@ impl Heap {
             let high = if n > 1 { limbs[1] } else { 0 };
             return self.make(T_NAT, low, high, 0, 0);
         }
-        let mut h = mix(T_BIG as u64, n as u64);
-        let mut k = 0;
-        while k < n {
-            h = mix(h, limbs[k] as u64);
-            k += 1;
-        }
-        let h = top24(h);
+        let h = top24(hash_of(limbs));
         let mask = self.far.len() - 1;
         let mark = (h >> 15) << ID_BITS;
         let mut slot = h as usize & mask;
@@ -1100,15 +1114,8 @@ impl Heap {
             }
             if there & !ID == mark {
                 let v = self.vals[(there & ID) as usize];
-                if v.kind & TAG == T_BIG && v.b as usize == n {
-                    let at = v.a as usize;
-                    k = 0;
-                    while k < n && self.bigs[at + k] == limbs[k] {
-                        k += 1;
-                    }
-                    if k == n {
-                        return there & ID;
-                    }
+                if v.kind & TAG == T_BIG && v.b as usize == n && self.bigs[v.a as usize..v.a as usize + n] == *limbs {
+                    return there & ID;
                 }
             }
             slot = (slot + 1) & mask;
@@ -1118,18 +1125,18 @@ impl Heap {
         self.add(slot, Value { kind: T_BIG | (h << HASH_SHIFT), a, b: n as u32, c: 0, ty: 0, core: 0, unfold: 0, bits: 0 })
     }
 
-    /// The limbs of a value that is a number, and of any other nothing.
-    pub fn limbs(&self, v: u32) -> Vec<u32> {
+    /// The limbs of a value that is a number, where they lie, and of any other nothing. `room` takes those of a small one.
+    pub fn limbs<'a>(&'a self, v: u32, room: &'a mut [u32; 2]) -> &'a [u32] {
         let val = self.vals[v as usize];
         let tag = val.kind & TAG;
-        if tag == T_NAT {
-            return nat::from_u64(((val.b as u64) << 32) | val.a as u64);
-        }
-        let mut limbs = Vec::new();
         if tag == T_BIG {
-            limbs.extend_from_slice(&self.bigs[val.a as usize..val.a as usize + val.b as usize]);
+            return &self.bigs[val.a as usize..val.a as usize + val.b as usize];
         }
-        limbs
+        if tag != T_NAT {
+            return &[];
+        }
+        *room = [val.a, val.b];
+        &room[..if val.b != 0 { 2 } else if val.a != 0 { 1 } else { 0 }]
     }
 
     // Levels.
