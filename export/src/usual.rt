@@ -477,12 +477,20 @@ static LAM: [Front; 16] = fronts(b",\"lam\":{\"binderInfo\":\"");
 static PI: [Front; 16] = fronts(b"{\"forallE\":{\"binderInfo\":\"");
 
 const fn fronts(before: &[u8]) -> [Front; 16] {
-    // No line has 64 zeros.
+    // A place without a word has a text that is looked for at another place, so no line is like it. Zeros are that for all
+    // but the first.
     let mut all = [Front { text: [0; 64], len: 64, info: 0 }; 16];
+    all[0] = Front { text: [1; 64], len: 64, info: 0 };
     all[b'e' as usize & 15] = front(before, b"default", 0);
     all[b'm' as usize & 15] = front(before, b"implicit", 1);
     all[b't' as usize & 15] = front(before, b"strictImplicit", 2);
     all[b'n' as usize & 15] = front(before, b"instImplicit", 3);
+    let mut k = 0;
+    while k < 16 {
+        let found = all[k].text[before.len() + 1] as usize & 15 == k;
+        assert!(found == (all[k].len < 64));
+        k += 1;
+    }
     all
 }
 
