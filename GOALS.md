@@ -1798,6 +1798,9 @@ of the elliptic curves' formulas took 105 ms for 44,000 evaluations, half of it 
 Arena's `gf3-matrix-product` takes 3.4 s of processor time, not 4.9. The other difference is inductive types, which K0 checks: 2.0 s of the 62 for those of 0.2 ms or more. K0 goes through the types of a
 structure's fields three times from nothing, as Lean does: for the constructor, for each field, and for the recursor made from them.
 
+**A product of a long number by a short one, 2026-12-28, 15:46.** `gf3-matrix-product` multiplies matrices of 781 by 781 whose columns lie in numbers of 610,000 bits: 9,531 words, some 781 of them not zero, by a row of 13. The product went through the shorter
+factor, and so 13 times through all of the longer. Now it goes through the one that makes less work, and passes over zero words (`orleans_nat::mul_school`, proved like the rest): 5.95 s and not 8.13, on one thread of a busy machine. Other files multiply no such numbers.
+
 **Small changes that don't show, 2026-12-27, 23:03.** Eight builds in turn, Mathlib from memory, seven rounds, seconds of processor time as the mean of the best four: the base 69.0; without classes 64.5; sessions of 2^17, 2^16,
 2^15 and 2^14 values 67.1, 65.5, 65.0 and 66.6; an application that knows the first copy of its argument 65.7; that with four more small changes 66.3. All are quicker than the base, the smallest as much as the largest. So the base was
 unlucky, or lies badly in the memory for code, and none of them has shown that it is worth its lines. Nor does it help to check only large declarations while the file arrives: with those of 64, 256 and 1,024 rows or more, Mathlib at 1.3 GB a second
