@@ -185,45 +185,63 @@ pub fn mul(a: &[u32], b: &[u32]) -> Vec<u32> {
 
 /// Two limbs to a word, the low one first.
 fn pack(a: &[u32]) -> Vec<u64> {
-    let mut v: Vec<u64> = Vec::new();
+    let mut v: Vec<u64> = Vec::zeroed((a.len() + 1) / 2);
     let mut k = 0;
-    while k + 1 < a.len() {
-        v.push(a[k] as u64 | ((a[k + 1] as u64) << 32));
-        k += 2;
-    }
-    if k < a.len() {
-        v.push(a[k] as u64);
+    while k < v.len() {
+        let high = if 2 * k + 1 < a.len() { a[2 * k + 1] as u64 } else { 0 };
+        v[k] = a[2 * k] as u64 | (high << 32);
+        k += 1;
     }
     v
 }
 
+/// About how many words have to be multiplied to add up what each word of `by` makes of `of`.
+fn work(by: &[u64], of: &[u64]) -> usize {
+    let mut rows = 0usize;
+    let mut k = 0;
+    while k < by.len() {
+        if by[k] != 0 {
+            rows += 1;
+        }
+        k += 1;
+    }
+    rows.wrapping_mul(of.len().wrapping_add(4))
+}
+
 /// The product a word of 64 bits at a time, which is a quarter of the multiplications; small
 /// factors go a limb at a time, with nothing to pack.
+///
+/// Every word of one factor adds a multiple of the other, and a zero adds nothing. Of two dense factors
+/// that is the shorter one. But where a program keeps a matrix in one number, it multiplies a column, some bits
+/// far apart in ten thousand words, by a row of a dozen, and then the long one is the one to go through.
 pub fn mul_school(a: &[u32], b: &[u32]) -> Vec<u32> {
     if a.len() + b.len() <= 8 || a.len() == 0 || b.len() == 0 {
         return mul_limbs(a, b);
     }
-    let (long, short) = if a.len() >= b.len() { (pack(a), pack(b)) } else { (pack(b), pack(a)) };
-    let mut wide: Vec<u64> = Vec::zeroed(long.len() + short.len());
+    let (a, b) = (pack(a), pack(b));
+    let (by, of) = if work(&a, &b) < work(&b, &a) { (a, b) } else { (b, a) };
+    let mut wide: Vec<u64> = Vec::zeroed(by.len() + of.len());
     let mut i = 0;
-    while i < short.len() {
-        let x = short[i];
-        let mut carry = 0u64;
-        let mut j = 0;
-        while j < long.len() {
-            let (low, high) = x.carrying_mul_add(long[j], carry, wide[i + j]);
-            wide[i + j] = low;
-            carry = high;
-            j += 1;
+    while i < by.len() {
+        let x = by[i];
+        if x != 0 {
+            let mut carry = 0u64;
+            let mut j = 0;
+            while j < of.len() {
+                let (low, high) = x.carrying_mul_add(of[j], carry, wide[i + j]);
+                wide[i + j] = low;
+                carry = high;
+                j += 1;
+            }
+            wide[i + of.len()] = carry;
         }
-        wide[i + long.len()] = carry;
         i += 1;
     }
-    let mut v: Vec<u32> = Vec::new();
+    let mut v: Vec<u32> = Vec::zeroed(2 * wide.len());
     i = 0;
     while i < wide.len() {
-        v.push((wide[i] & 0xffff_ffff) as u32);
-        v.push((wide[i] >> 32) as u32);
+        v[2 * i] = (wide[i] & 0xffff_ffff) as u32;
+        v[2 * i + 1] = (wide[i] >> 32) as u32;
         i += 1;
     }
     trim(&mut v);

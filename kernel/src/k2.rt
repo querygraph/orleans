@@ -241,6 +241,9 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
     base
 }
 
+/// A computation may make numbers of so many limbs in all before it goes to `cases`, which keeps none that nobody needs.
+const NUMBERS: usize = 1 << 20;
+
 /// A limit of some steps, and what was in force before it (`K2::limit`).
 #[derive(Drop)]
 struct Limits {
@@ -2406,10 +2409,12 @@ impl K2 {
                 }
             } else if run != 0 && self.heap.look(run).top() == 0 && self.fuel > self.soon {
                 let limits = self.limit(self.soon);
+                self.heap.allow_numbers(Some(NUMBERS));
                 let found = match self.whnf(s, env, run, depth + 1) {
                     Ok(w) => Ok(w == end),
                     Err(stop) => Err(stop),
                 };
+                self.heap.allow_numbers(None);
                 let ended = found.is_ok();
                 let yes = self.unlimit(limits, found)?;
                 if ended {

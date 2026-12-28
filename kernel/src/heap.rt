@@ -380,6 +380,8 @@ pub struct Heap {
     /// How many more arguments may be evaluated, or as much other work done; below 0 once there
     /// was too much.
     pub left: i64,
+    /// So many limbs of large numbers have room (`allow_numbers`).
+    words: usize,
     given: i64,
     most: usize,
     began: usize,
@@ -579,6 +581,7 @@ impl Heap {
             forms: Vec::new(),
             form_first: Vec::new(),
             left: 0,
+            words: WORDS,
             given: 0,
             most: MOST,
             began: 0,
@@ -706,6 +709,14 @@ impl Heap {
             self.opens = cells(OPEN_BITS);
             self.frames = 0;
         }
+    }
+
+    /// Lets the declaration in hand make so many more limbs of large numbers, or without a number as many as there is room for.
+    pub fn allow_numbers(&mut self, more: Option<usize>) {
+        self.words = match more {
+            Some(more) if self.bigs.len() + more < WORDS => self.bigs.len() + more,
+            _ => WORDS,
+        };
     }
 
     /// Whether this declaration has made too many values, or done more than it may beside its steps.
@@ -1183,7 +1194,11 @@ impl Heap {
             }
             slot = (slot + 1) & mask;
         }
-        if self.bigs.len() + n > WORDS {
+        if self.bigs.len() + n > self.words {
+            // Of a try that has less room for them than there is, it ends the evaluations.
+            if self.words < WORDS {
+                self.left = -1;
+            }
             return Err(Stop::Later);
         }
         let a = self.bigs.len() as u32;
