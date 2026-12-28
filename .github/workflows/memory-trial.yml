@@ -58,6 +58,10 @@ jobs:
     needs: export
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: [small, scattered]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,4 +76,4 @@ jobs:
       - name: A disk as fast as the Arena's
         run: bash tools/trial/disk.sh mathlib.ndjson.zst /arena
       - name: The runs
-        run: python3 tools/trial/run.py "$HOME/builds" /arena/mathlib.ndjson tools/trial/plan.txt
+        run: python3 tools/trial/run.py "$HOME/builds" /arena/mathlib.ndjson tools/trial/${{ matrix.plan }}.txt

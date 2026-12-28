@@ -6,7 +6,7 @@ The first build is what the others are compared with. The order changes from rou
 that only goes forward. A run's work is counted twice: what Linux says of the process, and what all processors did,
 since some of the work is done by threads of Linux's own.
 """
-import os, re, resource, statistics, subprocess, sys, threading, time
+import multiprocessing, os, random, resource, statistics, subprocess, sys, time
 
 builds, file, plan = sys.argv[1:4]
 MB = 1 << 20
@@ -19,14 +19,23 @@ def root(command):
     subprocess.run(['sudo', 'sh', '-c', command], check=True)
 
 
-def read_all(path, size, step, small):
+def read_all(path, size, how):
+    """Reads a file in pieces of a MB (`large`), page by page (`small`), or page by page in no order (`scattered`).
+
+    Linux gives back the pages that were read first. After `scattered` they lie anywhere, so it has to move others
+    for each huge page."""
     f = os.open(path, os.O_RDONLY)
-    if small:
+    step = MB
+    if how != 'large':
         # Linux doesn't read ahead then, and takes the pages one by one.
         os.posix_fadvise(f, 0, 0, os.POSIX_FADV_RANDOM)
-    room = bytearray(step)
-    for at in range(0, size, step):
-        os.preadv(f, [room], at)
+        step = 64 << 10 if how == 'small' else 4096
+    places = list(range(0, size, step))
+    if how == 'scattered':
+        random.shuffle(places)
+    room = [bytearray(step)]
+    for at in places:
+        os.preadv(f, room, at)
     os.close(f)
 
 
@@ -35,18 +44,18 @@ def fill(how):
     root('sync; echo 3 > /proc/sys/vm/drop_caches')
     if how == 'empty':
         return
-    threads = []
+    readers = []
     size = 3700 * MB
     for k in range(4):
         path = '%s%d' % (OTHER, k)
         if not os.path.exists(path):
             with open(path, 'wb') as f:
                 f.truncate(size)
-        threads.append(threading.Thread(target=read_all, args=(path, size, 64 << 10 if how == 'small' else MB, how == 'small')))
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+        readers.append(multiprocessing.Process(target=read_all, args=(path, size, how)))
+    for r in readers:
+        r.start()
+    for r in readers:
+        r.join()
     subprocess.run([sys.executable, '-c', 'b = bytearray(%d << 20)\nfor k in range(0, len(b), 4096): b[k] = 1' % FREE], check=True)
 
 
