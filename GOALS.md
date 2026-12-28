@@ -1708,6 +1708,16 @@ Three more on 28 December, on one or two threads and beside other work: a mark a
 and a look over the parts of the next 64 applications before their rows are made (reading takes 7.10 s, and 7.16 without, for 0.7% more instructions). The machine code shows the waiting at just these reads, but the processor already does other work meanwhile. By the new order of the
 records, sessions of 2^17, 2^19 and 2^20 values take 1.8% more, 1.0% and 1.7% fewer instructions than those of 2^18.
 
+**What K2 does on Mathlib, counted, 2026-12-28, 08:00.** It evaluates 110.6 M applications: 33% while something is unfolded or a recursor goes on, 25% are what has to be checked, 23% types of results, 6% terms to compare, 6% wanted
+types, 5% go down into functions. Of the 92.5 M values that it makes 7.8% are proofs. A check asks for 12.5 M comparisons, and they take 40% of the time: 6.3 of 14.0 s are equations with variables, 5.8 other types with
+variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor does a definition: the one unfolded most, `DFunLike.coe`, is one unfolding in twenty. So there is no hot spot left to take out. Four ideas went with that:
+
+- *No values for proofs*, as Diesis and lojok have it: worth less than 1%, by the count above.
+- *The wanted type goes down with the check*, so that a result's type is compared with it and not made first: 0.5 to 5% more instructions on three samples, in five forms. Probably because many results' types have
+  a beta redex and most domains are a variable, so the comparison as terms fails where it would save something.
+- *A table of checked beginnings*: an application's type and instance arguments, up to the first explicit one, are checked once for each list of them. 162.3 G and not 163.1: too little for its lines.
+- *A piece of the file is checked as soon as it is decoded*, while its rows are still in the cache: 67.7 s of processor time on one thread, where 46.0 are enough in our order. In the file's order without that it takes 51.2.
+
 **Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
 
 - *Values with two lifetimes*, BLean's way: those without variables stay for a long session, and the others are forgotten between declarations once there are more than so many. On a sixteenth of the
@@ -1754,7 +1764,8 @@ by its nature.
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
 6. **Proofs by computation**: of the 63 s that all of the Arena's tests take there, 23 s are eleven small files in which one proof runs a program (`reachability`, `perf/magma-…`, `perf/gf3-matrix-product`,
    and six wrong ones). K2 makes a value for every step of it, and gives most of them to K0. A trial machine that evaluates closed terms in a heap of its own takes `perf/magma-list-deep-n36` from 40 s to 9, and
-   `perf/magma-string-pair-n9` from 3 s to 47. Its design isn't written yet, and Astra has to see it first.
+   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). It waits for
+   Astra's review.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: in the container and accepted. Next an export of Mathlib
    by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
