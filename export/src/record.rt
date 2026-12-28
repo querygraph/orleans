@@ -212,6 +212,8 @@ const OTHER: usize = KEYS;
 struct Fields {
     v: [u64; KEYS],
     seen: u64,
+    /// The keys whose values are only JSON here, whatever they are elsewhere.
+    passed: u64,
 }
 
 fn bit(key: usize) -> u64 {
@@ -220,7 +222,7 @@ fn bit(key: usize) -> u64 {
 
 impl Fields {
     fn new() -> Fields {
-        Fields { v: [0; KEYS], seen: 0 }
+        Fields { v: [0; KEYS], seen: 0, passed: 0 }
     }
 
     /// A record of the kind that has exactly these keys: they are all there, and under
@@ -379,6 +381,8 @@ fn rules(scan: &mut Scan, batch: &mut Batch) -> Result<u64, What> {
     if !scan.mark(b']') {
         loop {
             let mut rule = Fields::new();
+            // None has rules of its own, so no line makes this function call itself.
+            rule.passed = bit(RULES);
             object(scan, batch, &mut rule)?;
             rule.exactly(bit(CTOR) | bit(NFIELDS) | bit(RHS), batch.strict)?;
             found.push(rule.id(CTOR)?);
@@ -483,7 +487,11 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
             if fields.seen & bit(key) != 0 {
                 return Err(if batch.strict { What::Duplicate } else { What::Syntax });
             }
-            fields.v[key] = value(scan, batch, key)?;
+            if fields.passed & bit(key) == 0 {
+                fields.v[key] = value(scan, batch, key)?;
+            } else if !scan.skip(batch.strict) {
+                return Err(What::Syntax);
+            }
             fields.seen |= bit(key);
         }
         if scan.mark(b',') {
