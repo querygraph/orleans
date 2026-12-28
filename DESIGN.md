@@ -1242,13 +1242,14 @@ Inductive blocks are few, 7,542 on Mathlib, but K0 checks them alone, and that t
 
 24. **K2 looks only at what Lean has by then.** A session keeps the value of a closed term and finds it again without asking `visible`. For a definition or a theorem that is right, since all that it names is before it (`Plan::is_sound`).
     For a block it isn't: in the file's order one constructor's type may name another of the same block, and in Lean's order one of several types can bring the block before something that the others name. Such a file is wrong, but the value may be
-    there, from a larger theorem that was checked first. So K0 looks at every constant in a constructor's type, and at the structure of every projection: each has to be before the block, or be one of its types. If one isn't, K2 isn't asked.
+    there, from a larger theorem that was checked first. So K0 looks at every name in a constructor's type: a constant has to be before the block or be one of its types, and the structure of a projection has to be before the block. If one isn't, K2 isn't asked.
+    What is reached from those through types and bodies is before the block as well, or a record before it fails, as for any other record; the types of the block themselves K0 has checked by then.
     K0 goes over these terms anyway (`check_uniform_ind_occs`, which is Lean's). For a recursor there is nothing to look at: its type is equal to one that K0 has made of the constructors' types, which have been checked, and of the block's own names.
     The first trial had no such look. It accepted `cli/src/cases/bad_names_a_constructor.ndjson`, and in the review a file that proves `False`.
 25. **K2 finds nothing that hangs on a type of the block being inductive.** To Lean 4.38 these types are axioms while the constructors' types are checked. K2 uses that a type is inductive for projections, for eta, for types with one value only and for the rules
     of recursors, and in all four it needs a constructor or a recursor by name, which `visible` refuses: it gives up, and keeps nothing of it. What is left is what the session kept from a later record. A projection from the type is kept out by 24. That the type has one value only, or eta,
-    could matter to a constructor's type only if a variable of the type is in it. Then the type is in a field, so it is recursive, and a recursive type has neither, or `compare` refuses the block. Lean refuses a type of the block in a parameter's type and in an index of the
-    result by itself.
+    could matter to a constructor's type only if a variable of the type is in it, a bound one perhaps, as in a field `F T (fun x y : T => …)`. Then the type's name is in a field's type. Lean calls a block recursive if one of its types is named anywhere in a field's type as it is written, whatever that
+    reduces to, and a recursive type has neither, or `compare` refuses the block. Lean refuses a type of the block in a parameter's type and in an index of the result by itself.
 26. **What K2 keeps of these checks is right for the records after the block.** Those see more: the constructors, and rules that weren't there. More reduces then, and what was equal stays so (claim 5).
 27. **It doesn't matter that nobody has compared the block's numbers yet.** K2 meets such records already, when a larger theorem about the block is checked before the block. A wrong number can make it say anything about a term, but the file is refused at the
     block's `compare`, whatever was found before. It must not make K2 read past the end of a list: that was so until `ece6885` for a constructor with other level parameters than its type's (`Heap::sub_for` looks now).
@@ -1258,8 +1259,11 @@ K0's later steps for the block rest on the types being right and on nothing that
 ### 21.4 What has been shown
 
 - *Both kernels* on every definition, theorem and type in a block of `init`, Lean 4.38's `Lean`, `mathlib` and Cslib: K2 accepts nothing that K0 doesn't.
-- *Changed blocks.* 206,002 blocks with one change each, most of them from Lean's own library, the others from the review: with K2 first, K0 alone and both the same blocks are accepted, and no type is disputed. A build that takes K2's yes for granted has 11,652
+- *Changed blocks.* 206,002 blocks with one change each, most of them from Lean's own library, the others from the review: with K2 first, K0 alone and both the same blocks are accepted, and no type is disputed. K2 takes 175,764 types
+  of constructors there and 8,721 of recursors; six of the eight sets have no recursors in their files. A build that takes K2's yes for granted has 11,652
   disputed types in four of these eight sets, and accepts 445 blocks that K0 refuses.
-- *Wrong records.* 5,186 blocks, nearly all with one wrong number, flag or list, and 24,949 theorems behind them that compute by it (`genwreck.py` of the review): the blocks get the same answers with K2 first and with K0 alone, and nothing crashes or goes on without end.
+- *Wrong records.* 5,236 blocks, all but 298 with one wrong number, flag, list or term, and 24,949 theorems behind them that compute by it (`genwreck.py` of the review): the blocks get the same answers with K2 first and with K0 alone (50 are marked unsafe and weren't asked), and nothing crashes or goes on without end.
+- *Names that aren't there yet* (`genseen.py` of the review). In 260 files a constructor's type has a constructor or the recursor of its own block, or a projection from its type, inside a term that a larger theorem uses as well. The first trial
+  accepts 129 of them. This form refuses all, as Lean does, and accepts the 100 right files beside them.
 - The review read the change line by line, by the claims above; Astra has not seen it yet.
 - *Not done:* the whole set of checks, and a time. Nothing is proved.
