@@ -1042,6 +1042,8 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 - *A thread copies the next chunk itself and decodes it, as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
   opaque constants that are there already (`kernel/src/early.rt`), in runs of 2,048 in the file's order, and asks after each whether the chunk has
   come. It leaves out one with more than 8,192 rows and gives one up after 20,000 steps: the plan begins with the long ones.
+- *What has been read goes back to the system* (`Course::give_back`). The thread that has done the last of 16 chunks says that 16 others, which end 64 before it, needn't stay in memory. So the
+  file takes about 100 MB at a time and not 6.7 GB, and the system needn't look for something to drop whenever the store asks for a page (18.5). Nobody waits for that.
 - *It does the same while its own chunk has to wait for others*: for its turn at the shelf, and for the rows of the chunks before it. The chunk stays
   on the thread's desk with the `Step` that comes next, and K2 is asked until that `is_ready`. In the first version the threads span and yielded
   there. Chunks come from a disk several at a time, as many threads decode them together, and then all but one have to wait: that took 4 to 5 s of
@@ -1150,8 +1152,13 @@ nobody beside it who fills the last cache with other rows. The other 3 s are Lin
 
 *In a memory full of files*, as in the Arena, timed on 28 December (GOALS.md has the table): Mathlib takes 9.06 s, where `ece6885`, with a second reader beside each thread and without section 21 and the order of 17.9, takes 10.05. The last piece comes after 3.0 s, not 5.2. This way of reading goes to the Arena before Astra's review, as the user decided.
 
-*Tried and left: giving the file back.* Once a chunk is decoded nobody reads it again, so `watch` told Linux after each 16 chunks that it needn't keep them (`fadvise64` with `POSIX_FADV_DONTNEED`), and stayed within 40 chunks of what the others had begun. The file then holds 100 MB at a time, not 6.7 GB. Linux
-took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time. But the last piece came after 5.5 s, so more was checked early, in the file's order: 0.17 ± 0.05 s slower in all. It is on the branch `give-back-3`.
+*Giving the file back.* Once a chunk is decoded nobody reads it again. In the first form `watch` told Linux after each 16 chunks that it needn't keep them (`fadvise64` with `POSIX_FADV_DONTNEED`), and stayed within 40 chunks of what the others had begun. The file then holds 100 MB at a time, not 6.7 GB. Linux
+took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time. But the last piece came after 5.5 s, so more was checked early, in the file's order: 0.17 ± 0.05 s slower in all.
+
+In the second form, which stays, `watch` has nothing to do with it and waits for nobody. It was timed on GitHub's runners, which have 16 GB like the Arena's machine (GOALS.md): Mathlib takes 0.42 to 0.50 s less of 13.5 to 15.3. Linux refuses hardly any huge page then, where it refused 421 to 578 of 2,700.
+
+*Tried and left: one thread makes the pages.* A huge page of the rows is asked for by whichever thread comes to it first, and the others that touch it meanwhile wait or ask as well. With `Course::make_pages` one thread writes to each before the others come to it, for the next 28 chunks (`1630cf8`, on the branch `trials`).
+On top of the second form that saves nothing: over 28 rounds it takes 0.01 ± 0.04 s more.
 
 *What it says of its machine*: for a file of 256 MB or more Orleans writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
 program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory

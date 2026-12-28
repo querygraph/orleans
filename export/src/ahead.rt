@@ -32,7 +32,8 @@
 //! for those before it, these do something with the declarations that are there (`Beside`): those of the
 //! first chunks, as far as every one of them is done. What they see is never written again, and the
 //! store's arrays move only while nobody looks at them. The disk always has its next requests, whether or
-//! not a thread gets a processor in time to make them.
+//! not a thread gets a processor in time to make them. What has been read goes back to the system
+//! (`Course::give_back`).
 
 use crate::copies::{Copies, Table};
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
@@ -67,6 +68,12 @@ const WAIT: Duration = Duration::from_micros(100);
 /// piece, for it may bring no more at a time.
 const AHEAD: usize = 24;
 const ASK: u64 = 1 << 17;
+/// So many chunks of such a file go back to the system at a time, and as many before the end of what has been read as the second
+/// says. Every processor still holds on to the last pages that it took part in reading, and the system would stop all of them to
+/// let go of one. The last is `POSIX_FADV_DONTNEED`.
+const BEHIND: usize = 16;
+const LAG: usize = 64;
+const DONT_NEED: u32 = 4;
 /// Pieces of the file that are read to see whether it is in memory, and the nanoseconds that they
 /// may take all together then: that is 2 GB a second. If the answer is wrong, a run on Mathlib takes a
 /// second longer, or two for a file on a disk.
@@ -767,6 +774,8 @@ struct Course<'a> {
     looking: AtomicUsize,
     /// Whether `Beside` goes on when all chunks are done.
     to_the_end: bool,
+    /// Whether the file comes from a disk, and what has been read of it goes back.
+    passing: bool,
 }
 
 /// The store for a thread that does something else until its chunk can go on.
@@ -996,7 +1005,25 @@ impl Course<'_> {
         }
         self.done[at].store(true, Ordering::Release);
         desk.step = Step::Decode;
+        if self.passing {
+            self.give_back(at);
+        }
         true
+    }
+
+    /// Tells the system that it needn't keep some of the file's pages, whenever one more `BEHIND` of chunks ends with the chunk `at`, which
+    /// is done. A chunk is taken in the file's order, so all before it have been read, each with the end of its last line, and no
+    /// thread needs them again. A large file would fill the memory that the store is about to need, and the system would have to look
+    /// for something to drop whenever a thread asks for a page. In the Arena, which has 16 GB, it had no huge page for more than half
+    /// of what Mathlib asked for.
+    #[partial]
+    #[unconfined]
+    fn give_back(&self, at: usize) {
+        if let Some((first, last)) = behind(at) {
+            let ((from, _), (_, to)) = (self.bounds(first), self.bounds(last));
+            // A refusal does no harm: whoever reads there again gets the same, only later.
+            let _ = linux::fadvise64(self.file.as_fd().as_raw_fd().cast_unsigned(), from as usize, (to - from) as usize, DONT_NEED);
+        }
     }
 
     /// Reads and decodes the next chunk, unless there is none or somebody else begins it first.
@@ -1054,6 +1081,11 @@ impl Course<'_> {
         }
         true
     }
+}
+
+/// The first and the last of the chunks that go back once the chunk `at` is done, if any do.
+fn behind(at: usize) -> Option<(usize, usize)> {
+    if at % BEHIND == BEHIND - 1 && at >= LAG + BEHIND - 1 { Some((at + 1 - LAG - BEHIND, at - LAG)) } else { None }
 }
 
 /// Whether every declaration's terms are closed, once all rows are there: on this many threads.
@@ -1199,6 +1231,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
+        // Whoever measures with a file in memory wants it to stay there.
+        passing: probed > SOON,
     };
     thread::scope(|scope| {
         let course = &course;
@@ -1247,7 +1281,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
 mod tests {
     use std::fs::{self, File};
     use std::{assert, panic};
-    use super::{Deep, Piece, Rows, TAIL, Table};
+    use super::{BEHIND, Deep, LAG, Piece, Rows, TAIL, Table, behind};
     use orleans_term::expr::{self, Kind, Node};
 
     #[test]
@@ -1274,6 +1308,18 @@ mod tests {
             assert!(lines[..] == all[..]);
         }
         assert!(fs::remove_file(path).is_ok());
+    }
+
+    #[test]
+    fn each_chunk_goes_back_once_and_long_after_it_is_read() {
+        let mut next = 0;
+        for at in 0..1000 {
+            if let Some((first, last)) = behind(at) {
+                assert!(first == next && last + 1 == first + BEHIND && last + LAG == at);
+                next = last + 1;
+            }
+        }
+        assert!(next + LAG + BEHIND > 1000);
     }
 
     #[test]

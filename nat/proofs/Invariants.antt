@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.orleans_nat.crate.given use cmp-given, add-given, sub-given, add_at-given, pack-given, mul_school-given, mul_limbs-given, bits-given, shl-given, shr-given, divmod_slow-given, divmod-given, bitwise-given, from_decimal-given
+from Rattle.orleans_nat.crate.given use cmp-given, add-given, sub-given, add_at-given, pack-given, work-given, mul_school-given, mul_limbs-given, bits-given, shl-given, shr-given, divmod_slow-given, divmod-given, bitwise-given, from_decimal-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -45,14 +45,19 @@ add_at = record {
 
 abbrev pub pack {𝓁} : pack-given {𝓁, _}
 pack = record {
-  loop-k = λ now. now.k ≤ length now.a.now;
+  loop-k = λ now. length now.v ≡ (length now.a.now + 1) / 2;
+}
+
+abbrev pub work {𝓁} : work-given {𝓁, _}
+work = record {
+  loop-k = λ now. (now.rows ≤ now.k) × (now.k ≤ length now.outer.now);
 }
 
 abbrev pub mul_school {𝓁} : mul_school-given {𝓁, _}
 mul_school = record {
-  loop-i = λ now. length now.wide ≡ length now.long + length now.short;
-  loop-j = λ now. (length now.wide ≡ length now.long + length now.short) × (now.i < length now.short);
-  loop-i-2 = λ now. ⊤;
+  loop-i = λ now. length now.wide ≡ length now.outer + length now.inner;
+  loop-j = λ now. (length now.wide ≡ length now.outer + length now.inner) × (now.i < length now.outer);
+  loop-i-2 = λ now. length now.v ≡ 2 * length now.wide;
 }
 
 abbrev pub mul_limbs {𝓁} : mul_limbs-given {𝓁, _}

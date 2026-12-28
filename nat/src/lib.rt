@@ -195,45 +195,45 @@ fn pack(a: &[u32]) -> Vec<u64> {
     v
 }
 
-/// About how many words have to be multiplied to add up what each word of `by` makes of `of`.
-fn work(by: &[u64], of: &[u64]) -> usize {
+/// About how many words have to be multiplied to add up what each word of `outer` makes of `inner`.
+fn work(outer: &[u64], inner: &[u64]) -> usize {
     let mut rows = 0usize;
     let mut k = 0;
-    while k < by.len() {
-        if by[k] != 0 {
+    while k < outer.len() {
+        if outer[k] != 0 {
             rows += 1;
         }
         k += 1;
     }
-    rows.wrapping_mul(of.len().wrapping_add(4))
+    rows.wrapping_mul(inner.len().wrapping_add(4))
 }
 
 /// The product a word of 64 bits at a time, which is a quarter of the multiplications; small
 /// factors go a limb at a time, with nothing to pack.
 ///
 /// Every word of one factor adds a multiple of the other, and a zero adds nothing. Of two dense factors
-/// that is the shorter one. But where a program keeps a matrix in one number, it multiplies a column, some bits
-/// far apart in ten thousand words, by a row of a dozen, and then the long one is the one to go through.
+/// that is the shorter one. But where a program keeps a matrix in one number, it multiplies a column, some
+/// bits far apart in ten thousand words, by a row of a dozen, and then it is the long one.
 pub fn mul_school(a: &[u32], b: &[u32]) -> Vec<u32> {
     if a.len() + b.len() <= 8 || a.len() == 0 || b.len() == 0 {
         return mul_limbs(a, b);
     }
-    let (a, b) = (pack(a), pack(b));
-    let (by, of) = if work(&a, &b) < work(&b, &a) { (a, b) } else { (b, a) };
-    let mut wide: Vec<u64> = Vec::zeroed(by.len() + of.len());
+    let (x, y) = (pack(a), pack(b));
+    let (outer, inner) = if work(&x, &y) < work(&y, &x) { (x, y) } else { (y, x) };
+    let mut wide: Vec<u64> = Vec::zeroed(outer.len() + inner.len());
     let mut i = 0;
-    while i < by.len() {
-        let x = by[i];
-        if x != 0 {
+    while i < outer.len() {
+        let by = outer[i];
+        if by != 0 {
             let mut carry = 0u64;
             let mut j = 0;
-            while j < of.len() {
-                let (low, high) = x.carrying_mul_add(of[j], carry, wide[i + j]);
+            while j < inner.len() {
+                let (low, high) = by.carrying_mul_add(inner[j], carry, wide[i + j]);
                 wide[i + j] = low;
                 carry = high;
                 j += 1;
             }
-            wide[i + of.len()] = carry;
+            wide[i + inner.len()] = carry;
         }
         i += 1;
     }
@@ -625,6 +625,35 @@ mod tests {
         let (q, r) = divmod(&a, &b);
         let (q2, r2) = divmod_slow(&a, &b);
         assert!(cmp(&q, &q2) == 0 && cmp(&r, &r2) == 0);
+    }
+
+    #[test]
+    fn multiplies_factors_that_are_nearly_all_zeros() {
+        let mut seed = 781u64;
+        let mut apart = 1;
+        while apart < 60 {
+            // One bit every so many limbs, and in the last such factor the top limb alone.
+            let mut sparse: Vec<u32> = Vec::zeroed(200);
+            let mut k = 0;
+            while k < 200 {
+                sparse[k] = 1u32 << (k % 32) as u32;
+                k += apart;
+            }
+            if apart > 50 {
+                sparse[0] = 0;
+            }
+            trim(&mut sparse);
+            let sizes = [1usize, 2, 8, 9, 25, 39, 201];
+            k = 0;
+            while k < sizes.len() {
+                let b = limbs(&mut seed, sizes[k]);
+                let slow = mul_limbs(&sparse, &b);
+                assert!(cmp(&mul(&sparse, &b), &slow) == 0 && cmp(&mul_school(&sparse, &b), &slow) == 0);
+                assert!(cmp(&mul(&b, &sparse), &slow) == 0 && cmp(&mul_school(&b, &sparse), &slow) == 0);
+                k += 1;
+            }
+            apart += 7;
+        }
     }
 
     #[test]
