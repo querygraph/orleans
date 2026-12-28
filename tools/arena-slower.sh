@@ -3,13 +3,13 @@
 # The other checks look at verdicts, and on 2026-12-27 a build passed them all that took 6 s for a test of
 # 0.04 s. The next was much faster on two tests, for it gave up: so this looks at the verdict too.
 # Both builds run each test in turn, on 4 threads. A test is named if the new one takes twice as long and
-# 100 ms more, each time of two more runs too. Take the bench turn first.
+# 100 ms more, each time of two more runs too. Take the bench turn first, or give NICE=10 where others work too.
 #
 #   tools/arena-slower.sh OLD-BINARY-IN-CONTAINER NEW-BINARY-IN-CONTAINER
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 docker cp "$root/tests/arena/expected.tsv" orleans-bench:/tmp/arena-slower.tsv
-docker exec -i orleans-bench bash -s "$1" "$2" <<'INNER'
+docker exec -i orleans-bench nice -n "${NICE:-0}" bash -s "$1" "$2" <<'INNER'
 old=$1; new=$2; n=0; slower=0; faster=0; other=0; sum_old=0; sum_new=0
 took() { # BINARY FILE: milliseconds and the exit code
   local began=$(date +%s%N) code=0
