@@ -933,6 +933,31 @@ that the same thread checks in one session, so with several threads the answer c
 The repair left two smaller ways for one declaration to help another, which the next review found: a pair counted for both of its sides (`bad_other_way_round`), and what a second try finds on its short ways lasted for the session
 (`bad_after_second_try`).
 
+*False statements* could get through in five ways until 28 December. In each, something was counted in fewer bits than there could be of it, and one thing was taken for another. The same reader found four of them by reading the code, and I found the
+last when I went through every conversion to fewer bits. The first takes a small file, and the others more memory than the Arena's machine has.
+
+- *Too many values for their numbers.* The small tables of closed terms keep a value's number in 23 bits, beside a part of the key. A declaration stops at six million values, but only `K2::step` looked at that, and one evaluation makes as many as it can pay for: a function
+  that applies `S` 64 times, doubled 17 times, makes 2^23 of them in one call. The literal 5, evaluated next, got the number 2^23 + 44. The table gave back 44, a 7, and so `Q 5 7` was taken for `Q 7 7`. A file of 250 lines that does this was
+  accepted in a second by `a22effb`, for three of six ways to number its terms; Lean and K0 refuse it. The fault came with `751c0d9` on 26 December, which made evaluation faster and lost the look at the count. So the Arena's versions from
+  `6dd2fb5` to `a22effb` have it. Now `make_room`, which is asked before the arrays grow, ends the declaration at `LAST`, and the tables take no number that is too long (`Closed::keep`). The bounds stand together in `heap.rt` with an assertion, and a test makes such an evaluation.
+  Nothing that we had checked with came near such a limit. So `tools/small-limits.sh` builds a program in which all of them are 128 times smaller (`SMALL`), and which stops where a value has no number.
+- *Too many limbs for their places.* A value says in 32 bits where its arguments begin in the session's array of them, and a large number where its limbs do. Nothing bounded the two arrays, and K2 can add to a number without a step. So a recursion that makes 512
+  numbers of 32 MiB each, 16 GiB of them in one thread, got to where the places begin again at 0, and one number was taken for another. A build with places of 16 bits confirms it with smaller numbers: it accepts `N (it 600 * 1)` from `N (it 88 * 1)`, where `it n` is
+  `n` more than a number of 128 limbs. The Arena's machine has 16 GB for everything together, so there it can't have happened. Now a session has room for 2^27 limbs, and K2 gives up a declaration that needs more. A session ends as well when it has that many arguments; one
+  declaration can add as many again at most, since evaluations pay for them.
+- *Too many rules of recursors.* K2 keeps a place for the value of each rule of a recursor at some levels, and nobody paid for those or counted them. 300,000 recursors of a type with 14,400 constructors, each at other levels, take 2^32 places, 17 GB in one
+  thread, and then a recursor gets another one's rule. Now they are paid for as arguments are, and a session with 2^20 of them ends.
+- *Too many words of lists.* While K0 adds a block of inductive types, its own lists come after the file's, and nobody asked whether their places still fit into 32 bits. The store lets a file have nearly 2^32 words of lists, 16 GB of them. Then K0's own constructor would
+  begin where the file's first list does, and the file could choose what it is compared with. Now K0 declines such a block (`words_at`), and so it does where the names that it makes would be too many (`fresh_name`).
+- *Too many dependencies.* The full plan (17.9) has one list of what each declaration names, and kept where each one's part begins in 32 bits. 65,536 declarations with one term that names 65,536 constants need more, from a file of some 30 MB: 17 GB in the threads' parts, and as much
+  again in one list. K2 asks that list whether a declaration names only what is before it, and may otherwise take what it has kept of a later one. So two declarations that rest on each other could have passed. Now the places have 64 bits.
+
+Levels, names, terms, texts and lists of a file, and the levels, terms and numbers that K0 makes, have been refused where they are made if there are too many for their numbers (`LIMIT`).
+But a name of 2^31 bytes or more lost the top bit of its length when one thread alone read the file, and could be taken for a shorter name with the same hash. It is refused now, and so is a constant with a list of 2^32 levels.
+What a block says of itself, like its number of parameters, is kept as 2^29 at most: K2 may meet a wrong block before K0 has refused it, and adds such numbers up in 32 bits.
+For the same reason nobody goes down the binders of a recursor, or makes a term for each field of a constructor, without a look whether there are so many. Until 28 December a small wrong file could take all memory in this way (`bad_many_fields`), or
+make K0 read past its arrays and crash (`bad_short_recursor`).
+
 For a file with one of the forms that are left the answer could differ from run to run where a comparison takes about as many steps as it is given: 500,000 for a declaration, and within that 256 for the arguments of an abbreviation if a function is
 among them. How many it takes depends on what the session holds. K0 alone refuses the first three of the list, and the five by a third type.
 

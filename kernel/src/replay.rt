@@ -538,7 +538,7 @@ const SPAN: usize = 256;
 #[derive(Drop)]
 struct Part {
     from: usize,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
     weights: Vec<u32>,
     list: Vec<u32>,
 }
@@ -569,7 +569,7 @@ fn gather(store: &Store, ranks: &[u64], todo: &[u8], next: &AtomicUsize) -> Vec<
         }
         while d < to {
             let weight = if todo[d] == 1 { used_set(store, ranks, &mut sc, d, &mut part.list) } else { 0 };
-            part.ends.push(part.list.len() as u32);
+            part.ends.push(part.list.len());
             part.weights.push(weight);
             sc.low = past(store, d, sc.low);
             d += 1;
@@ -579,10 +579,10 @@ fn gather(store: &Store, ranks: &[u64], todo: &[u8], next: &AtomicUsize) -> Vec<
 }
 
 /// Every replayed declaration's `getUsedConstantsAsSet`, in Lean's order: declaration `d`'s
-/// is `list[at[d]..at[d + 1]]`.
+/// is `list[at[d]..at[d + 1]]`. A small file can have more than 2^32 of them: many declarations with one large term.
 #[derive(Drop)]
 struct Uses {
-    at: Vec<u32>,
+    at: Vec<usize>,
     list: Vec<u32>,
     weights: Vec<u32>,
 }
@@ -628,7 +628,7 @@ fn uses(store: &Store, ranks: &[u64], todo: &[u8], threads: usize, slow: bool) -
     let mut span = 0;
     while span < spans {
         let part = &all[whose[2 * span] as usize][whose[2 * span + 1] as usize];
-        let base = out.list.len() as u32;
+        let base = out.list.len();
         out.list.extend_from_slice(&part.list);
         let mut k = 0;
         while k < part.ends.len() {
@@ -712,8 +712,8 @@ struct Walk {
 fn add_set(store: &Store, w: &mut Walk, d: usize) -> u32 {
     match &mut w.sets {
         Sets::All(uses) => {
-            let from = uses.at[d] as usize;
-            let end = uses.at[d + 1] as usize;
+            let from = uses.at[d];
+            let end = uses.at[d + 1];
             w.deps.extend_from_slice(&uses.list[from..end]);
             uses.weights[d]
         }
@@ -920,7 +920,7 @@ impl Plan {
     /// what it found while it goes back in the replay.
     fn is_sound(&self, d: usize, place: usize) -> bool {
         match &self.uses {
-            Some(uses) => all_before(&self.env, &uses.list[uses.at[d] as usize..uses.at[d + 1] as usize], place),
+            Some(uses) => all_before(&self.env, &uses.list[uses.at[d]..uses.at[d + 1]], place),
             None => place >= self.sound.len() || self.sound[place] != 0,
         }
     }
@@ -1214,14 +1214,14 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
                             continue;
                         }
                         let o = (of - 1) as usize;
-                        weight += add_set(store, &mut w, o);
+                        weight = weight.saturating_add(add_set(store, &mut w, o));
                         let om = store.decls[o].more as usize;
                         let ctors = om + 4 + store.lists[om + 3] as usize;
                         let mut j = 0;
                         while j < store.lists[ctors] as usize {
                             let c = store.decl_of[store.lists[ctors + 1 + j] as usize];
                             if c != 0 {
-                                weight += add_set(store, &mut w, (c - 1) as usize);
+                                weight = weight.saturating_add(add_set(store, &mut w, (c - 1) as usize));
                             }
                             j += 1;
                         }
@@ -1364,8 +1364,8 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_namespace: bool, short
             turns[place] = Turn::Done;
         }
     }
-    // By the size's two-power and its next four bits: enough of an order for a schedule.
-    let mut buckets: Vec<u32> = Vec::zeroed(32 * 16);
+    // By the size's two-power, 32 at most, and its next four bits: enough of an order for a schedule.
+    let mut buckets: Vec<u32> = Vec::zeroed(33 * 16);
     let mut bucket_of: Vec<u32> = Vec::new();
     let mut k = 0;
     while k < weights.len() {

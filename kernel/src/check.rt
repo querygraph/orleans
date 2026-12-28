@@ -871,15 +871,21 @@ impl Checker {
         s.decls.len() + self.extra.decls.len() - 1
     }
 
-    /// Where the words pushed next will be, as a declaration's `params` or `more`.
-    pub fn words_at(&self, s: &Store) -> u32 {
-        (s.lists.len() + self.extra.words.len()) as u32
+    /// Where the words pushed next will be, as a declaration's `params` or `more`. The store sees to it that its own have such
+    /// places, and a block's come after them.
+    pub fn words_at(&self, s: &Store) -> Result<u32, Stop> {
+        let at = s.lists.len() + self.extra.words.len();
+        if at < NONE as usize { Ok(at as u32) } else { Err(Stop::TooMany) }
     }
 
     /// A name that no declaration of the file has.
-    pub fn fresh_name(&mut self, s: &Store) -> u32 {
+    pub fn fresh_name(&mut self, s: &Store) -> Result<u32, Stop> {
+        let name = s.names.nodes.len() + self.extra.names as usize;
+        if name >= NONE as usize {
+            return Err(Stop::TooMany);
+        }
         self.extra.names += 1;
-        (s.names.nodes.len() as u32) + self.extra.names - 1
+        Ok(name as u32)
     }
 
     /// An inductive type's constructors: how many, and the name of one.
@@ -1806,16 +1812,20 @@ impl Checker {
         Ok(Some(self.mk_app(s, r, &args[mk_pos + 1..])?))
     }
 
-    /// `recursor_val::get_major_induct`: the head of the major premise's type.
+    /// `recursor_val::get_major_induct`: the head of the major premise's type, or `NONE`. A recursor whose block hasn't been refused
+    /// yet may have too few binders to have one.
     pub fn major_induct(&self, s: &Store, d: usize, major_idx: usize) -> u32 {
-        let mut t = self.decl(s, d).ty;
+        let mut t = self.look(s, self.decl(s, d).ty);
         let mut k = 0;
-        while k < major_idx {
-            t = self.look(s, t).b;
+        while k < major_idx && t.kind == PI {
+            t = self.look(s, t.b);
             k += 1;
         }
-        let domain = self.look(s, t).a;
-        self.look(s, self.app_fn(s, domain)).a
+        if t.kind != PI {
+            return NONE;
+        }
+        let head = self.look(s, self.app_fn(s, t.a));
+        if head.kind == CONST { head.a } else { NONE }
     }
 
     /// `to_cnstr_when_K`.
@@ -1882,6 +1892,17 @@ impl Checker {
         let cm = self.decl(s, c).more as usize;
         let nparams = self.word(s, cm + 2) as usize;
         let nfields = self.word(s, cm + 3);
+        // Two terms are made for each field. A block that will be refused may say that there are more than its constructor's type has.
+        let binders = nparams + nfields as usize;
+        let mut t = self.look(s, self.decl(s, c).ty);
+        let mut k = 0;
+        while k < binders && t.kind == PI {
+            t = self.look(s, t.b);
+            k += 1;
+        }
+        if k < binders {
+            return Ok(e);
+        }
         let mut list: Vec<u32> = Vec::new();
         list.extend_from_slice(self.terms.levels_of(s, head.b));
         let c = self.terms.constant(s, &self.levels, ctor, &list)?;

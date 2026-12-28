@@ -158,7 +158,7 @@ unsafe fn both(x: *const u8, m: usize, y: *const u8, n: usize) -> u64 {
 unsafe fn operands(p: *const u8) -> Option<(u64, *const u8)> {
     let others = others_among(p);
     let m = others.trailing_zeros() as usize;
-    let n = (others >> m >> 6).trailing_zeros() as usize;
+    let n = (others.wrapping_shr(m as u32) >> 6).trailing_zeros() as usize;
     if COUNTS.get_unchecked(m) & COUNTS.get_unchecked(n) == 0 {
         return None;
     }

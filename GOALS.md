@@ -1613,6 +1613,9 @@ Its last look found one weakness more, which stays for now: K2 joins what it fin
 *That weakness is gone too*, in the version after `a22effb`. K2 keeps pairs and no classes, and the type that a function was checked against only to recognize that type again. It costs nothing that shows (DESIGN.md 17.4).
 A second Claude read that repair as well and found two ways that were left for one declaration to help another: a pair counted for both of its sides, and what a second try finds on its short ways lasted for the session. Both are closed. And it
 wrote five small true theorems that K2 takes by itself and Lean refuses for a number's size, because a value brings its own type along. Those stay for now, with their files in `cli/src/cases/left/`, and a test that says so.
+**Five ways to a false statement** (DESIGN.md 17.8) were found by reading, four of them by the same reader. A single evaluation could make more values than their numbers have bits for, and one was taken for another: a file of 250 lines passes the version in the Arena
+(`a22effb`, and all since `6dd2fb5`), and Lean refuses it. The other four need 16 GB or more of large numbers, of recursors' rules, of the file's own lists or of the list of what names what, whose places then began again. All are closed, with a bound where the things are made and a build with
+small limits for the checks (`tools/small-limits.sh`).
 
 *What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
 its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.

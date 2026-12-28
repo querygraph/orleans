@@ -325,13 +325,16 @@ impl Store {
 
     // Names.
 
+    /// Whether there is room for one more name with so much text. Its node keeps twice the length.
+    fn name_room(&self, text: usize) -> Result<(), Fault> {
+        self.text_room(text)?;
+        if self.names.len() < LIMIT && text <= LIMIT / 2 { Ok(()) } else { Err(Fault::TooLarge) }
+    }
+
     /// `pre` extended by a string. A name that the store has already keeps its id.
     pub fn name_text(&mut self, pre: u32, text: &[u8]) -> Result<u32, Fault> {
         self.name(pre)?;
-        self.text_room(text.len())?;
-        if self.names.len() >= LIMIT {
-            return Err(Fault::TooLarge);
-        }
+        self.name_room(text.len())?;
         self.text.extend_from_slice(text);
         let (id, fresh) = self.names.intern_text(pre, &self.text, text.len());
         if !fresh {
@@ -354,11 +357,7 @@ impl Store {
     /// say in the end. `hash` is what `name::hash_text` gives for it.
     pub fn name_text_ahead(&mut self, pre: u32, text: &[u8], hash: u32) -> Result<(), Fault> {
         self.name(pre)?;
-        self.text_room(text.len())?;
-        // A name's node keeps twice the length.
-        if self.names.len() >= LIMIT || text.len() > LIMIT / 2 {
-            return Err(Fault::TooLarge);
-        }
+        self.name_room(text.len())?;
         let start = self.text.len() as u32;
         self.text.extend_from_slice(text);
         self.names.push_text(pre, start, text.len() as u32, hash);
@@ -759,6 +758,16 @@ impl Store {
         Ok(at)
     }
 
+    /// The numbers that a block says of itself, each `COUNTED` at most.
+    fn counts(&mut self, numbers: &[u32]) -> Result<u32, Fault> {
+        self.list_room(numbers.len())?;
+        let at = self.lists.len() as u32;
+        for &number in numbers {
+            self.lists.push(expr::counted(number));
+        }
+        Ok(at)
+    }
+
     /// An inductive type. `numbers` are numParams, numIndices and numNested.
     pub fn inductive(
         &mut self,
@@ -771,7 +780,7 @@ impl Store {
         constructors: &[u32],
         block: u32,
     ) -> Result<(), Fault> {
-        let more = self.words(&numbers)?;
+        let more = self.counts(&numbers)?;
         self.words(&[all.len() as u32])?;
         for &name in all {
             self.name(name)?;
@@ -798,7 +807,7 @@ impl Store {
     ) -> Result<(), Fault> {
         self.name(inductive)?;
         let more = self.words(&[inductive])?;
-        self.words(&numbers)?;
+        self.counts(&numbers)?;
         self.declare(Decl { kind: DeclKind::Ctor, flags, hint: 0, name, params: 0, ty, value: 0, more, block }, params)
     }
 
@@ -815,7 +824,7 @@ impl Store {
         rules: &[u32],
         block: u32,
     ) -> Result<(), Fault> {
-        let more = self.words(&numbers)?;
+        let more = self.counts(&numbers)?;
         self.words(&[all.len() as u32])?;
         for &name in all {
             self.name(name)?;

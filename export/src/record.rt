@@ -1240,9 +1240,9 @@ fn constant(scan: &mut Scan, batch: &mut Batch) -> bool {
     if start <= 0xffff_ffff && list(scan, &mut batch.words) && scan.eight(0) & SEVEN == eight(b"},\"ie\":\0") {
         scan.at += 7;
         if let Some(id) = scan.quick() {
-            if closes(scan) {
-                let count = (batch.words.len() - start) as u32;
-                batch.records.push(Record { tag: Tag::Const, id, a: name, b: start as u32, c: count, d: 0 });
+            let count = batch.words.len() - start;
+            if closes(scan) && count <= 0xffff_ffff {
+                batch.records.push(Record { tag: Tag::Const, id, a: name, b: start as u32, c: count as u32, d: 0 });
                 batch.row = id as u64;
                 return true;
             }
