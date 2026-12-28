@@ -295,6 +295,14 @@ struct Sub {
     list: u32,
 }
 
+/// What a type may name of the block of inductive types that it is a part of (`K2::type_in_block`), beside what is before the block.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum OfBlock {
+    Nothing,
+    Types,
+    Constructors,
+}
+
 #[derive(Drop)]
 pub struct Heap {
     /// The store, its terms and the environment that the declaration at hand is checked in: all
@@ -305,6 +313,8 @@ pub struct Heap {
     rows: usize,
     sets: Sets,
     env: *const Env,
+    /// What of the block at this declaration's place it may name.
+    pub of_block: OfBlock,
     pub vals: Pages<Value>,
     pub args: Pages<u32>,
     /// Where values are found by what they are made of. A place has a value's number, and above
@@ -570,6 +580,7 @@ impl Heap {
             most: MOST,
             began: 0,
             place: 0,
+            of_block: OfBlock::Nothing,
             op_names,
             classes: Vec::new(),
         };
@@ -1396,7 +1407,15 @@ impl Heap {
             return Err(Stop::Later);
         }
         let d = s.decl_of[name as usize] - 1;
-        if env.pos[d as usize] < self.place { Ok(d) } else { Err(Stop::Later) }
+        let place = env.pos[d as usize];
+        let is_there = place < self.place
+            || place == self.place
+                && match self.of_block {
+                    OfBlock::Nothing => false,
+                    OfBlock::Types => s.decls[d as usize].kind == DeclKind::Induct,
+                    OfBlock::Constructors => s.decls[d as usize].kind != DeclKind::Rec,
+                };
+        if is_there { Ok(d) } else { Err(Stop::Later) }
     }
 
     fn class_of(&self, s: &Store, d: u32) -> u32 {

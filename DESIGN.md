@@ -752,7 +752,7 @@ the same. **Every numbered claim is a question for the review.**
 K2 sees each definition, theorem and opaque constant before K0 does. It says
 "accepted" or nothing. What it accepts is accepted, by the user's decision of 2026-12-26; what it leaves
 goes to K0, from fresh state, and only K0 rejects. Inductive blocks, the quotient and axioms are K0's
-alone. Section 19 says what is different for a file of Lean 4.37. On the Arena's `mathlib` it takes 812,253 of 812,805 definitions
+alone; section 21 proposes to ask K2 for the types in blocks. Section 19 says what is different for a file of Lean 4.37. On the Arena's `mathlib` it takes 812,253 of 812,805 definitions
 and theorems. Of the others 550 stand before the constants that literals are made of, and K2 checks nothing
 there; two spend its budget, and K0 needs a millisecond for each. K2 has 80 s of processor time for its share, and
 K0 alone would need 905 s for the same.
@@ -1219,3 +1219,47 @@ and with the quotient moved, on three builds, and each accepts the three and no 
 
 Files of format 3.2 are checked as before: the same answers as by `cdbd67e` on the Arena's 505 tests, the 114 cases of `tools/cases.sh` and lojok's 3,336 files; of 49,841 broken copies and 1,760 files with their
 declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree on every declaration of Lean 4.38's `Lean` and of `mathlib`, which takes 166.5 G instructions on 2 threads, where `cdbd67e` takes 166.2.
+
+## 21. K2 for the types in inductive blocks (2026-12-28): built on a branch, for review
+
+Section 20 and claims 19 to 23 are on the branch `cases`.
+
+### 21.1 Why
+
+Inductive blocks are few, 7,542 on Mathlib, but K0 checks them alone, and that takes 9.4 G of some 165 G instructions. Two steps take 7.1 G of it: whether each constructor's type is a type
+(3.4 G), and the same for each recursor's (3.7 G). They are plain type checks, of the kind that K2 does for every theorem. With K2 asked first Mathlib takes 156.1 G where it took 163.1 (two threads), 4.3% less.
+
+### 21.2 What it does
+
+- K0 goes through a block as before (`Checker::add_inductive`) and makes the recursors. Only where Lean infers the type of a constructor's type (`check_constructors`) or of a recursor's (`check_recursors`), K2 is asked
+  first (`Checker::check_type_of`, `K2::type_in_block`). Where it says nothing, K0 checks the type. On Mathlib K2 takes 17,998 of 18,746.
+- K2 is asked about a declaration of the file. So it is asked only if that has the type that K0 is about to check, under the same level parameters: for a constructor the very term, for a recursor one that is equal to the type that K0
+  has made. The types that K0 makes for a nested occurrence are left to K0, and so are the recursors of such a block.
+- Beside what is before the block, a constructor's type may name the block's types, and a recursor's the types and the constructors (`OfBlock`, `Heap::visible`).
+- For files of format 3.2 only.
+
+### 21.3 Why the answer is the same
+
+24. **K2 looks only at what Lean has by then.** A session keeps the value of a closed term and finds it again without asking `visible`. For a definition or a theorem that is right, since all that it names is before it (`Plan::is_sound`).
+    For a block it isn't: in the file's order one constructor's type may name another of the same block, and in Lean's order one of several types can bring the block before something that the others name. Such a file is wrong, but the value may be
+    there, from a larger theorem that was checked first. So K0 looks at every constant in a constructor's type, and at the structure of every projection: each has to be before the block, or be one of its types. If one isn't, K2 isn't asked.
+    K0 goes over these terms anyway (`check_uniform_ind_occs`, which is Lean's). For a recursor there is nothing to look at: its type is equal to one that K0 has made of the constructors' types, which have been checked, and of the block's own names.
+    The first trial had no such look. It accepted `cli/src/cases/bad_names_a_constructor.ndjson`, and in the review a file that proves `False`.
+25. **K2 finds nothing that hangs on a type of the block being inductive.** To Lean 4.38 these types are axioms while the constructors' types are checked. K2 uses that a type is inductive for projections, for eta, for types with one value only and for the rules
+    of recursors, and in all four it needs a constructor or a recursor by name, which `visible` refuses: it gives up, and keeps nothing of it. What is left is what the session kept from a later record. A projection from the type is kept out by 24. That the type has one value only, or eta,
+    could matter to a constructor's type only if a variable of the type is in it. Then the type is in a field, so it is recursive, and a recursive type has neither, or `compare` refuses the block. Lean refuses a type of the block in a parameter's type and in an index of the
+    result by itself.
+26. **What K2 keeps of these checks is right for the records after the block.** Those see more: the constructors, and rules that weren't there. More reduces then, and what was equal stays so (claim 5).
+27. **It doesn't matter that nobody has compared the block's numbers yet.** K2 meets such records already, when a larger theorem about the block is checked before the block. A wrong number can make it say anything about a term, but the file is refused at the
+    block's `compare`, whatever was found before. It must not make K2 read past the end of a list: that was so until `ece6885` for a constructor with other level parameters than its type's (`Heap::sub_for` looks now).
+
+K0's later steps for the block rest on the types being right and on nothing that K0's own check would have left behind.
+
+### 21.4 What has been shown
+
+- *Both kernels* on every definition, theorem and type in a block of `init`, Lean 4.38's `Lean`, `mathlib` and Cslib: K2 accepts nothing that K0 doesn't.
+- *Changed blocks.* 206,002 blocks with one change each, most of them from Lean's own library, the others from the review: with K2 first, K0 alone and both the same blocks are accepted, and no type is disputed. A build that takes K2's yes for granted has 11,652
+  disputed types in four of these eight sets, and accepts 445 blocks that K0 refuses.
+- *Wrong records.* 5,186 blocks, nearly all with one wrong number, flag or list, and 24,949 theorems behind them that compute by it (`genwreck.py` of the review): the blocks get the same answers with K2 first and with K0 alone, and nothing crashes or goes on without end.
+- The review read the change line by line, by the claims above; Astra has not seen it yet.
+- *Not done:* the whole set of checks, and a time. Nothing is proved.

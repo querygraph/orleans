@@ -276,6 +276,21 @@ def bad_nested_negative(f):
 
 
 @case
+def bad_names_a_constructor(f):
+    # inductive T : Type | one (x : A) : T | two (x : (fun _ : T => A) (T.one a)) : T
+    # The type of `two` is right as soon as there is a `one`, but `T` has none yet. The theorem has the same terms, and more of them than the
+    # block, so it is looked at first.
+    f.nat()
+    t, of, pi, fun, x = f.const("T"), f.of, f.pi, f.fun, f.var
+    field = f.app(fun(t, f.A), of("T.one", f.a))
+    f.block("T", [("one", pi(f.A, t), 1), ("two", pi(field, t), 1)], recursive=True)
+    all = f.Pa
+    for _ in range(40):
+        all = pi(field, all)
+    f.theorem("asked", pi(all, all), fun(all, x(0)))
+
+
+@case
 def bad_negative(f):
     tree = f.const("Tree")
     f.block("Tree", [("node", f.pi(f.pi(tree, f.A), tree), 1)], recursive=True)

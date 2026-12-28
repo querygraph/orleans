@@ -15,7 +15,8 @@
 //! says otherwise is declined, since later declarations are checked against the file's. So is a
 //! record that lacks a recursor that Lean would make.
 
-use crate::check::{find_name, reject, Checker, Env, Open, NONE, SAFE_MODE};
+use crate::check::{find_name, reject, Checker, Env, Kernels, Open, NONE, SAFE_MODE};
+use crate::heap::OfBlock;
 use crate::level::Stop;
 use crate::term::{Tm, APP, BVAR, CONST, LAM, LET, MDATA, NONDEP, PI, PROJ};
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, IS_IMPREDICATIVE, IS_REC, K, UNSAFE};
@@ -106,6 +107,8 @@ struct Block {
     ftypes: Vec<usize>,
     fctors: Vec<Vec<usize>>,
     frecs: Vec<usize>,
+    /// Whether each constructor's type names nothing but the block's own types and what is before the block.
+    is_plain: Vec<Vec<bool>>,
     /// How many constructors and recursors the file's record has.
     file_ctors: usize,
     file_recs: usize,
@@ -157,6 +160,7 @@ fn empty_block(from: usize, to: usize, params_at: u32, nparams: usize, count: us
         ftypes: Vec::new(),
         fctors: Vec::new(),
         frecs: Vec::new(),
+        is_plain: Vec::new(),
         file_ctors,
         file_recs,
         nest_params: Vec::new(),
@@ -304,6 +308,26 @@ impl Checker {
         let ty = self.infer_type_core(s, env, e, true)?;
         let sort = self.ensure_sort(s, env, ty)?;
         Ok(self.look(s, sort).a)
+    }
+
+    /// Whether K2 may say that a constructor's or recursor's type is right (DESIGN.md 21).
+    fn asks_k2(&self) -> bool {
+        self.v438 && self.kernels != Kernels::K0
+    }
+
+    /// `tc_check` for the type `e` of a constructor or recursor. If the file's declaration `file` has that type, K2 is asked first; where it
+    /// says nothing, K0 checks it.
+    fn check_type_of(&mut self, s: &Store, env: &Env, file: usize, e: u32, of_block: OfBlock) -> Result<(), Stop> {
+        let by_k2 = file != NO_DECL && self.asks_k2() && self.k2.type_in_block(s, env, file, self.limit, of_block, self.budget);
+        if by_k2 && self.kernels == Kernels::K2First {
+            return Ok(());
+        }
+        let checked = self.tc_check(s, env, e);
+        if by_k2 {
+            self.compare_with_k2(s, env, file, checked.is_ok());
+        }
+        checked?;
+        Ok(())
     }
 
     fn tc_check(&mut self, s: &Store, env: &Env, e: u32) -> Result<u32, Stop> {
@@ -468,8 +492,10 @@ impl Checker {
     }
 
     /// `check_uniform_ind_occs`, for one constructor's type: a type of the block is applied to
-    /// the block's levels and to its parameters.
-    fn check_uniform_ind_occs(&mut self, s: &Store, b: &Block, e: u32) -> Result<(), Stop> {
+    /// the block's levels and to its parameters. And whether all else that the type names is before the block, which Lean finds
+    /// out later, where it checks the type.
+    fn check_uniform_ind_occs(&mut self, s: &Store, env: &Env, b: &Block, e: u32) -> Result<bool, Stop> {
+        let mut is_plain = true;
         self.seen.clear();
         let mut work: Vec<u64> = Vec::new();
         let mut args: Vec<u32> = Vec::new();
@@ -509,9 +535,12 @@ impl Checker {
                 }
                 continue;
             }
+            if f == x && (head.kind == CONST && !self.is_block_type(b, head.a) || head.kind == PROJ) && self.find(s, env, head.a).is_none() {
+                is_plain = false;
+            }
             self.operands(s, x, offset as u32, &mut work);
         }
-        Ok(())
+        Ok(is_plain)
     }
 
     /// `e` with these parts in place of its own: `e` itself if they are its own.
@@ -1233,11 +1262,13 @@ impl Checker {
         }
         i = 0;
         while i < b.types.len() {
+            let mut is_plain: Vec<bool> = Vec::new();
             let mut j = 0;
             while j < b.types[i].ctor_tys.len() {
-                self.check_uniform_ind_occs(s, b, b.types[i].ctor_tys[j])?;
+                is_plain.push(self.check_uniform_ind_occs(s, env, b, b.types[i].ctor_tys[j])?);
                 j += 1;
             }
+            b.is_plain.push(is_plain);
             i += 1;
         }
         self.elim_nested(s, env, b)?;
@@ -1632,8 +1663,17 @@ impl Checker {
                     }
                     j2 += 1;
                 }
-                let mut o = Open::of(b.types[idx].ctor_tys[j]);
-                self.tc_check(s, env, o.rest)?;
+                let ty = b.types[idx].ctor_tys[j];
+                let mut o = Open::of(ty);
+                // An auxiliary type isn't the file's, and nor is the type of a constructor that names one.
+                let mut file = NO_DECL;
+                if idx < b.norig && b.is_plain[idx][j] {
+                    let of = s.decls[b.fctors[idx][j]];
+                    if of.ty == ty && same_list(s, of.params as usize, b.params_at as usize) {
+                        file = b.fctors[idx][j];
+                    }
+                }
+                self.check_type_of(s, env, file, ty, OfBlock::Types)?;
                 let mut i = 0usize;
                 while let Some(n) = self.next_pi(s, env, &mut o, false)? {
                     if i < b.nparams {
@@ -2048,7 +2088,13 @@ impl Checker {
             let decl = self.decl(s, b.rec_decls[d_idx]);
             self.params.truncate(0);
             self.params.extend_from_slice(&b.rec_lparams);
-            let checked = self.tc_check(s, env, decl.ty);
+            // The recursors over auxiliary types aren't the file's. Any other is made of the constructors' types, which were checked, and
+            // names nothing of the block but its types and constructors.
+            let mut file = if b.types.len() == b.norig { b.frecs[d_idx] } else { NO_DECL };
+            if file != NO_DECL && !(self.asks_k2() && self.has_params(s, file, &b.rec_lparams) && self.equal(s, s.decls[file].ty, decl.ty)?) {
+                file = NO_DECL;
+            }
+            let checked = self.check_type_of(s, env, file, decl.ty, OfBlock::Constructors);
             self.params.truncate(0);
             self.params.extend_from_slice(&b.lparams);
             checked?;
@@ -2263,6 +2309,18 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether the file's declaration `d` has these level parameters.
+    fn has_params(&self, s: &Store, d: usize, names: &[u32]) -> bool {
+        let at = s.decls[d].params as usize;
+        let mut same = s.lists[at] as usize == names.len();
+        let mut k = 0;
+        while same && k < names.len() {
+            same = s.lists[at + 1 + k] == names[k];
+            k += 1;
+        }
+        same
+    }
+
     /// The replay's `checkPostponedConstructors` and `checkPostponedRecursors`: the file's
     /// constructors and recursors are those that Lean has made.
     fn compare(&mut self, s: &Store, b: &Block) -> Result<(), Stop> {
@@ -2310,14 +2368,7 @@ impl Checker {
             let made = self.decl(s, b.rec_decls[i]);
             let m = file.more as usize;
             let mm = made.more as usize;
-            let at = file.params as usize;
-            let mut same = s.lists[at] as usize == b.rec_lparams.len();
-            let mut k = 0;
-            while same && k < b.rec_lparams.len() {
-                same = s.lists[at + 1 + k] == b.rec_lparams[k];
-                k += 1;
-            }
-            if !same
+            if !self.has_params(s, b.frecs[i], &b.rec_lparams)
                 || s.lists[m] as usize != b.nparams
                 || s.lists[m + 1] as usize != b.nindices[i]
                 || s.lists[m + 2] != self.word(s, mm + 2)
@@ -2327,7 +2378,7 @@ impl Checker {
             {
                 return no;
             }
-            k = 0;
+            let mut k = 0;
             while k < b.norig {
                 if s.lists[m + 5 + k] != b.types[k].name {
                     return no;

@@ -62,6 +62,7 @@ pub fn compare(store: &mut Store, run: &Run, threads: usize, mark: &str) -> Resu
 /// The part of `compare` that the thread `part` does.
 fn ask(store: &Store, plan: &Plan, shares: &Shares, part: usize, run: &Run, mark: &str) -> Result<(Vec<Said>, usize), Stop> {
     let mut checker = checker(store, plan, run)?;
+    checker.kernels = run.kernels;
     let light = plan.light.wait();
     let mut all = Vec::new();
     let mut asked = 0;

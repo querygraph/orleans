@@ -22,7 +22,7 @@ pub struct Tally {
     /// Whether to name each declaration that K2 gives up.
     pub names: bool,
     accepted: u64,
-    /// Of those how many K0 was asked about too and didn't accept.
+    /// How many of those, and of the types of constructors and recursors, K0 was asked about too and didn't accept.
     disputed: usize,
     /// K2's microseconds on what it accepted, and K0's on the same.
     k2: u64,
@@ -49,12 +49,16 @@ impl Tally {
         }
     }
 
-    /// K2 accepted a declaration, and whether K0 did, if it was asked.
-    pub fn accept(&mut self, k2: u64, k0: u64, also_k0: bool) {
+    /// K2 accepted a declaration.
+    pub fn accept(&mut self, k2: u64, k0: u64) {
         self.accepted += 1;
-        self.disputed += !also_k0 as usize;
         self.k2 += k2;
         self.k0 += k0;
+    }
+
+    /// K0 didn't accept what K2 did.
+    pub fn dispute(&mut self) {
+        self.disputed += 1;
     }
 
     pub fn disputed(&self) -> usize {

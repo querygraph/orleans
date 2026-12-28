@@ -25,7 +25,7 @@
 //! `K2::v438` and for levels, which K2 always compares completely (DESIGN.md 19).
 
 use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
-use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, COPIED, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF, SMALL};
+use crate::heap::{larger, Down, Frame, Heap, OfBlock, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, COPIED, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF, SMALL};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{EQUAL, EQUAL_EAGERLY, Fields, NOT_EQUAL, Pairs};
 use crate::level::{Levels, Stop};
@@ -385,6 +385,16 @@ impl K2 {
         self.try_decl(s, env, d, place)
     }
 
+    /// Whether K2 accepts the type of the constructor or recursor `d` of the block at `place`. K0 has seen that each constant which the type
+    /// names is before the block, or is of the block and among `of_block`.
+    pub fn type_in_block(&mut self, s: &Store, env: &Env, d: usize, place: u32, of_block: OfBlock, budget: u64) -> bool {
+        self.sound = true;
+        self.heap.of_block = of_block;
+        let yes = self.decl(s, env, d, place, budget);
+        self.heap.of_block = OfBlock::Nothing;
+        yes
+    }
+
     /// Whether it gave the last declaration up because its budget was spent, and not because it met
     /// something that it leaves to K0.
     pub fn has_spent_all(&self) -> bool {
@@ -447,6 +457,10 @@ impl K2 {
         let sub = self.heap.own_params(s, decl.params)?;
         let ty = self.heap.eval_closed(s, env, decl.ty, sub, true)?;
         let level = self.check_type(s, env, ty, 0)?;
+        if decl.kind == DeclKind::Ctor || decl.kind == DeclKind::Rec {
+            // Nothing else of these is asked here (`type_in_block`).
+            return Ok(());
+        }
         if decl.kind == DeclKind::Thm && level != 0 {
             return Err(self.fail(12));
         }

@@ -3527,7 +3527,7 @@ impl Checker {
         let yes = self.k2.decl(s, env, d, self.limit, self.budget);
         let took = self.tally.since(start);
         if yes && self.kernels == Kernels::K2First {
-            self.tally.accept(took, 0, true);
+            self.tally.accept(took, 0);
             return Ok(());
         }
         if !yes && self.k2_alone && self.k2.has_spent_all() {
@@ -3539,13 +3539,8 @@ impl Checker {
         let r = self.check_plain_k0(s, env, d);
         let k0_took = self.tally.since(start);
         if yes {
-            // Once another declaration has failed, K0 stops wherever it is. Where its patience is at an end, both
-            // are asked again later.
-            let agreed = r.is_ok() || env.is_moot(self.limit) || self.is_left();
-            self.tally.accept(took, k0_took, agreed);
-            if !agreed {
-                eprintln!("K2 accepted what K0 doesn't: {}", name_text(s, decl.name));
-            }
+            self.tally.accept(took, k0_took);
+            self.compare_with_k2(s, env, d, r.is_ok());
         } else {
             self.tally.give_up(self.k2.reason, took, k0_took);
             if self.tally.names {
@@ -3553,6 +3548,16 @@ impl Checker {
             }
         }
         r
+    }
+
+    /// K0 was asked too about something of the declaration `d` that K2 accepted.
+    pub fn compare_with_k2(&mut self, s: &Store, env: &Env, d: usize, accepts: bool) {
+        // Once another declaration has failed, K0 stops wherever it is. Where its patience is at an end, both
+        // are asked again later.
+        if !accepts && !env.is_moot(self.limit) && !self.is_left() {
+            self.tally.dispute();
+            eprintln!("K2 accepted what K0 doesn't: {}", name_text(s, s.decls[d].name));
+        }
     }
 
     pub fn check_plain_k0(&mut self, s: &Store, env: &Env, d: usize) -> Result<(), Stop> {
