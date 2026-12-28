@@ -10,7 +10,7 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 40] = [
+const CASES: [(&str, &str); 48] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
@@ -22,6 +22,14 @@ const CASES: [(&str, &str); 40] = [
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
     ("bad_classes_too_large", include_str!("cases/bad_classes_too_large.ndjson")),
+    ("bad_domain", include_str!("cases/bad_domain.ndjson")),
+    ("bad_domain_alone", include_str!("cases/bad_domain_alone.ndjson")),
+    ("bad_domain_no_type", include_str!("cases/bad_domain_no_type.ndjson")),
+    ("bad_eager_closed_pair", include_str!("cases/bad_eager_closed_pair.ndjson")),
+    ("bad_eager_closed_reduct", include_str!("cases/bad_eager_closed_reduct.ndjson")),
+    ("bad_eager_hidden", include_str!("cases/bad_eager_hidden.ndjson")),
+    ("bad_eager_pair", include_str!("cases/bad_eager_pair.ndjson")),
+    ("bad_eager_reduct", include_str!("cases/bad_eager_reduct.ndjson")),
     ("bad_endless_behind_quick", include_str!("cases/bad_endless_behind_quick.ndjson")),
     ("bad_endless_behind_slow", include_str!("cases/bad_endless_behind_slow.ndjson")),
     ("bad_field_too_large", include_str!("cases/bad_field_too_large.ndjson")),
@@ -219,11 +227,14 @@ fn what_a_second_try_finds_is_not_the_next_ones() {
 
 /// True, but Lean needs a number for each that is too large, and K2 doesn't meet it (DESIGN.md 17.8). A change that
 /// ends one of them is welcome, and takes it from the list there too.
-const LEFT: [(&str, &str); 5] = [
+const LEFT: [(&str, &str); 8] = [
     ("by_argument", include_str!("cases/left/bad_by_argument.ndjson")),
     ("by_function", include_str!("cases/left/bad_by_function.ndjson")),
     ("by_let", include_str!("cases/left/bad_by_let.ndjson")),
+    ("by_let_eagerly", include_str!("cases/left/bad_by_let_eagerly.ndjson")),
+    ("by_order", include_str!("cases/left/bad_by_order.ndjson")),
     ("by_proof", include_str!("cases/left/bad_by_proof.ndjson")),
+    ("by_rule_k", include_str!("cases/left/bad_by_rule_k.ndjson")),
     ("by_variable", include_str!("cases/left/bad_by_variable.ndjson")),
 ];
 

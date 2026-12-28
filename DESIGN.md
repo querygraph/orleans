@@ -829,7 +829,13 @@ type only to recognize that very type again (`proof_class` reads it too, and onl
 things, so that says only that it costs nothing that shows.
 
 A pair has a left and a right, since the comparison has them: the variable of two binders gets the left one's type here, and the right one's in Lean. Lean's own sets of pairs don't tell the sides apart, but they end with the
-declaration, and K2's last for a session. For the same reason a pair that was found equal while `eagerReduce` was compared counts only there, and a second try (17.7) has a session to itself.
+declaration, and K2's last for a session. For the same reason a second try (17.7) has a session to itself, and so has a declaration in which `eagerReduce` meets a variable: there numbers are computed in terms with variables too, so more is equal and
+reduces further than others find, and Lean may meet a number on the way that they never met. Nor does anything count under it that was found equal without it, so whoever compares two function types under it comes to the variables
+again. What a closed value keeps doesn't say that there was a variable, and the one rule that compares anything for it is K. So `K2::by_rule_k` remembers that a closed value was reduced by this rule after a comparison with a variable or by a kept
+pair, and from then on a declaration with `eagerReduce` leaves the session. None of the 6,288 declarations of Mathlib that use it has a variable there, and 12 come after such a comparison. (A session for each of them would cost 13 G instructions.)
+That leaves one way: where the rule was used under a binder, to find a closed value's type, whether it is a proof, or whether a type has one value only, nothing remembers it (`left/bad_by_rule_k` for the first, 17.8). To remember every comparison with a variable closes it, but then 508 declarations of Mathlib need
+a session to themselves, and that takes 2.5 G instructions more, 1.5%. Two cheaper forms of it weren't: to let others follow in the new session where nothing speaks against it (0.1 G less), and a second K2 for these declarations, so that the first
+keeps its session (0.4 G more, since the mark stays there too, and more declarations have to go aside). What is wanted is a mark at the value, an open one's too, which whoever reads it hands on.
 
 A third value is still there in the rules themselves, as the last four rows of the table below show: whatever stands for a variable brings its own type along, and not the one that the binder names.
 
@@ -844,7 +850,7 @@ What K2 does by this claim, and what it would have to give up without it:
 | the arguments of two applications of an abbreviation are compared before it is unfolded, if either has variables | only for a definition of a regular height, as Lean does |
 | two functions of one term are equal if what they hold is | down the binders |
 | a function is checked against the wanted type down the binders of both | the function's own type is made and compared |
-| a variable has the type that the function gives it, and not the wanted one; of two binders, or in eta, the left one's | the wanted one while the two types are compared, and so the right one's |
+| a variable has the type that the function gives it, and not the wanted one; of two binders the left one's, and in eta the function's | the wanted one while the two types are compared, and so the right one's |
 | the result of a function that is written out, at an argument, has the type that follows from the argument's own | the one that follows from the type that the function names |
 | so has the body of a `let`, from the value's own type | the one that the `let` names |
 | two proofs that are arguments of one head, or fields of a structure, aren't compared, nor are their types (17.7, 8) | their types are |
@@ -855,7 +861,7 @@ All 20 files hold by Lean 4.37 already for a proposition with eta and for one wi
 
 `check` finds a value's type and sets `OK` once every part is checked as Lean's `infer_type_core` does.
 `check_against` checks a value to have a type: a function goes down its binders and the wanted type's
-together (section 16.3, point 3), and a domain that is the wanted one as a value isn't checked again.
+together (section 16.3, point 3). Each of its domains is checked to be a type: `OK` alone says that a value is well typed, and not that it is one.
 
 6. **Arguments.** Each argument is checked by itself first; then `fitting` walks the function's type and
    needs one comparison of numbers for an argument whose type is the wanted one, found without making the
@@ -920,6 +926,9 @@ in the Arena for eight hours, accepts all ten. Known to be left, all of them tru
 - two abbreviations with a variable in them, of which Lean unfolds both before it looks at their arguments, and then has a power without variables; K2 compares the arguments;
 - an abbreviation that unfolds to a function or a function type with the power inside it, as `g n := fun _ => 2 ^ n`: K2 compares what the two functions hold, two equal
   numbers, and never makes the power (found in Astra's review);
+- two applications of something that can't be unfolded, as arguments of a definition: Lean compares their arguments from the first on and meets a power, K2 from the last on, finds that these differ, and unfolds the definition, which has no
+  use for them (`left/bad_by_order`);
+- an argument that is a variable of a `let` whose value begins with `eagerReduce`: K2 has the value, and compares as `eagerReduce` says, and Lean looks at the argument as it is written (`left/bad_by_let_eagerly`);
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
 - `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps;
 - `big + 1 = big + (0 + 1)`, where `big` comes to `2 ^ (2 ^ 40)` by a recursion of more than 512 steps: K0 stops on the way, doesn't know that there is a power at its end, and
@@ -930,8 +939,11 @@ in the Arena for eight hours, accepts all ten. Known to be left, all of them tru
 One form more is closed since: `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two
 functions hold the same, so K2 had them in one class of equal values (17.4), said yes to the third, and never made the power. The type that a function keeps could do the same. The three may stand in one declaration, or in three
 that the same thread checks in one session, so with several threads the answer could change from run to run (found in the second Claude's review, 17.9; `cli/src/cases/bad_joined*.ndjson`). `cdbd67e` and `a22effb`, which were in the Arena, accept it.
-The repair left two smaller ways for one declaration to help another, which the next review found: a pair counted for both of its sides (`bad_other_way_round`), and what a second try finds on its short ways lasted for the session
-(`bad_after_second_try`).
+The repair left smaller ways for one declaration to help another. The next review found two: a pair counted for both of its sides (`bad_other_way_round`), and what a second try finds on its short ways lasted for the session
+(`bad_after_second_try`). The one after that found three more, all of them older. A function whose domain was the wanted one as a value was `OK` without a look at that domain, also for whoever met it later without that type (`bad_domain`).
+What was found equal without `eagerReduce` counted under it (`bad_eager_pair`, `bad_eager_closed_pair`). And what `core` keeps didn't say whether it was found under it (`bad_eager_reduct`, `bad_eager_hidden`), nor what a closed value keeps of a comparison for rule K (`bad_eager_closed_reduct`).
+All of these are closed. One way is still known by which one declaration helps another past a number, because closing it costs 1.5% on Mathlib (17.4): what rule K found under a binder of a closed value, met again by a declaration
+that uses `eagerReduce`: its type (`left/bad_by_rule_k`), whether it is a proof, or whether a type has one value only.
 
 *False statements* could get through in five ways until 28 December. In each, something was counted in fewer bits than there could be of it, and one thing was taken for another. The same reader found four of them by reading the code, and I found the
 last when I went through every conversion to fewer bits. The first takes a small file, and the others more memory than the Arena's machine has.
@@ -959,13 +971,13 @@ For the same reason nobody goes down the binders of a recursor, or makes a term 
 make K0 read past its arrays and crash (`bad_short_recursor`).
 
 For a file with one of the forms that are left the answer could differ from run to run where a comparison takes about as many steps as it is given: 500,000 for a declaration, and within that 256 for the arguments of an abbreviation if a function is
-among them. How many it takes depends on what the session holds. K0 alone refuses the first three of the list, and the five by a third type.
+among them, for what two functions of one term hold, and for a closed operation that is no power, product or shift. How many it takes depends on what the session holds. With `left/bad_by_rule_k` it depends on whether one thread checks both declarations in one session. K0 alone refuses the first four of the list, and the five by a third type.
 
 ### 17.9 Sessions and the order of work
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
-the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but only for the same two values on the same sides, and what it says of them it would find again, if it takes no more steps than it is given (17.8). Anything that isn't accepted there is checked again in Lean's order of replay,
+the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but it would find the same again, if it takes no more steps than it is given (17.8). Whatever wouldn't hold for that has a session to itself, but for `left/bad_by_rule_k` (17.4). Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for

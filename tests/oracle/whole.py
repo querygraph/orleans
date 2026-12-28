@@ -413,7 +413,7 @@ def joined(f):
     f.definition("g", f.pi(nat, nat, nat), f.fun(nat, nat, f.huge(f.var(1))), hints=REGULAR)
     f.definition("h", f.pi(nat, nat, nat), f.fun(nat, f.const("M"), f.huge(f.var(1))), hints=REGULAR)
     f.axiom("F", f.pi(f.pi(nat, nat), f.prop))
-    a, b = f.number(HUGE), f.of("Nat.add", f.number(HUGE - 1), f.number(1))
+    f.a_side, f.b_side = a, b = f.number(HUGE), f.of("Nat.add", f.number(HUGE - 1), f.number(1))
     f.x, f.y, f.z = (f.of("F", f.of(*of)) for of in (("g", a), ("g", b), ("h", b)))
     f.axiom("ax", f.x), f.axiom("ay", f.y)
 
@@ -508,6 +508,166 @@ def bad_after_second_try(f):
     f.theorem("two", f.of("N", y), f.const("n2"))
 
 
+@case
+def bad_domain(f):
+    # In both, the function is the one value `fun r : R Z ax => q`. In `one` it is checked against a type whose domain is the function's own as a
+    # value, for `x` is `ax` there and a proof of `Y`. In `two` it stands alone, and `ax` is a proof of `X`: Lean needs the power for `R Z ax`.
+    related(f)
+    rz = lambda x: f.of(f.const("R", [0]), f.z, x)
+    f.axiom("q", f.Pb)
+    f.axiom("use", f.pi(f.y, f.pi(rz(f.var(0)), f.Pb), f.Pa))
+    f.axiom("k", f.pi(f.y, rz(f.var(0))))
+    function = f.fun(rz(f.var(0)), f.const("q"))
+    let = lambda type, body: f.expr(letE={"name": f.name("x"), "type": type, "value": f.const("ax"), "body": body, "nondep": False})
+    two = let(f.x, f.of(function, f.of("k", f.var(0))))
+    heavier(f, "one", f.Pa, let(f.y, f.of("use", f.var(0), function)))
+    f.theorem("two", f.Pb, two)
+
+
+@case
+def bad_domain_no_type(f):
+    # Whether `S y` is a type Lean asks only for the domain in `two`. For that it computes `Eq.rec` at `y`, which it may if `h B` and `g B` are equal, and
+    # takes the type of `y` as `ax` has it: `h B` and `g A`. `one` says of `D ax` no more than that it is well typed.
+    joined(f)
+    equality(f)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    line = pi(nat, nat)
+    eq = lambda *sides: of(f.const("Eq", [f.one]), line, *sides)
+    ga, gb, hb = of("g", f.a_side), of("g", f.b_side), of("h", f.b_side)
+    y = eq(hb, gb)
+    two = f.level(succ=f.one)
+    f.definition("S", pi(y, f.type), fun(y, of(f.const("Eq.rec", [two, f.one]), line, hb, fun(line, eq(hb, x(0)), f.type), f.prop, gb, x(0))), hints=REGULAR)
+    f.axiom("ap", eq(hb, ga))
+    f.axiom("D", pi(y, of("S", x(0))))
+    f.axiom("T", pi(y, of("S", x(0)), f.prop))
+    f.axiom("t", pi(y, of("S", x(0)), of("T", x(1), x(0))))
+    f.axiom("q", f.Pb)
+    f.axiom("use", pi(y, pi(of("D", x(0)), f.Pb), f.Pa))
+    d = of("D", f.const("ap"))
+    last = of("use", f.const("ap"), fun(d, f.const("q")))
+    heavier(f, "one", of("T", f.const("ap"), d), of("t", f.const("ap"), d))
+    f.theorem("two", f.Pa, last)
+
+
+@case
+def bad_domain_alone(f):
+    related(f)
+    rz = lambda x: f.of(f.const("R", [0]), f.z, x)
+    f.axiom("q", f.Pb)
+    f.axiom("use", f.pi(f.y, f.pi(rz(f.var(0)), f.Pb), f.Pa))
+    f.theorem("asked", f.Pa, f.of("use", f.const("ax"), f.fun(rz(f.const("ax")), f.const("q"))))
+
+
+def eagerly(f):
+    """Lean's `eagerReduce`, which computes with numbers in terms that have variables too while its type is compared."""
+    w = f.name("w")
+    f.lw = f.level(param=w)
+    s, n = f.sort(f.lw), f.name("eagerReduce")
+    f.put({"def": {"all": [n], "hints": "abbrev", "levelParams": [w], "name": n, "safety": "safe",
+                   "type": f.pi(s, f.var(0), f.var(1)), "value": f.fun(s, f.var(0), f.var(0))}})
+    f.eagerly = lambda p, x: f.of(f.const("eagerReduce", [0]), p, x)
+
+
+@case
+def bad_eager_pair(f):
+    # `one` finds the two powers equal by their exponents. In `two` Lean computes both, though they have a variable.
+    f.nat()
+    eagerly(f)
+    nat = f.const("Nat")
+    f.definition("c", f.pi(nat, nat), f.fun(nat, f.number(HUGE)), hints=REGULAR)
+    f.definition("d", f.pi(nat, nat), f.fun(nat, f.of("Nat.add", f.number(HUGE - 1), f.number(1))), hints=REGULAR)
+    at = lambda g: f.of("N", f.huge(f.of(g, f.var(0))))
+    f.axiom("n", f.pi(nat, at("c")))
+    f.axiom("use", f.pi(nat, at("d"), f.Pb))
+    two = f.pi(nat, f.Pb), f.fun(nat, f.of("use", f.var(0), f.eagerly(at("c"), f.of("n", f.var(0)))))
+    heavier(f, "one", f.pi(nat, at("d")), f.const("n"))
+    f.theorem("two", *two)
+
+
+@case
+def bad_eager_closed_pair(f):
+    # The same with nothing that has a variable until somebody goes under a binder: `one` has done so.
+    f.nat()
+    eagerly(f)
+    nat = f.const("Nat")
+    f.definition("c", f.pi(nat, nat), f.fun(nat, f.number(HUGE)), hints=REGULAR)
+    f.definition("d", f.pi(nat, nat), f.fun(nat, f.of("Nat.add", f.number(HUGE - 1), f.number(1))), hints=REGULAR)
+    all_ = lambda g: f.pi(nat, f.of("N", f.huge(f.of(g, f.var(0)))))
+    f.axiom("n", all_("c"))
+    f.axiom("use", f.pi(all_("d"), f.Pb))
+    two = f.of("use", f.eagerly(all_("c"), f.const("n")))
+    heavier(f, "one", all_("d"), f.const("n"))
+    f.theorem("two", f.Pb, two)
+
+
+def equality(f):
+    """`Eq` of Lean's prelude, with its recursor, which has rule K."""
+    u, v = f.name("u"), f.name("u_1")
+    lu, lv = f.level(param=u), f.level(param=v)
+    su, x, of, pi, fun = f.sort(lu), f.var, f.of, f.pi, f.fun
+    eq, refl = f.const("Eq", [lu]), f.const("Eq.refl", [lu])
+    n, c = f.name("Eq"), f.name("Eq.refl")
+    motive = pi(x(1), of(eq, x(2), x(1), x(0)), f.sort(lv))
+    minor = of(x(0), x(1), of(refl, x(2), x(1)))
+    f.put({"inductive": {
+        "types": [{"all": [n], "ctors": [c], "hasEta": False, "hasLargeElim": True, "hasProjections": False, "isImpredicative": False,
+                   "isK": True, "isRec": False, "isUnsafe": False, "levelParams": [u], "name": n, "numIndices": 1, "numNested": 0,
+                   "numParams": 2, "type": pi(su, x(0), x(1), f.prop)}],
+        "ctors": [{"cidx": 0, "induct": n, "isUnsafe": False, "levelParams": [u], "name": c, "numFields": 0, "numParams": 2,
+                   "type": pi(su, x(0), of(eq, x(1), x(0), x(0)))}],
+        "recs": [{"all": [n], "isUnsafe": False, "k": True, "levelParams": [v, u], "name": f.name("Eq.rec"), "numIndices": 1, "numMinors": 1,
+                  "numMotives": 1, "numParams": 2, "rules": [{"ctor": c, "nfields": 0, "rhs": fun(su, x(0), motive, minor, x(0))}],
+                  "type": pi(su, x(0), motive, minor, x(3), of(eq, x(4), x(3), x(0)), of(x(3), x(1), x(0)))}]}})
+
+
+def by_rule_k(f, a, b):
+    """5 by `Eq.rec` at `q x : a x = b x`, which computes if the two are equal. `a` and `b` make the sides, for a variable so many binders out."""
+    nat, x, of = f.const("Nat"), f.var, f.of
+    same = lambda *sides: of(f.const("Eq", [f.one]), nat, *sides)
+    f.axiom("q", f.pi(nat, same(a(0), b(0))))
+    return of(f.const("Eq.rec", [f.one, f.one]), nat, a(0), f.fun(nat, same(a(1), x(0)), nat), f.number(5), b(0), of("q", x(0)))
+
+
+@case
+def bad_eager_reduct(f):
+    # With `eagerReduce` both sides of `q x` are computed, 10 and 10, and what stands on it is 5. Without, Lean compares what is multiplied, and
+    # there meets the power.
+    related(f)
+    eagerly(f)
+    equality(f)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    f.definition("e", pi(nat, nat), fun(nat, f.number(2)), hints=REGULAR)
+    f.definition("five", pi(pi(nat, nat), nat), fun(pi(nat, nat), f.number(5)), hints=REGULAR)
+    a = lambda k: of("Nat.mul", of("e", x(k)), of("five", of("g", f.number(HUGE))))
+    b = lambda k: of("Nat.mul", of("e", x(k)), of("five", of("h", of("Nat.add", f.number(HUGE - 1), f.number(1)))))
+    v, five = by_rule_k(f, a, b), of("N", f.number(5))
+    f.axiom("n", five)
+    f.axiom("use", pi(nat, of("N", v), f.Pb))
+    heavier(f, "one", pi(nat, f.Pb), fun(nat, of("use", x(0), f.eagerly(five, f.const("n")))))
+    f.theorem("two", pi(nat, of("N", v)), fun(nat, f.const("n")))
+
+
+@case
+def bad_eager_hidden(f):
+    # What stands on `q x` doesn't compute: 1 isn't 2. To find that with `eagerReduce`, Lean computes a power first. Without, it doesn't, and what is
+    # kept of that says that there is nothing to compute. A power stands on either side of the 1, for K2 begins at the last argument.
+    related(f)
+    eagerly(f)
+    equality(f)
+    nat, x, of, pi, fun, lit = f.const("Nat"), f.var, f.of, f.pi, f.fun, f.number
+    f.definition("c", pi(nat, nat), fun(nat, lit(HUGE)), hints=REGULAR)
+    f.definition("d", pi(nat, nat), fun(nat, of("Nat.add", lit(HUGE - 1), lit(1))), hints=REGULAR)
+    f.axiom("s", pi(nat, nat, nat, nat))
+    a = lambda k: of("s", f.huge(of("c", x(k))), lit(1), f.huge(of("c", x(k))))
+    b = lambda k: of("s", f.huge(of("d", x(k))), lit(2), f.huge(of("d", x(k))))
+    v = by_rule_k(f, a, b)
+    f.definition("v", pi(nat, nat), fun(nat, v), hints=REGULAR), f.definition("w", pi(nat, nat), fun(nat, v), hints=REGULAR)
+    f.axiom("m", pi(nat, of("N", of("v", x(0))))), f.axiom("n", pi(nat, of("N", of("w", x(0)))))
+    f.axiom("use", pi(nat, of("N", v), f.Pb))
+    heavier(f, "one", pi(nat, of("N", v)), f.const("m"))
+    f.theorem("two", pi(nat, f.Pb), fun(nat, of("use", x(0), f.eagerly(of("N", of("w", x(0))), of("n", x(0))))))
+
+
 # K2 takes these, by a third type: a value has its own type, and not the one that it was wanted to have.
 
 
@@ -544,6 +704,83 @@ def bad_by_proof(f):
     related(f)
     f.axiom("S", f.pi(f.y, f.prop))
     f.by(f.of("S", f.const("ax")), f.of("S", f.const("az")))
+
+
+@case
+def bad_eager_closed_reduct(f):
+    # `one` finds that `Eq.rec` at `e` computes, for the two functions are equal by the exponents. In `two` Lean finds that again, while
+    # `eagerReduce` is compared, and computes both powers. What is kept of it is what it computes to, which doesn't say how.
+    f.nat()
+    equality(f)
+    eagerly(f)
+    nat, x, of, pi, fun, five = f.const("Nat"), f.var, f.of, f.pi, f.fun, f.of("N", f.number(5))
+    f.definition("c", pi(nat, nat), fun(nat, f.number(HUGE)), hints=REGULAR)
+    f.definition("d", pi(nat, nat), fun(nat, of("Nat.add", f.number(HUGE - 1), f.number(1))), hints=REGULAR)
+    line, power = pi(nat, nat), lambda g: fun(nat, f.huge(of(g, x(0))))
+    eq = lambda *sides: of(f.const("Eq", [f.one]), line, *sides)
+    f.axiom("e", eq(power("c"), power("d")))
+    rec = of(f.const("Eq.rec", [f.one, f.one]), line, power("c"), fun(line, eq(power("c"), x(0)), nat), f.number(5), power("d"), f.const("e"))
+    f.axiom("n", five)
+    f.axiom("use", pi(of("N", rec), f.Pb))
+    two = of("use", f.eagerly(five, f.const("n")))
+    heavier(f, "one", of("N", rec), f.const("n"))
+    f.theorem("two", f.Pb, two)
+
+
+@left
+def bad_by_rule_k(f):
+    # `T x` has the type `Prop` by `Eq.rec` at `q x`, so whether `P` is a proposition takes the two powers, under its binder. `one` finds that by the
+    # exponents, and K2 keeps it. In `two` the proofs of `P` are compared under `eagerReduce`, and Lean computes the powers.
+    f.nat()
+    equality(f)
+    eagerly(f)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    f.definition("c", pi(nat, nat), fun(nat, f.number(HUGE)), hints=REGULAR)
+    f.definition("d", pi(nat, nat), fun(nat, of("Nat.add", f.number(HUGE - 1), f.number(1))), hints=REGULAR)
+    eq = lambda *sides: of(f.const("Eq", [f.one]), nat, *sides)
+    power = lambda g, k: f.huge(of(g, x(k)))
+    f.axiom("q", pi(nat, eq(power("c", 0), power("d", 0))))
+    kind = of(f.const("Eq.rec", [f.level(succ=f.one), f.one]), nat, power("c", 0), fun(nat, eq(power("c", 1), x(0)), f.type), f.prop, power("d", 0),
+              of("q", x(0)))
+    f.axiom("T", pi(nat, kind))
+    p = pi(nat, of("T", x(0)))
+    f.axiom("S", pi(p, f.prop))
+    f.axiom("p1", p), f.axiom("p2", p)
+    f.axiom("s1", of("S", f.const("p1")))
+    f.axiom("use", pi(of("S", f.const("p2")), f.Pb))
+    two = of("use", f.eagerly(of("S", f.const("p1")), f.const("s1")))
+    heavier(f, "one", of("S", f.const("p2")), f.const("s1"))
+    f.theorem("two", f.Pb, two)
+
+
+@left
+def bad_by_let_eagerly(f):
+    # The argument of `use` is a variable, whose value begins with `eagerReduce`. Lean looks at the argument as it is written, and compares without.
+    # There it computes both sides first, and meets the power. K2 has the value.
+    joined(f)
+    eagerly(f)
+    nat, x, of, pi, fun = f.const("Nat"), f.var, f.of, f.pi, f.fun
+    f.definition("two", pi(nat, nat), fun(nat, f.number(2)), hints=REGULAR)
+    f.definition("five", pi(pi(nat, nat), nat), fun(pi(nat, nat), f.number(5)), hints=REGULAR)
+    side = lambda g, k: of("N", of("Nat.mul", of("two", x(k)), of("five", g)))
+    a, b = f.a_side, f.b_side
+    f.axiom("n", pi(nat, side(of("g", a), 0)))
+    f.axiom("use", pi(nat, side(of("h", b), 0), f.Pb))
+    value = f.eagerly(side(of("g", a), 0), of("n", x(0)))
+    body = f.expr(letE={"name": f.name("z"), "type": side(of("g", a), 0), "value": value, "body": of("use", x(1), x(0)), "nondep": False})
+    f.theorem("asked", pi(nat, f.Pb), fun(nat, body))
+
+
+@left
+def bad_by_order(f):
+    # Nothing in `G` can be unfolded. There Lean compares the first arguments first, and meets the power. K2 begins at the last, 1 and 2, and then
+    # unfolds `f`, which is 5 whatever it gets.
+    joined(f)
+    nat, number = f.const("Nat"), f.number
+    f.axiom("G", f.pi(f.pi(nat, nat), nat, nat))
+    f.definition("f", f.pi(nat, nat), f.fun(nat, number(5)), hints=REGULAR)
+    at = lambda g, k: f.of("N", f.of("f", f.of("G", g, number(k))))
+    f.by(at(f.of("g", number(HUGE)), 1), at(f.of("h", f.of("Nat.add", number(HUGE - 1), number(1))), 2))
 
 
 @case
