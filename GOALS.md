@@ -1623,7 +1623,8 @@ small limits for the checks (`tools/small-limits.sh`). Together, what was repair
 *Four faults that let nothing false through* came up in the same reading. A recursor with fewer binders than it says made K0 read past its arrays, and a constructor that claims billions of fields took all memory (DESIGN.md 17.8). A name of
 200,000 parts, in a right file of 9 MB, used up a thread's stack. And the reader took 64 zero bytes for the words of a function's line, because the empty places of its table hold zeros: Lean refuses that file, and we checked what we read there and
 accepted it. All four are mended, and each has a test that fails without the repair. Twenty thousand files with random damage had come to none of them, so what a test puts into a file has to come from the program's own tables and counts too.
-One of the kind is left for the next version: a malformed line with `rules` within `rules`, some thousands deep, uses up the stack, where Lean refuses the line.
+Two more were found too late for that version. A malformed line with `rules` within `rules`, some thousands deep, used up the stack. And where a constructor has more universe parameters than its type, K2, which takes it at the type's levels, read past the end of a list
+(a second Claude found that by reading). Lean refuses both files, and so do we now.
 
 *What looks for such faults now.* `a22effb` had passed every check of ours. Twice since then the whole set has run on what comes after it, the second time on the very program, and beside it four new checks:
 
@@ -1637,7 +1638,11 @@ One of the kind is left for the next version: a malformed line with `rules` with
 - *Inductive types at random*, 23,845 blocks near the border of what is allowed, and 1,867 small ones with every choice of the flags of format 3.2: there K0 is alone. Lean says the same of each, but for 207 that Orleans declines, because they name a recursor that the file leaves out.
 - *Changed blocks of a real library.* The same reader's second generator copies the inductive types of Lean's library with one change each, among them two blocks made one and a type nested once or twice in others. `orleans compare` and `tools/each.lean` ask about each by itself.
   Of 29,493, K0 accepted 21 that Lean refuses: a type nested in another whose constructor is private. Lean names the copied constructor by its type's name in it, a private one hasn't that and keeps its own, and that is declared already. K0 refuses it now too (`is_named_after`).
-  Nothing false came through this. One block more is declined, where Lean compares the names of `let`s, which a term of ours doesn't keep.
+  Nothing false came through this. One block more is declined, where Lean compares the names of `let`s, which a term of ours doesn't keep. Of 15,659 more, each with one change in its recursors or in its numbers, Orleans accepts 2,727, all of them with Lean, and declines two that Lean accepts, which are
+  marked unsafe.
+- *Wrong records.* 5,236 blocks, all but 298 with one wrong number, flag, list or term, and behind each some theorems that compute by it, 24,949 in all. Nothing may crash or go on for ever there, and nothing does. 29 of the blocks get another answer than Lean's: 14 are marked unsafe and
+  declined, and in 15 a recursor has another name than Lean would give it, which `orleans compare` doesn't look at and `check` does.
+- *The short plan too.* K2 works in the file's order only if the file brings what the kernel itself knows, `String` among it, first (`Known::brought_in`). The reader's own prelude had no `String`. So most of its sets had gone through Lean's order only, and we ran them again with one.
 
 *What a check costs others.* Six files of ours make Orleans take memory without end, 4 GB in 15 s, and Lean too, in 100 s: `2 ^ 64 % second x 7` with a variable `x`, where Lean goes through the definition of `%`. `a22effb` does the same. Several of them side by side ran the VM
 out of memory twice, at 02:47 and 03:12 on 28 December, and everybody's cached files with it. So whatever may take all memory runs under a limit, one for each process.
@@ -1666,9 +1671,12 @@ time went by meanwhile, 6.9 of them in Linux. For more than half of the huge pag
 Without any huge page a run on our VM needs 30% more processor time. The Arena runs its tests by name, and its 16 GB are full of files when `cedar`, the first large one, begins: 149 refused there, 147 for `con-leche`, 1,121 for `cslib`. None is refused
 after `mathlib` has ended and left its memory free. So the next thing to try is to give a file's pages back once they are read (DESIGN.md 18.5).
 
-**The version after it, 2026-12-28, 04:00** (version 2026-12-28.1 in the Arena). It closes the five ways to a false statement and the four faults with malformed files, and the last test with one right answer is accepted. Everything that `a22effb` was checked with ran on this very
+**The version after it, 2026-12-28, 04:00** (`ece6885`, version 2026-12-28.1 in the Arena, pull request 639). It closes the five ways to a false statement and the four faults with malformed files, and the last test with one right answer is accepted. Everything that `a22effb` was checked with ran on this very
 program, and the four new checks above on it or on trial builds of the same kernels. It takes 168.8 G instructions on Mathlib by our counter, 1.5% more. Its time isn't measured: so small a difference is lost among the runs. Known and left: true statements with numbers past Lean's limit (DESIGN.md 17.8), a few of format
-3.1 (19.3), and the nested `rules`.
+3.1 (19.3), and two crashes on malformed files (above).
+
+**The next version, 2026-12-28, 06:32.** It has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It takes 163.2 G instructions on
+Mathlib with two threads, where the version before takes 168.6. Everything that one was checked with ran on this very program, and the two new sets above; nothing is accepted that Lean refuses. Its time isn't measured.
 
 **A better order, 2026-12-28, 04:50.** How much K2 finds again depends on which records follow each other on a thread. In the order of the types of their first eight variables Mathlib takes 161.9 G instructions on one thread, by namespace, as we had it,
 166.4 G, and as the file has them 174.4 G (DESIGN.md 17.9). With runs of up to 16,384 records and not 1,024, four threads take 164.8 G; they took 171.5 G. What is checked while the file arrives still goes in the file's order. That costs some 3 G when the
@@ -1690,6 +1698,9 @@ structure's fields three times from nothing, as Lean does: for the constructor, 
 2^15 and 2^14 values 67.1, 65.5, 65.0 and 66.6; an application that knows the first copy of its argument 65.7; that with four more small changes 66.3. All are quicker than the base, the smallest as much as the largest. So the base was
 unlucky, or lies badly in the memory for code, and none of them has shown that it is worth its lines. Nor does it help to check only large declarations while the file arrives: with those of 64, 256 and 1,024 rows or more, Mathlib at 1.3 GB a second
 takes 9.5 to 10.2, 9.5 to 9.8 and 10.1 to 10.7 s, and 9.0 to 9.9 with all.
+Three more on 28 December, on one or two threads and beside other work: a mark at each application whose head is a constant, so that the constant's own row needn't be read (checking takes 57.4 and 55.9 s, and 56.6 and 57.0 without), a look over a declaration's rows before it is checked (58.3 and 60.1 s),
+and a look over the parts of the next 64 applications before their rows are made (reading takes 7.10 s, and 7.16 without, for 0.7% more instructions). The machine code shows the waiting at just these reads, but the processor already does other work meanwhile. By the new order of the
+records, sessions of 2^17, 2^19 and 2^20 values take 1.8% more, 1.0% and 1.7% fewer instructions than those of 2^18.
 
 **Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
 
