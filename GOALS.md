@@ -782,10 +782,10 @@ Arena's expected outcome is the test, not Lean's verdict, for that folder.
 
 `kernel/src/pins.rt` is the check Lean leaves out, on only with
 `--lean=format` (`--lean=4.37` and `--lean=4.38` stay Lean's verdict). For
-each of 36 native names that a file declares, a print of its
+each of 40 native names that a file declares, a print of its
 declaration and of all that its meaning rests on (types, and values of
 definitions; not proofs, opaque values, binder names or hints) has to be
-one of 78 taken from Lean's own library of 4.34 to 4.38 (seven releases; `tests/arena/pins.txt`)
+one of 85 taken from Lean's own library of 4.34 to 4.38 (seven releases; `tests/arena/pins.txt`)
 (`orleans pins FILE` prints them). Otherwise the file is rejected if it
 says Lean 4.34 to 4.38, and for another Lean it is declined unless the
 kernel rejects it anyway. Until 28 December the print was two 64-bit sums, and
@@ -795,7 +795,7 @@ without Orleans, and says the same of the libraries of all seven releases and of
 3,310 test files (the Arena's, the proposed ones and lojok's) that both can read; old
 and new prints tell the same releases apart. For a new Lean: `orleans pins FILE --lean=format >> tests/arena/pins.txt`
 with an export of its `Init`, and `tools/pins.py --table tests/arena/pins.txt` writes the
-table for `pins.rt`. With it: `tools/arena-expected.sh` (the Arena's own
+table for `pins.rt`. Compare the names too: `primitiveTargets` in Lean's `Lake/CLI/Check.lean` has to be among `native_names`. With it: `tools/arena-expected.sh` (the Arena's own
 expected outcomes, in `tests/arena/expected.tsv`) says 505 tests, 0 wrong,
 4 without a verdict; Lean's library of both versions, cedar, `init` and
 `std` are accepted as before. `tools/arena.sh check` still compares with
@@ -1690,6 +1690,11 @@ some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our 
 
 **The next version, 2026-12-28, 06:32.** It has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It takes 163.2 G instructions on
 Mathlib with two threads, where the version before takes 168.6. Everything that one was checked with ran on this very program, and the two new sets above; nothing is accepted that Lean refuses. Its time isn't measured.
+
+**Four names were missing, 2026-12-28, 08:41.** `--lean=format` refuses a file that declares a name of Lean's prelude otherwise, if the kernel takes that name for Lean's. We compared 36 names and need 40. Where it generates a recursor, Lean's kernel (`consume_type_annotations`) puts `α` for `outParam α`, `semiOutParam α`,
+`optParam α v` and `autoParam α t`, by the names alone. A file that has none of Lean's prelude can declare `inductive outParam (α : Type) : Type` without constructors. It gets the recursor `outParam.rec : ∀ (motive : α → Prop) (t : α), motive t`, which proves `False` in 25 lines without an axiom. Lean 4.37.0 and 4.38.0-rc2 accept
+it, and so does every version of Orleans in the Arena up to `ece6885`. No test there has such a file. Lean doesn't support a prelude of one's own: `lake comparator` compares these names since 30 August 2026, with the words "the kernel makes no guarantees when fed other definitions here". A second Claude found the gap by comparing our
+list with every name in Lean's kernel. The lesson: Lean keeps a list of its own, and ours is now compared with it.
 
 **A better order, 2026-12-28, 04:50.** How much K2 finds again depends on which records follow each other on a thread. In the order of the types of their first eight variables Mathlib takes 161.9 G instructions on one thread, by namespace, as we had it,
 166.4 G, and as the file has them 174.4 G (DESIGN.md 17.9). With runs of up to 16,384 records and not 1,024, four threads take 164.8 G; they took 171.5 G. What is checked while the file arrives still goes in the file's order. That costs some 3 G when the

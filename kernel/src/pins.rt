@@ -1,10 +1,14 @@
-//! Whether the declarations that the kernel computes with natively are Lean's.
+//! Whether the declarations that the kernel takes for Lean's by their names are Lean's.
 //!
 //! Lean's kernel adds, multiplies and compares number literals with its own arithmetic, and
 //! reads literals of strings and byte arrays, without looking at how the file defines `Nat.add`
 //! or `String`: it takes the file's prelude to be Lean's. A file that defines `Nat.mul` as zero
-//! is then a proof of `False` that Lean accepts. This module is not a port of anything in Lean:
-//! it is the check Lean leaves out, and the program runs it only when asked (`--lean=format`).
+//! is then a proof of `False` that Lean accepts. `outParam`, `semiOutParam`, `optParam` and
+//! `autoParam` are such names too: where it generates a recursor, Lean's kernel puts `α` for
+//! `outParam α` by the name alone. If `outParam` is an empty inductive type of the file's own, that
+//! makes `outParam.rec : ∀ (motive : α → Prop) (t : α), motive t`, with which all is proved.
+//! This module is not a port of anything in Lean: it is the check Lean leaves out, and the program
+//! runs it only when asked (`--lean=format`).
 //!
 //! For each such name that the file declares, a print is taken of everything its meaning
 //! rests on: its declaration, and every declaration reached from it through types and through
@@ -104,6 +108,10 @@ pub fn native_names(store: &Store) -> Vec<u32> {
     names.push(find_name(store, &[b"Array"]));
     names.push(find_name(store, &[b"Array", b"mk"]));
     names.push(find_name(store, &[b"eagerReduce"]));
+    names.push(find_name(store, &[b"outParam"]));
+    names.push(find_name(store, &[b"semiOutParam"]));
+    names.push(find_name(store, &[b"optParam"]));
+    names.push(find_name(store, &[b"autoParam"]));
     names
 }
 
@@ -627,13 +635,27 @@ mod tests {
         store.freeze();
         assert!(forged(&store) == NONE);
         // `axiom Nat : Prop`, as the Arena's `nat-as-axiom-lit` has it.
+        assert!(is_forged_as_an_axiom(b"Nat"));
+    }
+
+    /// Whether a file that says `axiom NAME : Prop` and no more is refused for that name.
+    fn is_forged_as_an_axiom(name: &[u8]) -> bool {
         let mut store = Store::new();
-        let Ok(nat) = store.name_text(0, b"Nat") else { panic!() };
+        let Ok(name) = store.name_text(0, name) else { panic!() };
         let Ok(ty) = store.sort(0) else { panic!() };
         let block = store.block();
-        let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, nat, &[], ty, 0, &[], block) else { panic!() };
+        let Ok(()) = store.plain(DeclKind::Axiom, 0, 0, name, &[], ty, 0, &[], block) else { panic!() };
         store.freeze();
-        assert!(forged(&store) == nat);
+        forged(&store) == name
+    }
+
+    #[test]
+    fn a_type_annotation_of_the_files_own_is_not_leans() {
+        assert!(is_forged_as_an_axiom(b"outParam"));
+        assert!(is_forged_as_an_axiom(b"semiOutParam"));
+        assert!(is_forged_as_an_axiom(b"optParam"));
+        assert!(is_forged_as_an_axiom(b"autoParam"));
+        assert!(!is_forged_as_an_axiom(b"someParam"));
     }
 }
 
@@ -641,7 +663,7 @@ mod tests {
 /// libraries: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1 and 4.38.0-rc2. Each line is
 /// what `orleans pins FILE --lean=format` prints for an export of `Init` or more by that Lean;
 /// `tests/arena/pins.txt` keeps all of them.
-const PINS: [u64; 234] = [
+const PINS: [u64; 255] = [
     0, 4811785644912183681, 5006070417098428998, // Nat: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
     1, 15051383225464942019, 4943836344747146259, // Nat.zero: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
     2, 14224188170681078417, 10757992986487961671, // Nat.succ: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
@@ -720,4 +742,11 @@ const PINS: [u64; 234] = [
     33, 12075917463843558048, 13036374654033299541, // Array: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
     34, 13046613055065189194, 16273443799917903491, // Array.mk: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
     35, 10248752480364348482, 13569553436376233313, // eagerReduce: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    36, 3295297892333308681, 15388019094565900337, // outParam: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    37, 15520774566595030101, 14094960842536128180, // semiOutParam: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    38, 3562145859620112425, 17606173623956901806, // optParam: Lean 4.34.0-rc2, 4.34.1, 4.35.0, 4.36.0, 4.37.0, 4.38.0-rc1, 4.38.0-rc2
+    39, 2829347412659396178, 14288001094898572741, // autoParam: Lean 4.34.0-rc2, 4.34.1
+    39, 15066964605635316030, 4137565063948404441, // autoParam: Lean 4.37.0
+    39, 16004692996068871807, 10400695926433065812, // autoParam: Lean 4.38.0-rc1, 4.38.0-rc2
+    39, 16663777540510885397, 17636572310663383523, // autoParam: Lean 4.35.0, 4.36.0
 ];

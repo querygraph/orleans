@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The prints of the names that a kernel computes with natively, worked out without Orleans: `orleans pins FILE` has to say the same.
+"""The prints of the names that a kernel treats by themselves, worked out without Orleans: `orleans pins FILE` has to say the same.
 
     python3 -I tools/pins.py FILE...            the lines of tests/arena/pins.txt for these exports
     python3 -I tools/pins.py --table PINS_TXT   the lines of `PINS` (kernel/src/pins.rt) from such lines
@@ -45,7 +45,7 @@ import array, collections, hashlib, json, mmap, re, struct, sys
 
 NATIVE = """Nat Nat.zero Nat.succ Nat.add Nat.sub Nat.mul Nat.pow Nat.gcd Nat.mod Nat.div Nat.beq Nat.ble Nat.land Nat.lor Nat.xor Nat.shiftLeft
 Nat.shiftRight Bool Bool.true Bool.false String String.ofList String.mk Char Char.ofNat List List.nil List.cons ByteArray ByteArray.size
-ByteArray.getAsNat! UInt8 UInt8.ofNat Array Array.mk eagerReduce""".split()
+ByteArray.getAsNat! UInt8 UInt8.ofNat Array Array.mk eagerReduce outParam semiOutParam optParam autoParam""".split()
 AXIOM, DEF, THM, OPAQUE, QUOT, INDUCT, CTOR, REC = range(1, 9)
 KINDS = dict(axiom=AXIOM, thm=THM, opaque=OPAQUE, quot=QUOT) | {"def": DEF}
 UNSAFE, PARTIAL = 1, 2

@@ -373,7 +373,7 @@ fn main() {
         }
         Ok((mut store, info)) if command == "check" => {
             // With `--lean=format`, a file whose `Nat.add` or `String` isn't Lean's own is not
-            // a file of Lean's: the kernel computes with those natively (kernel/src/pins.rt).
+            // a file of Lean's: the kernel takes them for Lean's by their names (kernel/src/pins.rt).
             // Lean itself doesn't look, so `--lean=4.37` and `--lean=4.38` don't either.
             let mut unknown_prelude = 0xffff_ffffu32;
             let slow = env::var("ORLEANS_SLOW").is_ok();
@@ -385,7 +385,7 @@ fn main() {
                 if name != 0xffff_ffff {
                     let lean = text(&info.lean);
                     if lean.starts_with("4.34.") || lean.starts_with("4.35.") || lean.starts_with("4.36.") || lean.starts_with("4.37.") || lean.starts_with("4.38.") {
-                        println!("rejected: {} isn't Lean's own, and the kernel computes with it natively", name_of(&store, name));
+                        println!("rejected: {} isn't Lean's own, and the kernel takes it for Lean's by its name", name_of(&store, name));
                         std::process::exit(1);
                     }
                     // Another Lean's library may differ honestly: the kernel may still reject
