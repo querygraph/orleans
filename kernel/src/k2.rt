@@ -27,7 +27,7 @@
 use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
-use crate::kept::{Fields, Pairs};
+use crate::kept::{EQUAL, EQUAL_EAGERLY, Fields, NOT_EQUAL, Pairs};
 use crate::level::{Levels, Stop};
 use crate::term::{own_u32, Memo, APP, BVAR, CONST, LAM, LET, MDATA, PI, PROJ, SORT};
 use orleans_nat as nat;
@@ -345,8 +345,9 @@ impl K2 {
         }
         // Where one of the constants of a literal's data isn't declared yet, Lean doesn't see
         // through it, and a session that has made such data knows more. What the last declaration left in
-        // `grown` nobody has measured, and this one would take it for measured.
-        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base || self.heap.grown.len() > 0 {
+        // `grown` nobody has measured, and this one would take it for measured. And what a second try found
+        // equal by a short way, this one might only find by way of a number that is too large.
+        if self.heap.vals.len() > SESSION || self.has_data && place < self.data_base || self.heap.grown.len() > 0 || self.second {
             self.new_session();
         }
         self.second = false;
@@ -1966,18 +1967,25 @@ impl K2 {
     }
 
     fn same_pair(&mut self, s: &Store, env: &Env, a: u32, b: u32, depth: u32) -> Result<bool, Stop> {
-        let pair = if a < b { key(a, b) } else { key(b, a) };
-        let found = self.pairs.get(pair, self.fuel);
-        if found == 1 || found == 2 && !self.eager {
-            return Ok(found == 1);
+        let found = self.pairs.get(key(a, b), self.fuel);
+        if self.counts_here(found) {
+            return Ok(found != NOT_EQUAL);
         }
         self.counts[SAME] += 1;
         self.step(depth)?;
         let r = self.same_new(s, env, a, b, depth)?;
         if r || !self.eager {
-            self.pairs.put(pair, if r { 1 } else { 2 }, self.fuel);
+            let found = if !r { NOT_EQUAL } else if self.eager { EQUAL_EAGERLY } else { EQUAL };
+            self.pairs.put(key(a, b), found, self.fuel);
         }
         Ok(r)
+    }
+
+    /// Whether what was found of a pair answers for it now. While `eagerReduce` is compared more is computed, so
+    /// what was found equal then counts only then, and what wasn't found equal otherwise may be so then.
+    #[inline(always)]
+    fn counts_here(&self, found: u32) -> bool {
+        found == EQUAL || found != 0 && (found == EQUAL_EAGERLY) == self.eager
     }
 
     /// Where the kinds of two values settle it: 1 equal, 2 not, 0 not settled.
@@ -2151,8 +2159,9 @@ impl K2 {
         match r {
             Ok(yes) => Ok(yes),
             Err(stop) => {
-                // Only these limits are forgiven: steps of either kind.
-                let out = self.reason == 1 && used == limits.most || self.reason == 0 && ran_out;
+                // Only these limits are forgiven: steps of either kind. Where an evaluation goes past its own
+                // without a look, the next step finds that (reason 1).
+                let out = self.reason == 1 && used == limits.most || self.reason <= 1 && ran_out;
                 if !out {
                     return Err(stop);
                 }
@@ -2274,10 +2283,9 @@ impl K2 {
             if nx != a || ny != b {
                 x = nx;
                 y = ny;
-                let pair = if x < y { key(x, y) } else { key(y, x) };
-                let found = self.pairs.get(pair, self.fuel);
-                if found == 1 || found == 2 && !self.eager {
-                    return Ok(found == 1);
+                let found = self.pairs.get(key(x, y), self.fuel);
+                if self.counts_here(found) {
+                    return Ok(found != NOT_EQUAL);
                 }
                 let shape = self.same_shape(s, env, x, y, depth)?;
                 if shape != 0 {
@@ -2553,6 +2561,7 @@ impl K2 {
 mod tests {
     use super::K2;
     use crate::check::{Env, NEVER, known};
+    use crate::kept::{EQUAL, EQUAL_EAGERLY, NOT_EQUAL};
     use crate::level::Levels;
     use orleans_term::{DeclKind, Store};
     use std::sync::atomic::AtomicUsize;
@@ -2587,6 +2596,20 @@ mod tests {
         assert!(s.plain(DeclKind::Def, 0, 1, keep, &[], ty, value, &[keep], 1).is_ok());
         s.freeze();
         s
+    }
+
+    /// While `eagerReduce` is compared more is equal than otherwise.
+    #[test]
+    fn what_was_found_eagerly_counts_only_so() {
+        let s = three();
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut k2 = K2::new(&s, levels, known(&s));
+        for (found, eagerly, otherwise) in [(0, false, false), (EQUAL, true, true), (NOT_EQUAL, false, true), (EQUAL_EAGERLY, true, false)] {
+            k2.eager = true;
+            assert!(k2.counts_here(found) == eagerly);
+            k2.eager = false;
+            assert!(k2.counts_here(found) == otherwise);
+        }
     }
 
     /// `fun x => x` is wanted to have a type that names `y`. It keeps its value when `y` is gone, but not that type.

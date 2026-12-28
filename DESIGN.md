@@ -823,10 +823,15 @@ is equal, a value may stand for an equal one anywhere, and Lean, which in the en
 finds what K2 finds by a shorter way, unless it meets one of its limits (17.8). This is about files whose `Nat.add`, `String` and the like are Lean's own, as `--lean=format` makes
 sure: with others, a literal's arithmetic and the definition's own steps could give two answers.
 
-*K2 doesn't use a third value itself any more.* Up to `a22effb` it joined values that it found equal into classes, and took the wanted type that a function had been checked against for the function's own. By the
+*What K2 finds equal doesn't add up to more any more.* Up to `a22effb` it joined values that it found equal into classes, and took the wanted type that a function had been checked against for the function's own. By the
 claim both are right but for numbers past Lean's limit, and there they accepted true equations that Lean refuses, depending on what the session had seen (17.8). Now it remembers pairs only, and a function's kept
-type only to recognize that very type again. In turn with the build before, seven runs of Mathlib from memory each, it took 64.5 s of processor time against 69.0 (the best four of each). The host was busy with other
+type only to recognize that very type again (`proof_class` reads it too, and only whether it is a proposition). In turn with the build before, seven runs of Mathlib from memory each, it took 64.5 s of processor time against 69.0 (the best four of each). The host was busy with other
 things, so that says only that it costs nothing that shows.
+
+A pair has a left and a right, since the comparison has them: the variable of two binders gets the left one's type here, and the right one's in Lean. Lean's own sets of pairs don't tell the sides apart, but they end with the
+declaration, and K2's last for a session. For the same reason a pair that was found equal while `eagerReduce` was compared counts only there, and a second try (17.7) has a session to itself.
+
+A third value is still there in the rules themselves, as the last four rows of the table below show: whatever stands for a variable brings its own type along, and not the one that the binder names.
 
 The third value may have a variable of a scope that has ended. Take the whole chain in one scope with all the variables of its values: an equation stays one when there are more variables.
 There the two ends are equal, and if neither has the variable, comparing them as Lean does never needs it, for no step brings in a variable from outside a value's support. The last step is claim 5
@@ -839,7 +844,10 @@ What K2 does by this claim, and what it would have to give up without it:
 | the arguments of two applications of an abbreviation are compared before it is unfolded, if either has variables | only for a definition of a regular height, as Lean does |
 | two functions of one term are equal if what they hold is | down the binders |
 | a function is checked against the wanted type down the binders of both | the function's own type is made and compared |
-| a variable has the type that the function gives it, and not the wanted one | the wanted one while the two types are compared |
+| a variable has the type that the function gives it, and not the wanted one; of two binders, or in eta, the left one's | the wanted one while the two types are compared, and so the right one's |
+| the result of a function that is written out, at an argument, has the type that follows from the argument's own | the one that follows from the type that the function names |
+| so has the body of a `let`, from the value's own type | the one that the `let` names |
+| two proofs that are arguments of one head, or fields of a structure, aren't compared, nor are their types (17.7, 8) | their types are |
 
 All 20 files hold by Lean 4.37 already for a proposition with eta and for one with rule K, and by 4.38 as well.
 
@@ -870,7 +878,7 @@ together (section 16.3, point 3), and a domain that is the wanted one as a value
 
 ### 17.7 Comparison
 
-In order: one number, or a pair or a class already known; two binders, down both; two sorts or literals;
+In order: one number, or a pair already known; two binders, down both; two sorts or literals;
 two proofs, by their types; a closed value against `Bool.true`, by `whnf`; then `core` of both, eta for
 functions, the arguments if the heads are one, and unfolding by Lean's hints, both sides if those say nothing. In the end
 numbers against `Nat.succ`, eta for structures, and types with one value.
@@ -880,7 +888,7 @@ numbers against `Nat.succ`, eta for structures, and types with one value.
    arguments before them are equal, and the two applications have types.
 9. **A second try.** A declaration that spends its budget is tried once more, with comparisons that unfold
    from below within 256 steps before they go Lean's way (`short_way`). And where one definition is at the heads of both, its arguments
-   get a 256th of the steps that are left, and then both are unfolded: a definition may do nothing with them, as at the end of the chain of 128 in the Arena's
+   get a 256th of the steps that are left, but at least 256, and then both are unfolded: a definition may do nothing with them, as at the end of the chain of 128 in the Arena's
    `perf/discarded-argument-chain`, which Lean itself doesn't finish. *Claim:* what the first try may find, the second may find too, since
    whatever either accepts is measured afterwards (17.8). That the arguments' comparison was cut off says nothing, and equal arguments give equal
    results, so what is unfolded says it.
@@ -915,19 +923,24 @@ in the Arena for eight hours, accepts all ten. Known to be left, all of them tru
 - a declaration that K2 accepts only in its second try, where Lean's order would have come to a number after more steps than the first try has;
 - `[slow, 1].sum = slow + 1` with `slow` a sum of 2^64 + 19 steps;
 - `big + 1 = big + (0 + 1)`, where `big` comes to `2 ^ (2 ^ 40)` by a recursion of more than 512 steps: K0 stops on the way, doesn't know that there is a power at its end, and
-  compares the arguments.
+  compares the arguments;
+- five by a third type, from the last four rows of the table in 17.4 (`cli/src/cases/left/`, found in the second Claude's review). With four propositions of which each is the next without the power, but `X` is `Z` and `Y` is `W` by the power alone, and
+  `x : X`: `(fun y : Y => y) x` and `let y : Y := x; y` are taken for proofs of `W`; `∀ x : X, R x` for `∀ y : Y, R w`, as a type and as that of a function; and `S x` for `S z`, where `S` asks for a proof of `Y`.
 
 One form more is closed since: `g A = h B`, with `g n` and `h n` both `fun _ => 2 ^ n` and `A` and `B` both 2 ^ 40, after `g A = g B` and `g B = h B`. The first of these holds by the arguments and the second because the two
 functions hold the same, so K2 had them in one class of equal values (17.4), said yes to the third, and never made the power. The type that a function keeps could do the same. The three may stand in one declaration, or in three
 that the same thread checks in one session, so with several threads the answer could change from run to run (found in the second Claude's review, 17.9; `cli/src/cases/bad_joined*.ndjson`). `cdbd67e` and `a22effb`, which were in the Arena, accept it.
+The repair left two smaller ways for one declaration to help another, which the next review found: a pair counted for both of its sides (`bad_other_way_round`), and what a second try finds on its short ways lasted for the session
+(`bad_after_second_try`).
 
-For a file with one of the forms that are left the answer could differ from run to run where it takes about as many steps as the budget. K0 alone refuses the first three.
+For a file with one of the forms that are left the answer could differ from run to run where a comparison takes about as many steps as it is given: 500,000 for a declaration, and within that 256 for the arguments of an abbreviation if a function is
+among them. How many it takes depends on what the session holds. K0 alone refuses the first three of the list, and the five by a third type.
 
 ### 17.9 Sessions and the order of work
 
 A thread's values last until there are 2^18 when a declaration begins; then all go together. For
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in another order than Lean's:
-the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but only for the same two values, and what it says of them it would find again. Anything that isn't accepted there is checked again in Lean's order of replay,
+the 512 largest first, then runs of up to 1,024 of one namespace. That doesn't matter: what K2 found for one record of a session counts for the next, but only for the same two values on the same sides, and what it says of them it would find again, if it takes no more steps than it is given (17.8). Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
 
 *Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for
@@ -953,7 +966,7 @@ here had passed. Now `patience_may_end_at_any_step` tries each end for these two
 Two faults are older, and in the Arena up to `cdbd67e`. Near the end of its patience K0 no longer tried to compute an operation on numbers first, and could accept a true equation with a number that Lean refuses.
 And K0 kept pairs of closed terms that it had found equal for the later records of the same thread, without saying which of the two had been on the right. By Lean 4.37's rules that matters (17.4): after a theorem that asks whether
 `X` is `Y`, the thread accepted one that asks whether `Y` is `X`, which Lean 4.37 refuses. It is true, but with `--lean=4.37` Orleans is to say what that Lean says, and with several threads, or another patience, the answer could be another.
-The same review found it, when it read the repair, and then the last form in 17.8. The pairs saved 5% of K0's time on Lean 4.38's `Lean` and nothing on Mathlib, and are gone; `cli/src/cases/older/one_way.ndjson` and `one_way_late.ndjson` are two such files.
+The same review found it, when it read the repair, and then K2's classes (17.8). The pairs saved 5% of K0's time on Lean 4.38's `Lean` and nothing on Mathlib, and are gone; `cli/src/cases/older/one_way.ndjson` and `one_way_late.ndjson` are two such files.
 
 ### 17.10 Evidence
 
@@ -1154,7 +1167,7 @@ which it spends its budget; K0 decides them, side by side since 17.9's last rule
 
 ### 19.4 What has been shown
 
-For files of format 3.1, against the verdicts of Lean 4.37.0. The numbers are of `52464d0` and `8354dbc`, which have the same kernels. After them only K0's patience and its memory of equal pairs changed (17.9). What was
+For files of format 3.1, against the verdicts of Lean 4.37.0. The numbers are of `52464d0` and `8354dbc`, which have the same kernels. After them K0's patience and its memory of equal pairs changed (17.9), and then what K2 remembers of equal values (17.8). What was
 repeated with the version that lands, and with what result, is in its pull request to the Arena.
 
 - *Both kernels on every declaration* of the Arena's four large files, of two smaller exports, and of Lean 4.37's `Lean` and Mathlib: K2 accepts nothing that K0 doesn't.
