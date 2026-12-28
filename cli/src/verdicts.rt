@@ -4,22 +4,25 @@
 //! refuses the `bad_` ones.
 
 use orleans_export::{read_bytes, read_file_by};
-use orleans_kernel::check::NAT_MAX_SIZE;
-use orleans_kernel::{Early, Kernels, Outcome, Run, replay};
+use orleans_kernel::check::{NAT_MAX_SIZE, name_text};
+use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, replay};
 use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 29] = [
+const CASES: [(&str, &str); 32] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_slow_last", include_str!("cases/good_slow_last.ndjson")),
     ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
     ("good_sum", include_str!("cases/good_sum.ndjson")),
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
     ("bad_classes_too_large", include_str!("cases/bad_classes_too_large.ndjson")),
+    ("bad_endless_behind_quick", include_str!("cases/bad_endless_behind_quick.ndjson")),
+    ("bad_endless_behind_slow", include_str!("cases/bad_endless_behind_slow.ndjson")),
     ("bad_field_too_large", include_str!("cases/bad_field_too_large.ndjson")),
     ("bad_grows", include_str!("cases/bad_grows.ndjson")),
     ("bad_held_too_large", include_str!("cases/bad_held_too_large.ndjson")),
@@ -42,18 +45,37 @@ const CASES: [(&str, &str); 29] = [
     ("bad_value_too_large", include_str!("cases/bad_value_too_large.ndjson")),
 ];
 
+/// The same for files of format 3.1 and Lean 4.37. `tests/oracle/older/Older.lean` is where they come from.
+/// Those about texts have small types of their own for it (`tests/oracle/older/small.py`).
+const OLDER: [(&str, &str); 14] = [
+    ("good_older", include_str!("cases/older/good_older.ndjson")),
+    ("good_text", include_str!("cases/older/good_text.ndjson")),
+    ("bad_field", include_str!("cases/older/bad_field.ndjson")),
+    ("bad_field_of_some", include_str!("cases/older/bad_field_of_some.ndjson")),
+    ("bad_field_of_some_said_large", include_str!("cases/older/bad_field_of_some_said_large.ndjson")),
+    ("bad_quotient", include_str!("cases/older/bad_quotient.ndjson")),
+    ("bad_quotient_of_proposition", include_str!("cases/older/bad_quotient_of_proposition.ndjson")),
+    ("bad_reach", include_str!("cases/older/bad_reach.ndjson")),
+    ("bad_recursive_eta", include_str!("cases/older/bad_recursive_eta.ndjson")),
+    ("bad_recursive_eta_unsaid", include_str!("cases/older/bad_recursive_eta_unsaid.ndjson")),
+    ("bad_text", include_str!("cases/older/bad_text.ndjson")),
+    ("bad_text_longer", include_str!("cases/older/bad_text_longer.ndjson")),
+    ("bad_text_whole", include_str!("cases/older/bad_text_whole.ndjson")),
+    ("bad_text_wide", include_str!("cases/older/bad_text_wide.ndjson")),
+];
+
 /// Whether Orleans takes the file, asking these kernels, or nothing if it can't say.
 #[unconfined]
 fn verdict(text: &str, kernels: Kernels, threads: usize) -> Option<bool> {
     let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
-    assert!(info.lean_4_38);
-    verdict_of(&mut store, kernels, threads, &[])
+    verdict_of(&mut store, info.lean_4_38, kernels, threads, &[], PATIENCE)
 }
 
-/// The same for what the file holds, of which K2 has accepted the declarations `early`.
+/// The same for what the file holds, of which K2 has accepted the declarations `early`, if K0 takes so many steps for a
+/// record that others wait behind.
 #[unconfined]
-fn verdict_of(store: &mut Store, kernels: Kernels, threads: usize, early: &[u32]) -> Option<bool> {
-    let run = Run { v438: true, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, early, tell: false };
+fn verdict_of(store: &mut Store, v438: bool, kernels: Kernels, threads: usize, early: &[u32], patience: u64) -> Option<bool> {
+    let run = Run { v438, nat_max: NAT_MAX_SIZE, trace: false, slow: false, only: "", kernels, budget: 0, patience, early, tell: false };
     let Ok(answer) = replay(store, &run, threads) else { return None };
     assert!(answer.disputed == 0, "K2 accepts what K0 doesn't");
     match answer.outcome {
@@ -74,6 +96,105 @@ fn verdicts_are_leans() {
     }
 }
 
+#[test]
+fn verdicts_on_older_files_are_leans() {
+    for (name, text) in OLDER {
+        let good = name.starts_with("good_");
+        // A type that says of itself wrongly that it isn't recursive: then Orleans has no verdict, and Lean refuses the file.
+        let leans = if name.ends_with("_unsaid") { None } else { Some(good) };
+        for kernels in [Kernels::K0, Kernels::K2First, Kernels::Both] {
+            for threads in [1, 3] {
+                assert!(verdict(text, kernels, threads) == leans, "{}, {} threads", name, threads);
+            }
+        }
+        for threads in [1, 3] {
+            let (early, answer) = verdict_after_early("orleans-older.ndjson", text, 300, threads);
+            assert!(answer == leans, "{} after an early start, {} threads", name, threads);
+            // How much, is a matter of luck: once the constants of literals are read, K2 leaves what stands before them.
+            assert!(early.len() > 0 || !good, "{}: K2 has accepted nothing early", name);
+        }
+    }
+}
+
+/// Two values of `Unit × Unit` are equal by way of their pairs, and two functions into `Unit` by way of a third.
+/// Lean 4.37 doesn't find that, nor does K0 by its rules. K2 does (DESIGN.md 19, claim 18).
+#[test]
+fn k2_takes_equations_through_a_third_term() {
+    let text = include_str!("cases/older/units.ndjson");
+    assert!(verdict(text, Kernels::K0, 1) == Some(false));
+    assert!(verdict(text, Kernels::K2First, 1) == Some(true));
+}
+
+/// Lean 4.37 finds that X is Y here, which `right` asks, and not that Y is X, which `wrong` asks after it. So nothing that
+/// was found equal for one record counts for the next, however long K0 stays with either. By K2 they are equal both ways.
+#[test]
+fn what_one_record_found_equal_is_not_the_next_ones() {
+    for text in [include_str!("cases/older/one_way.ndjson"), include_str!("cases/older/one_way_late.ndjson")] {
+        for patience in [1, 5, 20, PATIENCE] {
+            let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
+            assert!(verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience) == Some(false), "{} steps", patience);
+        }
+        assert!(verdict(text, Kernels::K2First, 1) == Some(true));
+    }
+}
+
+/// Lean 4.37 comes to `lifted` before it has the quotient, which `lifted` doesn't name, and refuses it. In the order of the file
+/// it is right (DESIGN.md 19, claim 18). K2 accepts it so, early and in the short plan, and that counts only if
+/// everything passes there: beside a theorem that K2 has too few steps for, Lean's order decides.
+#[test]
+fn the_full_plan_forgets_what_the_short_one_accepted() {
+    let (alone, beside) = (include_str!("cases/older/lifted.ndjson"), include_str!("cases/older/lifted_beside_slow.ndjson"));
+    assert!(verdict(alone, Kernels::K0, 1) == Some(false));
+    for (text, says) in [(alone, true), (beside, false)] {
+        for threads in [1, 3] {
+            assert!(verdict(text, Kernels::K2First, threads) == Some(says), "it should be {}, {} threads", says, threads);
+        }
+        let (early, answer) = verdict_after_early("orleans-lifted.ndjson", text, 300, 2);
+        assert!(has(&early, "lifted"), "K2 hasn't accepted it early");
+        assert!(answer == Some(says), "after an early start");
+    }
+}
+
+/// The patience may end at any step: on the way to a number, or with the last step before a record is found wrong. Neither
+/// file needs more than 1,600.
+#[test]
+fn patience_may_end_at_any_step() {
+    for (name, text) in CASES {
+        if name == "good_slow_last" || name == "bad_endless_behind_quick" {
+            for patience in 1..1700 {
+                let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
+                let answer = verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience);
+                assert!(answer == Some(name.starts_with("good_")), "{}, {} steps", name, patience);
+            }
+        }
+    }
+}
+
+/// K0 leaves a record that takes long for later, or goes on with it if none waits. Its answer is the same wherever that is.
+#[test]
+fn patience_changes_no_verdict() {
+    for (name, text) in CASES {
+        for patience in [1, 100, 1000] {
+            for kernels in [Kernels::K0, Kernels::K2First] {
+                for threads in [1, 3] {
+                    let Ok((mut store, info)) = read_bytes(text.as_bytes(), threads) else { panic!("the reader refuses it") };
+                    let answer = verdict_of(&mut store, info.lean_4_38, kernels, threads, &[], patience);
+                    assert!(answer == Some(name.starts_with("good_")), "{}, {} steps, {} threads", name, patience, threads);
+                }
+            }
+        }
+    }
+}
+
+fn has(names: &[String], wanted: &str) -> bool {
+    for name in names {
+        if name.as_str() == wanted {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lean computes a number here that takes more steps than K2 has, and refuses its size. K2's second try, in an order
 /// that isn't Lean's, would do without the number.
 #[test]
@@ -81,17 +202,19 @@ fn a_second_try_passes_no_number_by() {
     assert!(verdict(include_str!("cases/bad_slower_power.ndjson"), Kernels::K2First, 1) == Some(false));
 }
 
-/// How many declarations K2 accepts while the text is read as a file, in chunks of so many bytes, and the
+/// The names of what K2 accepts while the text is read as a file, in chunks of so many bytes, and the
 /// verdict on it. K2 is offered every declaration.
 #[unconfined]
-fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> (usize, Option<bool>) {
+fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> (Vec<String>, Option<bool>) {
     assert!(fs::write(path, text.as_bytes()).is_ok());
-    let early = Early::new(When::ToTheEnd, NAT_MAX_SIZE, false);
+    let early = Early::new(When::ToTheEnd, true, NAT_MAX_SIZE, false);
     let Ok((mut store, info)) = read_file_by(path, threads, 0, chunk, &early) else { panic!("the reader refuses it") };
-    assert!(info.lean_4_38);
     let early = early.accepted();
-    let answer = verdict_of(&mut store, Kernels::K2First, threads, &early);
-    (early.len(), answer)
+    let mut names = Vec::new();
+    for &d in &early {
+        names.push(name_text(&store, store.decls[d as usize].name));
+    }
+    (names, verdict_of(&mut store, info.lean_4_38, Kernels::K2First, threads, &early, PATIENCE))
 }
 
 /// The same if K2 begins while the file is read, by small pieces.
@@ -103,7 +226,7 @@ fn an_early_start_changes_no_verdict() {
             let (early, answer) = verdict_after_early("orleans-early.ndjson", text, chunk, 2);
             assert!(answer == Some(good), "{}, chunks of {}", name, chunk);
             // A file of one chunk is read as ever.
-            assert!(early > 0 || chunk > 300 || !good, "{}: K2 has accepted nothing early", name);
+            assert!(early.len() > 0 || chunk > 300 || !good, "{}: K2 has accepted nothing early", name);
         }
     }
 }
@@ -174,7 +297,7 @@ fn an_early_start_sees_the_one_wrong_theorem() {
             let (early, answer) = verdict_after_early("orleans-chain.ndjson", &text, chunk, threads);
             assert!(answer == Some(wrong == COUNT), "{} wrong, chunks of {}, {} threads", wrong, chunk, threads);
             let right = 2 * COUNT - (wrong != COUNT) as usize;
-            assert!(early + 1 >= right && early <= right, "{} of {} accepted early", early, right);
+            assert!(early.len() + 1 >= right && early.len() <= right, "{} of {} accepted early", early.len(), right);
         }
         assert!(verdict(&text, Kernels::K0, 2) == Some(wrong == COUNT), "K0, {} wrong", wrong);
     }

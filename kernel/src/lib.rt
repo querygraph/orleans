@@ -20,10 +20,11 @@ pub mod k2;
 pub mod level;
 pub mod pins;
 pub mod replay;
+mod share;
 mod tally;
 pub mod term;
 
 pub use check::Kernels;
 pub use early::Early;
 pub use level::{Levels, Stop};
-pub use replay::{Answer, Outcome, Run, replay};
+pub use replay::{Answer, Outcome, PATIENCE, Run, replay};

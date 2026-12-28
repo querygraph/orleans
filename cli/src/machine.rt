@@ -1,0 +1,173 @@
+//! What the machine did while Orleans ran. The Arena publishes what `check` writes to standard error, and tells
+//! nothing else about its machine.
+
+use std::fs;
+
+/// What `/proc/stat` has for all processors together, in ticks of 10 ms, by Linux's names. `steal` is what other machines
+/// on the same processors took.
+const NAMES: [&str; KINDS] = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"];
+const KINDS: usize = 8;
+
+/// The machine's times so far, and this process's own.
+#[derive(Clone, Copy, Drop)]
+pub struct Times {
+    processors: [u64; KINDS],
+    /// How often a processor went from one thread to another.
+    switches: u64,
+    /// Huge pages (`orleans_term::Pages`): how many were given at once, how often there was none to give, and how often a
+    /// thread waited while the system moved memory about for one.
+    huge: [u64; 3],
+    /// Milliseconds of all its threads: in its own code, and in the system's.
+    own: u64,
+    system: u64,
+}
+
+impl Times {
+    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, huge: [0; 3], own: 0, system: 0 };
+
+    pub fn now() -> Times {
+        let mut processors = [0; KINDS];
+        let mut switches = 0;
+        if let Ok(stat) = fs::read("/proc/stat") {
+            switches = fact(&stat, b"ctxt ");
+            let mut k = 0;
+            while k < KINDS {
+                processors[k] = field(&stat, k + 1);
+                k += 1;
+            }
+        }
+        let mut huge = [0; 3];
+        if let Ok(facts) = fs::read("/proc/vmstat") {
+            huge = [fact(&facts, b"thp_fault_alloc "), fact(&facts, b"thp_fault_fallback "), fact(&facts, b"compact_stall ")];
+        }
+        let (mut own, mut system) = (0, 0);
+        if let Ok(stat) = fs::read("/proc/self/stat") {
+            let rest = after_name(&stat);
+            (own, system) = (10 * field(rest, 12), 10 * field(rest, 13));
+        }
+        Times { processors, switches, huge, own, system }
+    }
+
+    /// What has come to them since `before`, in words. Linux may take back some of the time that a processor was idle.
+    pub fn since(&self, before: &Times) -> String {
+        let (own, system) = (self.own.saturating_sub(before.own), self.system.saturating_sub(before.system));
+        let mut text = format!("{} ms in the program and {} ms in Linux; ticks of all processors:", own, system);
+        let mut k = 0;
+        while k < KINDS {
+            text.push_str(&format!(" {} {},", NAMES[k], self.processors[k].saturating_sub(before.processors[k])));
+            k += 1;
+        }
+        let [given, refused, waits] = self.huge;
+        let [given_before, refused_before, waits_before] = before.huge;
+        text.push_str(&format!(
+            " {} switches; huge pages: {} given, {} refused, {} waited for",
+            self.switches.saturating_sub(before.switches),
+            given.saturating_sub(given_before),
+            refused.saturating_sub(refused_before),
+            waits.saturating_sub(waits_before)
+        ));
+        text
+    }
+}
+
+/// What Linux says of the first processor: its name and its speed now, how many processors its chip shows and on how many
+/// cores, and how large its last cache is.
+pub fn processor() -> String {
+    let Ok(facts) = fs::read("/proc/cpuinfo") else { return String::from("unknown") };
+    let mut cache = 0;
+    if let Ok(size) = fs::read("/sys/devices/system/cpu/cpu0/cache/index3/size") {
+        cache = field(&size, 0);
+    }
+    let name = std::str::from_utf8(line(&facts, b"model name\t: ")).unwrap_or("unknown");
+    format!(
+        "{} at {} MHz, {} processors on {} cores, last cache {} KB",
+        name,
+        field(line(&facts, b"cpu MHz\t\t: "), 0),
+        field(line(&facts, b"siblings\t: "), 0),
+        field(line(&facts, b"cpu cores\t: "), 0),
+        cache
+    )
+}
+
+/// `/proc/self/stat` after the program's name, which is in parentheses with whatever is in it.
+fn after_name(stat: &[u8]) -> &[u8] {
+    let mut end = stat.len();
+    while end > 0 && stat[end - 1] != b')' {
+        end -= 1;
+    }
+    &stat[end..]
+}
+
+/// The number of the line that starts with a name and a space, or 0.
+fn fact(facts: &[u8], name: &[u8]) -> u64 {
+    field(line(facts, name), 0)
+}
+
+/// The rest of the first line that starts with `name`, or nothing.
+fn line<'a>(facts: &'a [u8], name: &[u8]) -> &'a [u8] {
+    let mut at = 0;
+    while at + name.len() <= facts.len() {
+        let mut end = at;
+        while end < facts.len() && facts[end] != b'\n' {
+            end += 1;
+        }
+        if end - at >= name.len() && &facts[at..at + name.len()] == name {
+            return &facts[at + name.len()..end];
+        }
+        at = end + 1;
+    }
+    &facts[..0]
+}
+
+/// The number after so many gaps of one space or more, or 0.
+fn field(text: &[u8], gaps: usize) -> u64 {
+    let mut left = gaps;
+    let mut at = 0;
+    while at < text.len() && left > 0 {
+        if text[at] == b' ' && (at + 1 == text.len() || text[at + 1] != b' ') {
+            left -= 1;
+        }
+        at += 1;
+    }
+    let mut n: u64 = 0;
+    let end = at + 18;
+    while at < text.len() && at < end && text[at] >= b'0' && text[at] <= b'9' {
+        n = 10 * n + (text[at] - b'0') as u64;
+        at += 1;
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert;
+    use super::{KINDS, Times, after_name, fact, field, line, processor};
+
+    #[test]
+    fn times_come_after_the_name() {
+        let rest = after_name(b"7 (a) b) R 1 7 7 0 -1 4194304 90 0 0 0 512 33 0 0 20 0 1");
+        assert!(field(rest, 12) == 512 && field(rest, 13) == 33);
+        assert!(field(after_name(b""), 12) == 0 && field(after_name(b"7 (a) R 1"), 12) == 0);
+    }
+
+    #[test]
+    fn facts_are_found_by_their_names() {
+        let stat = b"cpu  4705 0 1120 16250 520 0 30 2\ncpu0 2350 0 560 8125 260 0 15 1\nctxt 81230\n";
+        assert!(field(stat, 1) == 4705 && field(stat, 2) == 0 && field(stat, 4) == 16250 && field(stat, KINDS) == 2);
+        assert!(fact(stat, b"ctxt ") == 81230 && fact(stat, b"cpu0 ") == 2350 && fact(stat, b"intr ") == 0);
+        let facts = b"compact_stall 12\nthp_fault_alloc 2310\nthp_fault_fallback 5\nthp_fault_fallback_charge 1";
+        assert!(fact(facts, b"thp_fault_alloc ") == 2310 && fact(facts, b"thp_fault_fallback ") == 5);
+        assert!(fact(facts, b"compact_stall ") == 12 && fact(b"", b"ctxt ") == 0);
+        let named = b"processor\t: 0\nmodel name\t: AMD EPYC 9R14\ncpu MHz\t\t: 3700.123\n";
+        assert!(line(named, b"model name\t: ") == b"AMD EPYC 9R14" && line(named, b"none") == b"");
+        assert!(field(line(named, b"cpu MHz\t\t: "), 0) == 3700 && field(b"32768K\n", 0) == 32768);
+    }
+
+    #[test]
+    fn linux_says_something() {
+        let before = Times::now();
+        let after = Times::now();
+        assert!(before.processors[0] + before.processors[2] + before.processors[3] > 0 && before.switches > 0);
+        assert!(after.own >= before.own && before.since(&after).len() > 80 && processor().len() > 8);
+    }
+}

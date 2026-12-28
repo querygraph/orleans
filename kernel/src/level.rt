@@ -35,6 +35,8 @@ pub enum Stop {
     Given,
     /// Lean's kernel rejects the declaration: one of `check::reject`.
     Reject(u32),
+    /// Not every record of the plan was checked: a fault of this program.
+    Lost,
 }
 
 /// How deep `max` and `imax` may nest. Lean has no such number: it runs out of stack.

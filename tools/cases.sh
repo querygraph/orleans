@@ -13,8 +13,12 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 box=${ORLEANS_BENCH:-orleans-bench}
 bin=${ORLEANS_BIN:-/work/bin/orleans}
 cases=$root/tests/review2
-docker exec "$box" sh -c 'rm -rf /tmp/review2 && mkdir -p /tmp/review2'
-docker exec -i "$box" tar -xJf - -C /tmp/review2 < "$cases/cases.tar.xz"
+# The files stay in a folder that has the archive's checksum in its name and is made once: two runs
+# side by side used to take each other's files away.
+dir=/tmp/review2-$(cksum < "$cases/cases.tar.xz" | tr ' ' -)
+if ! docker exec "$box" test -d "$dir"; then
+    docker exec -i "$box" sh -c "mkdir $dir.$$ && tar -xJf - -C $dir.$$ && mv -T $dir.$$ $dir" < "$cases/cases.tar.xz"
+fi
 case ${1:-check} in
 record)
     # Keep the previous reference if Docker stops or either checker fails to
@@ -22,7 +26,7 @@ record)
     next=$(mktemp "$cases/.verdicts.XXXXXXXX")
     trap 'rm -f "$next"' EXIT
     docker exec "$box" sh -c '
-        cd /tmp/review2
+        cd '"$dir"'
         for f in *.ndjson; do
             timeout 120 /work/lean/lean-4.37.0-linux/bin/leanchecker --from-export $f >/dev/null 2>&1 && a=0 || a=$?
             timeout 120 /work/lean/lean-4.38.0-rc2-linux/bin/leanchecker --from-export $f >/dev/null 2>&1 && b=0 || b=$?
@@ -41,7 +45,7 @@ check)
     answers=$(mktemp)
     trap 'rm -f "$answers"' EXIT
     docker exec "$box" sh -c "
-        cd /tmp/review2
+        cd $dir
         echo \"# \$(sha256sum $bin | cut -c1-16) $bin\"
         for f in *.ndjson; do
             timeout 120 $bin check \$f 1 --lean=4.37 >/dev/null 2>&1 && a=0 || a=\$?

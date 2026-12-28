@@ -37,8 +37,8 @@ pub trait Beside: Sync {
     /// For a file of so many bytes, from Lean 4.38 or from an older one.
     fn when(&self, size: u64, lean_4_38: bool) -> When;
 
-    /// What a thread begins with.
-    fn hand(&self) -> Self::Hand;
+    /// What a thread begins with, for a file from Lean 4.38 or from an older one.
+    fn hand(&self, lean_4_38: bool) -> Self::Hand;
 
     /// Goes on till the thread `is_wanted`, or for some time. `false` if there is nothing to do yet.
     fn go_on<G: Growing>(&self, hand: &mut Self::Hand, store: &G) -> bool;
@@ -63,7 +63,7 @@ impl Beside for Nobody {
         When::Never
     }
 
-    fn hand(&self) {}
+    fn hand(&self, _lean_4_38: bool) {}
 
     fn go_on<G: Growing>(&self, _hand: &mut (), _store: &G) -> bool {
         false

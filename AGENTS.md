@@ -81,8 +81,8 @@ Rattle.
 - A struct or enum can't go out of scope without `#[derive(Drop)]`.
   `Vec::zeroed` takes only primitive element types; above 4 MiB its pages cost
   nothing until touched.
-- Rattle's library has no `mmap`, `madvise`, `pread` or prefetch, and can't
-  start a process.
+- Rattle's library has no `mmap`, `madvise` or prefetch, and can't start a process. It has what `std::os::linux` lists,
+  `readahead` among it, and `read_exact_at`.
 - The VM's transparent huge pages are in `madvise` mode: a program gets only those it asks for,
   which `Vec` never does and `orleans_term::Pages` does. Make large arrays with it.
 - A page of 4 KiB that is read before it is written costs the threads together about 0.2 ms at the
@@ -104,8 +104,11 @@ and the VM killed it.
 - `tools/cases.sh check` has the 114 cases with both Leans' verdicts;
   `tools/mutate-kernel.py` breaks a record of a file, `tools/mutate-order.py` moves declarations
   and makes them circular. Both ask Lean about what Orleans accepts.
-- `ORLEANS_KERNELS=both` runs both kernels on everything (files of format 3.2 only). The verdict is K0's,
-  and the exit code is 4 if K2 accepted a declaration that K0 doesn't; standard error names it.
+- `ORLEANS_KERNELS=both` runs both kernels on everything. The verdict is K0's,
+  and the exit code is 4 if K2 accepted a declaration that K0 doesn't; standard error names it. It says nothing about
+  the order in which Lean replays a file: for that, compare `--lean=4.37`, which is K0 alone, with Lean.
+- `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict
+  may change.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
   a file from another Lean than the default's is declined in 5 ms, which says nothing.
 - `tools/lojok.sh check BINARY` runs lojok's 3,336 test files (odd JSON, numbers at Lean's limits, blocks without
@@ -114,8 +117,10 @@ and the VM killed it.
   Orleans so on any file: give it as the binary to `tools/arena-expected.sh`, `tools/cases.sh`, `tools/lojok.sh` and the mutators.
 - A file in memory says nothing about the time in the Arena, where it comes from a disk (DESIGN.md 18).
 - Don't edit a shell script while it runs: bash reads on from where it was.
-- K2 doesn't run on files of format 3.1, and under `--lean=4.38` the reader refuses them for the
-  keys that 3.2 adds. To have both kernels on one, write it as 3.2 first.
+- On a file of format 3.1 K2 comes first only with `--lean=format` (DESIGN.md 19); `--lean=4.37` is K0 alone. `ORLEANS_KERNELS=first`
+  with `--lean=4.37` puts K2 first without the look at whether `Nat.add` and `String` are Lean's own, which refuses most small test files. Lean 4.37's own
+  checker for such a file is `leanchecker --from-export`, and runs on the Mac too.
+- When Lean refuses a file that was made to be refused, read its reason: it may be another mistake.
 
 ## Measuring
 

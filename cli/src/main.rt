@@ -5,13 +5,17 @@
 
 use orleans_export::{CHUNK, Failure, What, read_file_by};
 use orleans_kernel::pins::{forged, native_names, prints};
-use orleans_kernel::{Early, Kernels, Outcome, Run, Stop, replay};
+use orleans_kernel::{Early, Kernels, Outcome, PATIENCE, Run, Stop, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
 use std::env;
+use std::fs;
 use std::time::Instant;
 
+mod machine;
 #[cfg(test)]
 mod verdicts;
+
+use machine::{Times, processor};
 
 fn reason(what: What) -> &'static str {
     match what {
@@ -110,7 +114,7 @@ fn digest(store: &Store) -> u64 {
     }
     h = mix(h, store.decls.len() as u64);
     for d in store.decls.iter() {
-        h = mix(mix(mix(h, two(d.kind as u32, d.flags)), two(d.hint, d.name)), two(d.params, d.ty));
+        h = mix(mix(mix(h, two(d.kind as u32, d.said())), two(d.hint, d.name)), two(d.params, d.ty));
         h = mix(mix(h, two(d.value, d.more)), d.block as u64);
     }
     h = mix(h, store.decl_of.len() as u64);
@@ -120,7 +124,7 @@ fn digest(store: &Store) -> u64 {
     h
 }
 
-const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format answers by 4.37's for any file of format 3.1 and by 4.38's for any of 3.2.";
+const USAGE: &str = "usage: orleans stat FILE.ndjson [THREADS]\n       orleans check FILE.ndjson [THREADS] [--lean=4.37|4.38|format]\n       orleans only NAME FILE.ndjson [THREADS] [--lean=4.37|4.38]   (a diagnosis, never the file's verdict)\n\ncheck answers for the Lean that the file's first line names: format 3.1 from Lean 4.37, or 3.2 from\n4.38. For another pair it declines, unless --lean says whose kernel to answer for;\n--lean=format takes 4.38's rules for any file of format 3.2, and 4.37's for any of 3.1, where it also\naccepts some true files that this Lean refuses.";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -142,32 +146,34 @@ fn thread_count(text: &str) -> Option<usize> {
     if n == 0 { None } else { Some(n) }
 }
 
-/// Which kernels to run. For a file of Lean 4.38, K2 sees each declaration first, and K0, the port
-/// of Lean's kernel, whatever K2 doesn't accept: K2 never rejects. K2 has 4.38's rules only, so a
-/// file of 4.37 is K0's alone. `ORLEANS_KERNELS=k0` leaves everything to K0, and with `both` K0
-/// checks everything after K2: the verdict is K0's, and the exit code 4 if K2 accepted what K0
-/// doesn't.
-fn kernels_asked(v438: bool) -> Kernels {
-    let Ok(which) = env::var("ORLEANS_KERNELS") else { return if v438 { Kernels::K2First } else { Kernels::K0 } };
+/// Which kernels to run. K2 sees each declaration first, and K0, the port of Lean's kernel, whatever
+/// K2 doesn't accept: K2 never rejects. Who asks for Lean 4.37's own answer gets K0 alone, for K2
+/// finds terms equal that this Lean misses (DESIGN.md 19); `exact` says so. `ORLEANS_KERNELS=k0` leaves
+/// everything to K0, `first` asks K2 first in any case, and with `both` K0 checks everything after K2: the verdict is
+/// K0's, and the exit code 4 if K2 accepted what K0 doesn't.
+fn kernels_asked(exact: bool) -> Kernels {
+    let Ok(which) = env::var("ORLEANS_KERNELS") else { return if exact { Kernels::K0 } else { Kernels::K2First } };
     if which == "k0" {
         Kernels::K0
-    } else if which == "both" && v438 {
+    } else if which == "first" {
+        Kernels::K2First
+    } else if which == "both" {
         Kernels::Both
     } else {
-        eprintln!("orleans: ORLEANS_KERNELS is k0, or both for a file of Lean 4.38");
+        eprintln!("orleans: ORLEANS_KERNELS is k0, first or both");
         std::process::exit(2)
     }
 }
 
-/// The steps that K2 may take for a declaration, from `ORLEANS_BUDGET` in thousands; 0 for its own
-/// number.
-fn budget_asked() -> u64 {
-    match env::var("ORLEANS_BUDGET") {
+/// A number of steps from the environment, or `own` if it says none: `ORLEANS_BUDGET`, in thousands, is what K2 may take for a
+/// declaration, and `ORLEANS_PATIENCE` what K0 takes before it leaves a record for later. For tests.
+fn steps_asked(name: &str, own: u64) -> u64 {
+    match env::var(name) {
         Ok(text) => match thread_count(&text) {
-            Some(thousands) => thousands as u64 * 1000,
+            Some(count) => count as u64,
             None => usage(),
         },
-        Err(_) => 0,
+        Err(_) => own,
     }
 }
 
@@ -249,6 +255,8 @@ fn main() {
         std::process::exit(2)
     };
     let start = Instant::now();
+    let is_told = fs::metadata(path.as_str()).is_ok_and(|file| file.len() >= TOLD);
+    let began = if is_told { Times::now() } else { Times::NONE };
     // The reader's chunks in bytes, or 0 for the serial reader.
     let chunk = match env::var("ORLEANS_CHUNK") {
         Ok(text) => match text.parse::<usize>() {
@@ -257,9 +265,9 @@ fn main() {
         },
         Err(_) => CHUNK,
     };
-    // Only a file of Lean 4.38 has K2, and only a verdict is worth a start.
-    let when = if command == "check" && kernels_asked(true) == Kernels::K2First { early_asked() } else { When::Never };
-    let early = Early::new(when, nat_max, env::var("ORLEANS_SLOW").is_ok());
+    // Only a verdict is worth a start.
+    let when = if command == "check" && kernels_asked(false) == Kernels::K2First { early_asked() } else { When::Never };
+    let early = Early::new(when, by_format, nat_max, env::var("ORLEANS_SLOW").is_ok());
     let read = read_file_by(&path, threads, target, chunk, &early);
     let early = early.accepted();
     match read {
@@ -293,8 +301,9 @@ fn main() {
                 trace: env::var("ORLEANS_TRACE").is_ok(),
                 slow: env::var("ORLEANS_SLOW").is_ok(),
                 only: &only,
-                kernels: kernels_asked(info.lean_4_38),
-                budget: budget_asked(),
+                kernels: kernels_asked(!info.lean_4_38 && !by_format),
+                budget: steps_asked("ORLEANS_BUDGET", 0) * 1000,
+                patience: steps_asked("ORLEANS_PATIENCE", PATIENCE),
                 early: &[],
                 tell: true,
             };
@@ -350,7 +359,7 @@ fn main() {
                 eprintln!("phase: prelude compared at {} ms", start.elapsed().as_millis() as u64);
             }
             // Exit codes: 0 Lean accepts, 1 Lean rejects, 2 Orleans can't say.
-            let kernels = kernels_asked(info.lean_4_38);
+            let kernels = kernels_asked(!info.lean_4_38 && !by_format);
             let run = Run {
                 v438: info.lean_4_38,
                 nat_max,
@@ -358,14 +367,17 @@ fn main() {
                 slow,
                 only: "",
                 kernels,
-                budget: budget_asked(),
+                budget: steps_asked("ORLEANS_BUDGET", 0) * 1000,
+                patience: steps_asked("ORLEANS_PATIENCE", PATIENCE),
                 early: &early,
                 tell: slow || kernels == Kernels::Both,
             };
             let read = start.elapsed().as_millis() as u64;
+            let half_way = if is_told { Times::now() } else { began };
             let answer = replay(&mut store, &run, threads);
-            if info.bytes >= TOLD {
-                // The Arena publishes this line, which is how we learn what its machine does.
+            if is_told {
+                // The Arena publishes this, which is how we learn what its machine does.
+                let done = Times::now();
                 eprintln!(
                     "orleans: {} MB, {} threads: read in {} ms (a look at the disk {} us, the last chunk after {} ms, {} declarations accepted meanwhile), checked at {} ms",
                     info.bytes / 1000000,
@@ -376,6 +388,9 @@ fn main() {
                     early.len(),
                     start.elapsed().as_millis() as u64
                 );
+                eprintln!("orleans: on {}", processor());
+                eprintln!("orleans: until the file was read: {}", half_way.since(&began));
+                eprintln!("orleans: then: {}", done.since(&half_way));
             }
             if let Ok(answer) = answer {
                 if answer.disputed != 0 {
@@ -397,8 +412,9 @@ fn main() {
                     let what = match stop {
                         Stop::TooMany => "too many terms",
                         Stop::TooDeep => "too deep",
-                        Stop::Given => "every plain declaration passes; inductive types were taken as given, from here",
-                        Stop::Reject(_) => "a rejection after inductive types that were taken as given",
+                        Stop::Given => "an inductive type that isn't checked here",
+                        Stop::Lost => "for not everything was checked, which is a fault of Orleans",
+                        Stop::Reject(_) => "a rejection in a file that names what only Lean's kernel makes",
                         _ => "needs a part of the kernel that isn't built",
                     };
                     if let Stop::Reject(why) = stop {

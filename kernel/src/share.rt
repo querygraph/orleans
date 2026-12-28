@@ -1,0 +1,236 @@
+//! Which thread checks which record of a pass.
+//!
+//! K2 finds again in one record what it found in its neighbours, so a thread takes a run of them at a time. But any
+//! record may take seconds, and what comes after it in the run would wait for it. So a thread for which nothing else is
+//! left takes half of what another has still to begin.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+
+/// How many words of `Shares::own` a thread has. No two threads write to one line, nor to two that the processor
+/// fetches together.
+const APART: usize = 16;
+
+/// The positions of a pass, from 0 to `total`. Each is for one thread.
+#[derive(Drop)]
+pub struct Shares {
+    threads: usize,
+    /// Fewer than 2^32.
+    total: usize,
+    /// So many of the first go one at a time. After them no run is longer than `most`.
+    alone: usize,
+    most: usize,
+    /// The first position that no thread has had yet.
+    next: AtomicUsize,
+    /// `APART` words for each thread. The first is the rest of its run (`pack`), which others may shorten, and the second
+    /// how many positions it has begun.
+    own: Vec<AtomicU64>,
+    /// Whether some thread has left a record for later, when all are done.
+    left: Mutex<bool>,
+}
+
+/// The positions from `from` to `to`, both of them below 2^32, in a word.
+fn pack(from: usize, to: usize) -> u64 {
+    from as u64 | (to as u64) << 32
+}
+
+fn unpack(run: u64) -> (usize, usize) {
+    ((run & 0xffff_ffff) as usize, (run >> 32) as usize)
+}
+
+impl Shares {
+    pub fn new(threads: usize, alone: usize, total: usize, most: usize) -> Shares {
+        let mut own = Vec::with_capacity(threads * APART);
+        for _ in 0..threads * APART {
+            own.push(AtomicU64::new(0));
+        }
+        Shares { threads, total, alone, most, next: AtomicUsize::new(0), own, left: Mutex::new(false) }
+    }
+
+    /// The next position for the thread `part`: the next of its run, or the first of another run. Nothing only when every
+    /// position has been begun.
+    pub fn take(&self, part: usize) -> Option<usize> {
+        let own = part * APART;
+        let at = match self.next_of(own) {
+            Some(at) => at,
+            None => {
+                let (from, to) = match self.new_run() {
+                    Some(run) => run,
+                    None => self.half_of_another()?,
+                };
+                // Nobody else writes here while the run is empty.
+                self.own[own].store(pack(from + 1, to), Ordering::Relaxed);
+                from
+            }
+        };
+        let begun = &self.own[own + 1];
+        begun.store(begun.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        Some(at)
+    }
+
+    /// Whether a thread goes on with a record that takes long. If not, it has to leave the record for later.
+    ///
+    /// It may never end if a record before it is wrong. So it goes on only if every other one is done, or in the hands of a thread that
+    /// won't leave it either: then the wrong one gets rejected, and that ends all behind it. The first yes means that nobody has left one and
+    /// that none waits, and both stay so: whoever asks after that hears yes, too.
+    pub fn goes_on(&self) -> bool {
+        let mut left = self.left.lock();
+        if !*left && self.is_waiting() {
+            *left = true;
+        }
+        !*left
+    }
+
+    /// Whether some position hasn't been begun. Once it is false it stays so.
+    fn is_waiting(&self) -> bool {
+        let mut begun = 0;
+        for part in 0..self.threads {
+            begun += self.own[part * APART + 1].load(Ordering::Relaxed);
+        }
+        begun < self.total as u64
+    }
+
+    fn next_of(&self, own: usize) -> Option<usize> {
+        let mut run = self.own[own].load(Ordering::Relaxed);
+        loop {
+            let (from, to) = unpack(run);
+            if from >= to {
+                return None;
+            }
+            match self.own[own].compare_exchange(run, pack(from + 1, to), Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(from),
+                Err(now) => run = now,
+            }
+        }
+    }
+
+    /// The next positions that nobody has had. The runs get shorter towards the end: none is more than a fourth of a
+    /// thread's share of what is left.
+    fn new_run(&self) -> Option<(usize, usize)> {
+        let mut from = self.next.load(Ordering::Relaxed);
+        loop {
+            if from >= self.total {
+                return None;
+            }
+            let mut count = 1;
+            if from >= self.alone {
+                count = (self.total - from) / (4 * self.threads) + 1;
+                if count > self.most {
+                    count = self.most;
+                }
+            }
+            match self.next.compare_exchange(from, from + count, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some((from, from + count)),
+                Err(now) => from = now,
+            }
+        }
+    }
+
+    /// The second half of the longest run that a thread has left, or all of a run of one. Nothing if no position waits.
+    fn half_of_another(&self) -> Option<(usize, usize)> {
+        loop {
+            let (mut longest, mut of, mut run) = (0, 0, 0);
+            for part in 0..self.threads {
+                let its = self.own[part * APART].load(Ordering::Relaxed);
+                let (from, to) = unpack(its);
+                if to > from && to - from > longest {
+                    (longest, of, run) = (to - from, part * APART, its);
+                }
+            }
+            if longest == 0 {
+                if !self.is_waiting() {
+                    return None;
+                }
+                // What a thread is just taking is in no run for a moment.
+                thread::yield_now();
+                continue;
+            }
+            let (from, to) = unpack(run);
+            let half = from + longest / 2;
+            // The same word is the same run as before: no position comes back.
+            if self.own[of].compare_exchange(run, pack(from, half), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return Some((half, to));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shares;
+    use std::{assert, panic, thread};
+
+    /// One thread has begun the first record of a long run and doesn't come back. The others do all the rest.
+    #[test]
+    fn nothing_waits_behind_a_long_record() {
+        for (threads, alone, total, most) in [(2, 0, 1000, 1024), (6, 3, 4300, 1024), (3, 10, 10, 4), (16, 0, 1, 8), (4, 0, 100_000, 1024)] {
+            let shares = Shares::new(threads, alone, total, most);
+            let mut had: Vec<u32> = Vec::new();
+            had.resize(total, 0);
+            let mut stuck = Vec::new();
+            for part in 1..threads {
+                if let Some(at) = shares.take(part) {
+                    stuck.push(at);
+                    had[at] += 1;
+                }
+            }
+            assert!(shares.is_waiting() == (total > stuck.len()));
+            while let Some(at) = shares.take(0) {
+                had[at] += 1;
+            }
+            assert!(!shares.is_waiting());
+            for (at, times) in had.iter().enumerate() {
+                assert!(*times == 1, "{} of {}, {} times", at, total, times);
+            }
+        }
+    }
+
+    /// While a record waits, a long one is left, and from then on every long one: it may never end because of the first.
+    #[test]
+    fn nobody_goes_on_once_a_record_was_left() {
+        let shares = Shares::new(2, 0, 3, 1);
+        assert!(shares.take(0) == Some(0) && shares.take(1) == Some(1) && shares.take(1) == Some(2));
+        assert!(shares.goes_on() && shares.goes_on());
+        let shares = Shares::new(2, 0, 3, 1);
+        assert!(shares.take(0) == Some(0) && shares.take(1) == Some(1));
+        assert!(!shares.goes_on());
+        assert!(shares.take(1) == Some(2) && !shares.is_waiting());
+        assert!(!shares.goes_on());
+    }
+
+    #[test]
+    fn every_position_is_for_one_thread() {
+        const TOTAL: usize = 200_000;
+        let shares = Shares::new(8, 500, TOTAL, 1024);
+        let mut had: Vec<u32> = Vec::new();
+        had.resize(TOTAL, 0);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for part in 0..8 {
+                let shares = &shares;
+                handles.push(scope.spawn(move || {
+                    let mut mine = Vec::new();
+                    while let Some(at) = shares.take(part) {
+                        mine.push(at);
+                        // Now and then one that takes long.
+                        if at % 5000 == 17 {
+                            thread::yield_now();
+                        }
+                    }
+                    assert!(!shares.is_waiting(), "a thread went home while a record waited");
+                    mine
+                }));
+            }
+            for handle in handles {
+                for at in handle.join() {
+                    had[at] += 1;
+                }
+            }
+        });
+        assert!(!shares.is_waiting());
+        for (at, times) in had.iter().enumerate() {
+            assert!(*times == 1, "{}, {} times", at, times);
+        }
+    }
+}

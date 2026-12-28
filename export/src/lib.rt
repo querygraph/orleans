@@ -544,7 +544,7 @@ mod tests {
             self.when
         }
 
-        fn hand(&self) -> usize {
+        fn hand(&self, _lean_4_38: bool) -> usize {
             0
         }
 

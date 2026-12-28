@@ -273,6 +273,35 @@ def variable_wanted_b(f):
     variable(f, "A", "B", "C")
 
 
+def one_way(f, late):
+    # X = (y : pr A) → H y and Y = (y : pr B) → H w, with `w` a proof of `pr C`. The variable gets the type of the right
+    # side. So X is found to be Y, for `y : pr B`, and Y isn't found to be X, for `y : pr A`. `right` asks the one, and
+    # `wrong` then the other: at once, or ten definitions away.
+    f.setting()
+    f.axiom("pr", f.pi(f.D, f.prop))
+    f.axiom("w", f.of("pr", f.C))
+    f.axiom("H", f.pi(f.of("pr", f.B), f.type))
+    f.axiom("T", f.pi(f.type, f.prop))
+    x = f.of("T", f.pi(f.of("pr", f.A), f.of("H", f.var(0))))
+    y = f.of("T", f.pi(f.of("pr", f.B), f.of("H", f.const("w"))))
+    f.axiom("q1", x), f.axiom("q2", y)
+    f.theorem("right", y, f.const("q1"))
+    for k in range(10 if late else 0):
+        f.definition("R%d" % k, f.prop, x, hints={"regular": k + 1})
+        x = f.const("R%d" % k)
+    f.theorem("wrong", x, f.const("q2"))
+
+
+@case
+def one_way_at_once(f):
+    one_way(f, False)
+
+
+@case
+def one_way_late(f):
+    one_way(f, True)
+
+
 if __name__ == "__main__":
     where = sys.argv[1]
     Case.old = sys.argv[2:] == ["3.1"]

@@ -33,9 +33,10 @@ const LARGE: usize = 1 << 13;
 /// What K2 is asked while a file is read, and what it has accepted.
 #[derive(Drop)]
 pub struct Early {
-    /// For a file of Lean 4.38 that is large enough. With `ToTheEnd` K2 is offered every declaration of
-    /// any such file, however large.
+    /// For a file that is large enough, and if of format 3.1 only if `older`. With `ToTheEnd` K2 is
+    /// offered every declaration of any such file, however large.
     when: When,
+    older: bool,
     /// `Run::nat_max`.
     nat_max: u64,
     slow: bool,
@@ -45,8 +46,8 @@ pub struct Early {
 }
 
 impl Early {
-    pub fn new(when: When, nat_max: u64, slow: bool) -> Early {
-        Early { when, nat_max, slow, next: AtomicUsize::new(0), accepted: Mutex::new(Vec::new()) }
+    pub fn new(when: When, older: bool, nat_max: u64, slow: bool) -> Early {
+        Early { when, older, nat_max, slow, next: AtomicUsize::new(0), accepted: Mutex::new(Vec::new()) }
     }
 
     /// The declarations that K2 has accepted, for `Run::early`.
@@ -66,11 +67,11 @@ impl Beside for Early {
     const STACK: usize = STACK;
 
     fn when(&self, size: u64, lean_4_38: bool) -> When {
-        if lean_4_38 && (self.sees_all() || size >= WORTH) { self.when } else { When::Never }
+        if (lean_4_38 || self.older) && (self.sees_all() || size >= WORTH) { self.when } else { When::Never }
     }
 
-    fn hand(&self) -> Hand {
-        Hand::new()
+    fn hand(&self, lean_4_38: bool) -> Hand {
+        Hand::new(lean_4_38)
     }
 
     #[partial]
@@ -116,6 +117,8 @@ impl Beside for Early {
 /// What one thread has for it.
 #[derive(Drop)]
 pub struct Hand {
+    /// `K2::v438`.
+    v438: bool,
     /// The run of declarations that it does next.
     from: usize,
     to: usize,
@@ -138,8 +141,9 @@ pub struct Hand {
 }
 
 impl Hand {
-    fn new() -> Hand {
+    fn new(v438: bool) -> Hand {
         Hand {
+            v438,
             from: 0,
             to: 0,
             then: Sizes::NOTHING,
@@ -197,6 +201,7 @@ impl Hand {
         let Ok(levels) = Levels::new(store) else { return false };
         let mut k2 = K2::new(store, levels, known);
         k2.has_limit(nat_max);
+        k2.v438 = self.v438;
         k2.sound = true;
         self.k2 = Some(k2);
         true
