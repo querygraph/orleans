@@ -1,0 +1,4 @@
+# Which way to fill the memory gives Orleans what it finds in the Arena?
+2 empty old now
+3 small old now
+3 large old now

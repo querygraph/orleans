@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""tools/trial/run.py BUILDS FILE PLAN: times builds of Orleans on FILE while memory is as full of other files as in the Arena.
+
+A line of PLAN is a number of rounds, how the memory is filled before each run, and the builds: `6 small now back ahead`.
+The first build is what the others are compared with. The order changes from round to round. All times are by the clock
+that only goes forward. A run's work is counted twice: what Linux says of the process, and what all processors did,
+since some of the work is done by threads of Linux's own.
+"""
+import os, re, resource, statistics, subprocess, sys, threading, time
+
+builds, file, plan = sys.argv[1:4]
+MB = 1 << 20
+OTHER = '/var/tmp/orleans-other'      # Files of zeros that take no room on the disk.
+FREE = 2600                           # MB that are free in the Arena when Mathlib begins.
+WATCHED = ['pgscan_direct', 'pgsteal_direct', 'pgsteal_kswapd', 'compact_stall', 'compact_success', 'thp_fault_alloc', 'thp_fault_fallback', 'pswpout']
+
+
+def root(command):
+    subprocess.run(['sudo', 'sh', '-c', command], check=True)
+
+
+def read_all(path, size, step, small):
+    f = os.open(path, os.O_RDONLY)
+    if small:
+        # Linux doesn't read ahead then, and takes the pages one by one.
+        os.posix_fadvise(f, 0, 0, os.POSIX_FADV_RANDOM)
+    room = bytearray(step)
+    for at in range(0, size, step):
+        os.preadv(f, [room], at)
+    os.close(f)
+
+
+def fill(how):
+    """Drops what is cached, fills the memory with other files, and lets a program take `FREE` MB and end."""
+    root('sync; echo 3 > /proc/sys/vm/drop_caches')
+    if how == 'empty':
+        return
+    threads = []
+    size = 3700 * MB
+    for k in range(4):
+        path = '%s%d' % (OTHER, k)
+        if not os.path.exists(path):
+            with open(path, 'wb') as f:
+                f.truncate(size)
+        threads.append(threading.Thread(target=read_all, args=(path, size, 64 << 10 if how == 'small' else MB, how == 'small')))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    subprocess.run([sys.executable, '-c', 'b = bytearray(%d << 20)\nfor k in range(0, len(b), 4096): b[k] = 1' % FREE], check=True)
+
+
+def words(path):
+    return {l.split()[0].rstrip(':'): int(l.split()[1]) for l in open(path)}
+
+
+def busy():
+    """Seconds that all processors have worked: for programs, in Linux, and for others."""
+    v = [int(x) / os.sysconf('SC_CLK_TCK') for x in open('/proc/stat').readline().split()[1:9]]
+    return [v[0] + v[1], v[2] + v[5] + v[6], v[7]]
+
+
+def of_threads():
+    """Seconds of Linux's threads that make room."""
+    out = 0
+    for pid in os.listdir('/proc'):
+        if pid.isdigit():
+            try:
+                stat = open('/proc/%s/stat' % pid).read()
+            except OSError:
+                continue
+            name = stat[stat.index('(') + 1:stat.rindex(')')]
+            if name.startswith(('kswapd', 'kcompactd')):
+                v = stat[stat.rindex(')') + 2:].split()
+                out += (int(v[11]) + int(v[12])) / os.sysconf('SC_CLK_TCK')
+    return out
+
+
+def run(name, how):
+    fill(how)
+    memory = words('/proc/meminfo')
+    before, used, work, room = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
+    t = time.monotonic()
+    r = subprocess.run([os.path.join(builds, name), 'check', file, '4', '--lean=format'], capture_output=True, text=True)
+    t = time.monotonic() - t
+    after, now, done, made = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
+    out = {'time': t, 'user': now.ru_utime - used.ru_utime, 'linux': now.ru_stime - used.ru_stime,
+           'all': sum(done[:2]) - sum(work[:2]), 'room': made - room, 'stolen': done[2] - work[2]}
+    print('%-6s %6.2f s | %5.1f s in the program, %5.1f in Linux; all processors %5.1f, of that to make room %4.1f; stolen %.1f | %s, exit %d | free before: %d MB, cached %d MB' % (
+        name, t, out['user'], out['linux'], out['all'], out['room'], out['stolen'], r.stdout.strip(), r.returncode, memory['MemFree'] >> 10, memory['Cached'] >> 10))
+    print('       ' + ', '.join('%s %d' % (k, after.get(k, 0) - before.get(k, 0)) for k in WATCHED))
+    for line in r.stderr.splitlines():
+        print('       ' + line)
+    sys.stdout.flush()
+    if r.returncode != 0:
+        sys.exit('%s: exit %d' % (name, r.returncode))
+    return out
+
+
+for line in open(plan):
+    line = line.split('#')[0].split()
+    if not line:
+        continue
+    rounds, how, names = int(line[0]), line[1], line[2:]
+    print('\n=== %d rounds, memory: %s, builds: %s' % (rounds, how, ' '.join(names)))
+    got = {name: [] for name in names}
+    for k in range(rounds):
+        order = names[k % len(names):] + names[:k % len(names)]
+        for name in order if k // len(names) % 2 == 0 else order[::-1]:
+            got[name].append(run(name, how))
+    print('\n--- %d rounds, memory: %s; beside the median the difference to `%s` in the same round, with its standard error' % (rounds, how, names[0]))
+    for name in names:
+        text = '%-6s' % name
+        for what in ['time', 'user', 'linux', 'all']:
+            x = [g[what] for g in got[name]]
+            text += ' | %s %6.2f' % (what, statistics.median(x))
+            if name != names[0]:
+                d = [a - b[what] for a, b in zip(x, got[names[0]])]
+                text += ' %+6.2f ± %.2f' % (statistics.mean(d), statistics.stdev(d) / len(d) ** 0.5 if len(d) > 1 else 0)
+        print(text)
+    sys.stdout.flush()
