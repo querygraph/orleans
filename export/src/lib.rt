@@ -424,6 +424,71 @@ mod tests {
         assert!(fs::remove_file(path).is_ok());
     }
 
+    /// What stands in these lines before, between and behind their numbers, from where to where.
+    fn words(text: &[u8]) -> Vec<(usize, usize)> {
+        let numbers = numbers(text);
+        let mut all = Vec::new();
+        let (mut next, mut from, mut at) = (0, 0, 0);
+        while at < text.len() {
+            if next < numbers.len() && at == numbers[next] || text[at] == b'\n' {
+                if from < at {
+                    all.push((from, at));
+                }
+                next += (text[at] != b'\n') as usize;
+                at += 1;
+                while at < text.len() && text[at - 1] != b'\n' && text[at] >= b'0' && text[at] <= b'9' {
+                    at += 1;
+                }
+                from = at;
+            } else {
+                at += 1;
+            }
+        }
+        all
+    }
+
+    /// The words of a line are looked up in tables, where a place without a word has bytes that no line may be taken for:
+    /// 64 zeros were taken for a function's words once.
+    #[test]
+    fn refuses_a_line_without_its_words() {
+        let path = "orleans-words.ndjson";
+        for meta in [META, META_3_2] {
+            let mut all: Vec<u8> = Vec::new();
+            all.extend_from_slice(meta);
+            all.extend_from_slice(SMALL);
+            all.extend_from_slice(MORE);
+            let end = all.len();
+            // The last lines of a file are never looked up.
+            let mut id = 16;
+            while id < 30 {
+                all.extend_from_slice(format!("{{\"app\":{{\"arg\":13,\"fn\":14}},\"ie\":{}}}\n", id).as_bytes());
+                id += 1;
+            }
+            assert!(read_bytes(&all, 1).is_ok());
+            let words = words(&all[meta.len()..end]);
+            assert!(words.len() > 80, "{}", words.len());
+            for (from, to) in words {
+                for byte in [0u8, 1, b' ', 0xff] {
+                    let mut other = all[..meta.len() + from].to_vec();
+                    let mut count = 0;
+                    while count < 64 {
+                        other.push(byte);
+                        count += 1;
+                        let start = other.len();
+                        other.extend_from_slice(&all[meta.len() + to..]);
+                        assert!(read_bytes(&other, 1).is_err(), "{} {} {}", from, byte, count);
+                        if count == 64 {
+                            assert!(fs::write(path, &other).is_ok());
+                            assert!(read_file_by(path, 2, 0, 1 << 16, &Nobody).is_err(), "{} {}", from, byte);
+                        }
+                        other.truncate(start);
+                    }
+                }
+            }
+        }
+        assert!(fs::remove_file(path).is_ok());
+    }
+
     /// What nobody reads has to be JSON too: in the first line, and in a term's metadata.
     #[test]
     fn what_is_passed_over_has_to_be_json() {
