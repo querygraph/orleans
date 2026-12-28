@@ -11,6 +11,7 @@
 
 use crate::k2::K2;
 use crate::level::{Levels, Stop};
+use crate::share::Shares;
 use crate::tally::Tally;
 use orleans_nat as nat;
 use crate::term::{own_u32, Memo, Terms, Tm, APP, BIGNAT, BVAR, BYTES, CONST, FVAR, LAM, LET, MDATA, NAT, PI, PROJ, SORT, STR};
@@ -18,7 +19,7 @@ use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, 
 use orleans_term::store::Parents;
 use orleans_term::{Decl, DeclKind, Pages, Store};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 /// Why Lean rejects, in `Stop::Reject`.
@@ -734,9 +735,13 @@ pub struct Checker {
     /// a later declaration that names it finds nothing here, and in Lean the kernel's.
     pub missing: bool,
     /// How many steps K0 took for this declaration of those that `spend` counts, and how many it
-    /// may.
+    /// may while other records wait for a thread.
     pub spent: u64,
-    pub patience: u64,
+    patience: u64,
+    /// Where it stops now: at the end of its patience, or before, inside `reduce_nat_soon`.
+    most: u64,
+    /// What the threads have still to begin, if K0 may go on when that is nothing.
+    shares: Option<Arc<Shares>>,
     /// Whether what K2 spends its budget on is left for later, and K0 not asked about it.
     pub k2_alone: bool,
 }
@@ -837,6 +842,8 @@ impl Checker {
             missing: false,
             spent: 0,
             patience: u64::MAX,
+            most: u64::MAX,
+            shares: None,
             k2_alone: false,
         })
     }
@@ -2184,11 +2191,42 @@ impl Checker {
     /// `Later` once this thread's patience is at an end, or if what the record gives says nothing
     /// any more.
     pub fn spend(&mut self, env: &Env, steps: u64) -> Result<(), Stop> {
-        if self.spent >= self.patience || env.is_moot(self.limit) {
+        if self.spent >= self.most && !self.goes_on() || env.is_moot(self.limit) {
             return Err(Stop::Later);
         }
         self.spent += steps;
         Ok(())
+    }
+
+    /// Whether K0 goes on at the end of its patience (`Shares::goes_on`).
+    #[inline(never)]
+    fn goes_on(&mut self) -> bool {
+        let Some(shares) = &self.shares else { return false };
+        if self.most < self.patience || !shares.goes_on() {
+            return false;
+        }
+        self.patience = u64::MAX;
+        self.most = u64::MAX;
+        true
+    }
+
+    /// Begins with the record of this place, for which K0 has so much patience.
+    pub fn begin_record(&mut self, place: u32, patience: u64) {
+        self.limit = place;
+        self.missing = false;
+        self.spent = 0;
+        self.patience = patience;
+        self.most = patience;
+    }
+
+    /// Whether the record that failed was left at the end of K0's patience: that says nothing of it.
+    pub fn is_left(&self) -> bool {
+        self.spent >= self.patience
+    }
+
+    /// K0's patience is for the sake of these records.
+    pub fn is_one_of(&mut self, shares: Arc<Shares>) {
+        self.shares = Some(shares);
     }
 
     /// `unfold_definition_core`.
@@ -2286,16 +2324,16 @@ impl Checker {
     /// `reduce_nat` within `NAT_SOON` steps, or nothing. If they end on the way to a number that may be too large for
     /// Lean, it goes on as Lean does.
     fn reduce_nat_soon(&mut self, s: &Store, env: &Env, e: u32) -> Result<Option<u32>, Stop> {
-        let most = self.spent + NAT_SOON;
-        if most >= self.patience {
+        let soon = self.spent + NAT_SOON;
+        if soon >= self.most {
             return Ok(None);
         }
-        let (patience, depth, nat_wait, eager) = (self.patience, self.depth, self.nat_wait, self.eager);
-        self.patience = most;
+        let (most, depth, nat_wait, eager) = (self.most, self.depth, self.nat_wait, self.eager);
+        self.most = soon;
         self.unmeasured = false;
         let r = self.reduce_nat(s, env, e);
-        let ran_out = self.spent >= most;
-        self.patience = patience;
+        let ran_out = self.spent >= soon;
+        self.most = most;
         match r {
             Err(Stop::Later) if ran_out && !env.is_moot(self.limit) => {
                 // Where it stopped, nothing was put back.
@@ -3491,7 +3529,7 @@ impl Checker {
         if yes {
             // Once another declaration has failed, K0 stops wherever it is. Where its patience is at an end, both
             // are asked again later.
-            let agreed = r.is_ok() || env.is_moot(self.limit) || self.spent >= self.patience;
+            let agreed = r.is_ok() || env.is_moot(self.limit) || self.is_left();
             self.tally.accept(took, k0_took, agreed);
             if !agreed {
                 eprintln!("K2 accepted what K0 doesn't: {}", name_text(s, decl.name));

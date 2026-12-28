@@ -749,10 +749,10 @@ the same. **Every numbered claim is a question for the review.**
 
 ### 17.1 Its place
 
-For a file of Lean 4.38, K2 sees each definition, theorem and opaque constant before K0 does. It says
+K2 sees each definition, theorem and opaque constant before K0 does. It says
 "accepted" or nothing. What it accepts is accepted, by the user's decision of 2026-12-26; what it leaves
 goes to K0, from fresh state, and only K0 rejects. Inductive blocks, the quotient and axioms are K0's
-alone. A file of Lean 4.37 never meets K2. On the Arena's `mathlib` it takes 812,253 of 812,805 definitions
+alone. Section 19 says what is different for a file of Lean 4.37. On the Arena's `mathlib` it takes 812,253 of 812,805 definitions
 and theorems. Of the others 550 stand before the constants that literals are made of, and K2 checks nothing
 there; two spend its budget, and K0 needs a millisecond for each. K2 has 80 s of processor time for its share, and
 K0 alone would need 905 s for the same.
@@ -778,10 +778,11 @@ its one-step unfolding (`unfold`), and bits: checked (`OK`), known to be a proof
 1. **Variables.** A variable is its type `T` and the lesser of two numbers: one more than any variable's in
    the values that its binder is opened in, and how many scopes of the type `T` are open (`Heap::fresh`).
    Both are above the number of every variable of that type in those values, so the new one is none of them,
-   and two binders opened at different places often share a variable, and with it all that is known of the body. *Claim:* nothing kept with a value (its type, its reducts, its bits) mentions a variable that
-   isn't part of the value. So a function keeps the type that it was wanted to have only if that has no variables. Up to `9c51276` it always did, and Astra's review
-   showed a function without variables whose type named one of a closed scope. No wrong acceptance came of it. An equality is kept with two values, and may join one without variables
-   to one that has a variable of a closed scope: what is found through it rests on claim 5.
+   and two binders opened at different places often share a variable, and with it all that is known of the body. *Claim:* whatever is kept with a value (its type, its reducts, its bits) names only
+   variables of the value's *support*: those in the value, those in their types, and so on. So a function keeps the type that it was wanted to have only if that has no variables. Up to `9c51276` it always did, and Astra's review
+   showed a function without variables whose type named one of a closed scope. No wrong acceptance came of it. The test `a_type_that_is_kept_names_no_variable_that_is_gone` compares the highest numbers
+   only: it can show a fault, and not that there is none. An equality is kept with two values, and may join one without variables
+   to one that has a variable of a closed scope: 17.4 says what that rests on.
 2. **Levels.** Each universe has one number, by its canonical form (`Levels::canonical`), and the
    parameters of the declaration at hand are the session's own, by their place. *Claim:* by 4.38's rules
    two levels are equal just if their canonical forms are; where the form costs too much a level stands for itself,
@@ -818,7 +819,12 @@ Lean 4.38 has taken away what made that possible:
 
 *Claim 5:* by 4.38's rules no reduction tells two equal values apart. So what is equal through a third value
 is equal, a value may stand for an equal one anywhere, and Lean, which in the end unfolds and compares everything,
-finds what K2 finds by a shorter way, unless it meets one of its limits (17.8).
+finds what K2 finds by a shorter way, unless it meets one of its limits (17.8). This is about files whose `Nat.add`, `String` and the like are Lean's own, as `--lean=format` makes
+sure: with others, a literal's arithmetic and the definition's own steps could give two answers.
+
+The third value may have a variable of a scope that has ended. Take the whole chain in one scope with all the variables of its values: an equation stays one when there are more variables.
+There the two ends are equal, and if neither has the variable, comparing them as Lean does never needs it, for no step brings in a variable from outside a value's support. The last step is claim 5
+again, and not a matter of course: if Lean had eta for an empty type, a variable of that type would make any two terms equal.
 
 What K2 does by this claim, and what it would have to give up without it:
 
@@ -909,6 +915,16 @@ A thread's values last until there are 2^18 when a declaration begins; then all 
 a file in which every record comes after what it names (`Store.in_order`), the records are checked in no order that
 matters: the 512 largest first, then runs of up to 1,024 of one namespace. Anything that isn't accepted there is checked again in Lean's order of replay,
 which alone gives a rejection, and its place.
+
+*Nothing waits behind a long record* (`kernel/src/share.rt`). A record is long by what it computes, which its size doesn't show, and the rest of its run would wait for
+it. So a thread for which nothing else is left takes the second half of what another has still to begin of its run, and then the next half. 16.5 proposed that, with `reachability` as
+its test: its four long proofs stand next to each other, and one thread took them all.
+
+*K0's patience.* K0 leaves a record for later after 2^18 steps, for a record before it may be wrong and not checked yet, and by a wrong one its reductions need not end. If no record
+waits for a thread any more and none was left, K0 goes on instead (`Shares::goes_on`). Every record that isn't done is then in the hands of a thread that won't leave it. The first wrong one among them
+stands behind right ones only, so K0 checks it as Lean does and rejects it, and that ends all behind it (`Env::failed`). Once a record was left, all long ones are, and are checked anew when
+every thread is done: the wrong one may be the one that was left. The first version of this rule asked only whether a record waits, and never ended on
+`cli/src/cases/bad_endless_behind_slow.ndjson`. In a short plan that ends with the first long record (a file of fewer than 4,096), and behind one that is known to be long, K0's patience always has its end.
 
 ### 17.10 Evidence
 
@@ -1057,7 +1073,8 @@ proofs by computation that take 2.2 M reductions together, and K2 stops at 500,0
 17. **A flag that K2 goes by is right in a file that is accepted**: if it is set, 4.37 allows what it stands for. The flags follow from the number of universe parameters, constructors and
     indices and from `isRec`. K0 checks each block, makes the recursors itself and compares all of these; one that differs is a rejection or no verdict. The other way round
     it doesn't hold: 4.37 projects from some types whose flag isn't set, one without large elimination for example. There K2 finds less, and K0 decides.
-18. **What is accepted beyond Lean 4.37 is true.** That Lean refuses some true files, for three reasons. Its comparison isn't transitive: it takes two values of `Unit` for equal, and
+18. **What is accepted beyond Lean 4.37 is true.** By claim 15 that is so whatever the file. The observed extensions are of three kinds; that there are no others is not
+    claimed. Lean 4.37's comparison isn't transitive: it takes two values of `Unit` for equal, and
     not two of `Unit × Unit`. Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
     `Quot.lift` when it looks for what a declaration needs, so a theorem that names `Quot.lift` and not `Quot` may come before the quotient, and fails; the short plan goes by the file's order.
     Of twelve such theorems that differ only in their name, Lean accepts three and refuses nine: it goes through the names in the order of their hashes.

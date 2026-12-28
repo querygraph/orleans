@@ -11,8 +11,9 @@ orleans check FILE [THREADS] [--lean=4.37|4.38|format]
 It exits with 0 if every declaration is accepted, 1 if one is rejected, and 2 if
 it declines the file. With `--lean=format` a file of format 3.2 is checked by the
 rules of Lean 4.38 and one of format 3.1 by those of Lean 4.37, but it also accepts some true
-files that Lean 4.37 refuses: where two levels are always equal and that Lean misses it, or two terms are
-equal only by way of a third. `--lean=4.37` gives that Lean's own answer, and takes longer.
+files that Lean 4.37 refuses: where two levels are always equal and that Lean misses it, where two terms are
+equal only by way of a third, or where that Lean comes to a theorem before the quotient that it needs.
+`--lean=4.37` gives that Lean's own answer, and takes much longer.
 
 ## How it works
 

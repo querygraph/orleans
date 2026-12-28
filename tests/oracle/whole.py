@@ -83,20 +83,25 @@ class Case(proofs.Case):
         self.theorem("asked", self.of("N", self.of("Nat.pow", lit(2), lit(exponent))), self.const("n"))
 
     def slow(self, of, x, y, parts=1):
-        """`k (of (slow + x))` and `k (of (slow + y))`, where `k` gives 0 whatever it gets, and `slow` is a sum of so many
-        numbers, each found in 40,000 steps."""
+        """`k (of (slow + x))` and `k (of (slow + y))`, where `k` gives 0 whatever it gets."""
         nat = self.const("Nat")
         lit = lambda n: self.expr(natVal=str(n))
         self.definition("k", self.pi(nat, nat), self.fun(nat, lit(0)), hints=REGULAR)
+        self.slow_number(parts)
+        at = lambda n: self.of("N", self.of("k", of(self.of("Nat.add", self.const("slow"), lit(n)))))
+        self.axiom("n", at(x))
+        self.theorem("asked", at(y), self.const("n"))
+
+    def slow_number(self, parts):
+        """`slow` is a sum of so many numbers, each found in 40,000 steps: 0, 1, 2 …"""
+        nat = self.const("Nat")
+        lit = lambda n: self.expr(natVal=str(n))
         rec = self.const("Nat.rec", [self.one])
         number = lambda n: self.of(rec, self.fun(nat, nat), lit(n), self.fun(nat, nat, self.var(0)), lit(40000))
         slow = number(0)
         for n in range(1, parts):
             slow = self.of("Nat.add", number(n), slow)
         self.definition("slow", nat, slow, hints=REGULAR)
-        at = lambda n: self.of("N", self.of("k", of(self.of("Nat.add", self.const("slow"), lit(n)))))
-        self.axiom("n", at(x))
-        self.theorem("asked", at(y), self.const("n"))
 
     def sum(self, exponent):
         """A proof of `N (2 ^ exponent + 1)` as one of `N (2 ^ exponent + (0 + 1))`."""
@@ -275,6 +280,26 @@ def bad_slower_power(f):
     # The same after 640,000 steps, which are more than K2 has for a declaration. Its second try unfolds `k` first.
     f.nat()
     f.slow(lambda x: f.of("Nat.pow", f.expr(natVal="2"), x), 1 << 32, (1 << 32) + 1, 16)
+
+
+@case
+def bad_endless_behind_slow(f):
+    # `cast X Y` is wrong, and is found so when 280,000 steps have said which of the two a type is. Who takes it for right meanwhile has
+    # a `Type` that holds its own functions, one of them applied to itself, and never finds out whether `c` is a type.
+    # So who puts off the first has to put off the second as well. `asked` is small, and so it's the last that is looked at.
+    f.nat()
+    f.slow_number(7)
+    nat, x = f.const("Nat"), f.var
+    two = f.level(succ=f.one)
+    large = f.sort(two)
+    # Under `X` and `Y`: `X`, because `slow` isn't 0.
+    which = f.of(f.const("Nat.rec", [f.level(succ=two)]), f.fun(nat, large), x(0), f.fun(nat, large, x(3)), f.const("slow"))
+    f.definition("cast", f.pi(large, large, x(1), x(1)), f.fun(large, large, which, x(0)), hints=REGULAR)
+    ops = f.pi(f.type, f.type)
+    held = f.of("cast", ops, f.type, f.fun(f.type, f.of("cast", f.type, ops, x(0), x(0))))
+    f.definition("loops", f.type, f.of("cast", f.type, ops, held, held), hints=REGULAR)
+    f.axiom("c", f.const("loops"))
+    f.axiom("asked", f.const("c"))
 
 
 # In what follows two terms are equal, and are found so without the power that is in both. Lean computes it before it

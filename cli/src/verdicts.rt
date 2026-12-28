@@ -10,7 +10,7 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 29] = [
+const CASES: [(&str, &str); 30] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
@@ -20,6 +20,7 @@ const CASES: [(&str, &str); 29] = [
     ("good_theorem", include_str!("cases/good_theorem.ndjson")),
     ("bad_circle", include_str!("cases/bad_circle.ndjson")),
     ("bad_classes_too_large", include_str!("cases/bad_classes_too_large.ndjson")),
+    ("bad_endless_behind_slow", include_str!("cases/bad_endless_behind_slow.ndjson")),
     ("bad_field_too_large", include_str!("cases/bad_field_too_large.ndjson")),
     ("bad_grows", include_str!("cases/bad_grows.ndjson")),
     ("bad_held_too_large", include_str!("cases/bad_held_too_large.ndjson")),

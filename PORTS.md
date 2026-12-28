@@ -18,7 +18,7 @@ Orleans differs on purpose, the difference is in the last column.
 | `term/src/*.rt` | `engines/slean-term/src/{node,store,decl,ids}.rs` | `src/` term tables, `docs/architecture.md` | slean 9e2e6eb1e955, gruszka 8600997709f9 | Five words a term as in LeanOx's `Store` (slean has 16 bytes and cold fields beside); small `Nat` literals inline; no hash index |
 | `kernel/src/check.rt` (K0) | `engines/slean-kernel/src/tc.rs`, `specs/014-kernel` | `src/`, `docs/architecture.md` | Lean v4.37.0 and v4.38.0-rc2 `src/kernel/type_checker.cpp` | Follows Lean's file function by function, substitution and all; the numeral size policy is `nat_bytes` and `check_nat_size` |
 | `kernel/src/inductive.rt` | `engines/slean-kernel/src/inductive*.rs` | `src/kernel/` | Lean `src/kernel/inductive.cpp`, `quot.cpp` | The quotient's comparison with the kernel's four is here for both Leans |
-| `kernel/src/replay.rt` | `ports/slean-kernel-lean` | | Lean `src/Lean/Replay.lean`, and `src/LeanChecker.lean` of v4.37.0 for the quotient's three names and the check after the replay | Plans the whole replay first, then checks on many threads |
+| `kernel/src/replay.rt`, `share.rt` | `ports/slean-kernel-lean` | | Lean `src/Lean/Replay.lean`, and `src/LeanChecker.lean` of v4.37.0 for the quotient's three names and the check after the replay | Plans the whole replay first, then checks on many threads; one without work takes half of another's |
 | `nat/src/lib.rt` (`orleans_nat`) | `num-bigint` | | | Written by hand: `num-bigint` doesn't compile with Rox yet (UPSTREAM.md). A package of its own, proved free of overflow and of indexes out of bounds (`rat prove -p orleans_nat`) |
 | `kernel/src/level.rt` | `engines/slean-kernel/src/level.rs` | `src/kernel/level.rs` | Lean v4.37.0 `src/kernel/level.cpp` | Follows Lean's file itself, function by function; order of `max` arguments by name as slean (FR106), where Gruszka goes by id and compares completely |
 
@@ -33,7 +33,7 @@ Reviews of the references are in `reviews/`, one file a review, named by its dat
 checkers read for ideas (aitp, hyperlean, nano-lean, kefir) are cloned under
 `~/src/lean/arena` and are not followed commit by commit.
 
-`kernel/src/k2.rt` and `kernel/src/heap.rt` (K2, first in line for files of Lean 4.38) follow no
+`kernel/src/k2.rt` and `kernel/src/heap.rt` (K2, which is asked first) follow no
 file line by line. What each idea is from: checking values and not terms, and a function
 down the type it has to have, AITP; whether something can be a proof read off its head's declared
 type, lojok, slean and AITP; two functions compared down their binders in two frames, slean; a
@@ -42,5 +42,6 @@ found equal, Lean's own until 4.33 (`equiv_manager.cpp`); an instance's one fiel
 lojok and Diesis; declarations in
 the file's order and in runs, slean and AITP; evaluations kept under a term's first copy, lojok
 and Diesis. Its rules are those of Lean 4.38's
-`type_checker.cpp` and `inductive.h`, or it gives up.
+`type_checker.cpp` and `inductive.h`, or it gives up; for a file of format 3.1 they are 4.37's where
+the two differ in what a reduction gives (DESIGN.md 19).
 
