@@ -1674,7 +1674,7 @@ All 514 tests take 41 s, before 63. By time it is 3rd of 33: Corn 5.74 s, PluPlu
 
 *Its machine, by our own report*: an AMD EPYC at 4.29 GHz with 8 processors on 4 cores, so eight threads share four of them, and a last cache of 32 MB. The file came within 3.7 s this time, and the processors had next to nothing to wait for: 26.8 s of their
 time went by meanwhile, 6.9 of them in Linux. For more than half of the huge pages that we asked for there was none (1,930 of 3,467), and 7,532 times a thread waited while Linux looked for one. After that, 17.4 s with 0.3 in Linux, and none refused.
-Without any huge page a run on our VM needs 30% more processor time. The Arena runs its tests by name, and its 16 GB are full of files when `cedar`, the first large one, begins: 149 refused there, 147 for `con-leche`, 1,121 for `cslib`. None is refused
+Without any huge page a run on our VM needs 8 to 9% more processor time (measured twice on 28 December; this said 30% until then). The Arena runs its tests by name, and its 16 GB are full of files when `cedar`, the first large one, begins: 149 refused there, 147 for `con-leche`, 1,121 for `cslib`. None is refused
 after `mathlib` has ended and left its memory free. So the next thing to try is to give a file's pages back once they are read (DESIGN.md 18.5).
 
 **The version after it, 2026-12-28, 04:00** (`ece6885`, version 2026-12-28.1 in the Arena, pull request 639). It closes the five ways to a false statement and the four faults with malformed files, and the last test with one right answer is accepted. Everything that `a22effb` was checked with ran on this very
@@ -1688,13 +1688,49 @@ instructions. It ran on a slower machine. Our tests of 0.3 s or more took a medi
 2.9 GB taken back. `navier-stokes-euler` comes after `mathlib` has left 4.9 GB free: nothing taken back, no huge page refused. For each GB of file and memory together Linux's own work takes 0.6 to 0.7 s of processor time where memory is free, 1.1 for `mathlib` and 1.2 for `cslib`. So the shortage costs these two
 some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our VM has 60 GB and shows none of this.
 
-**The next version, 2026-12-28, 06:32.** It has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It takes 163.2 G instructions on
-Mathlib with two threads, where the version before takes 168.6. Everything that one was checked with ran on this very program, and the two new sets above; nothing is accepted that Lean refuses. Its time isn't measured.
+*What small pages cost, and who should get the huge ones.* On our VM, eight threads, six rounds: with small pages for the terms' rows Mathlib takes 0.60 ± 0.21 s longer than 8.48 s, for the reader's two tables 0.36 ± 0.11 s, for both 0.95 ± 0.18 s. The reader's tables are touched first and so get the pages that are free. Rows first would,
+by our estimate, give the rows two thirds more of theirs and the tables hardly any: about even. Three builds that make the pages in another order (rows first, or each part of a table only when a thread needs it) are no faster where memory is free, 0.15 ± 0.10 s slower. So the order stays, and what helps is that memory stays free: that waits as `give-back-3` (DESIGN.md 18.6).
+Where Linux's 13 s go while `mathlib` is read there can only be guessed from its counts for our six largest files (a fit within 9%, each file left out in turn): 3.5 to 6 s for the file itself, 3 to 5 s for making room for huge pages (7,487 times that a thread waited for one), 2 to 6 s for 225,000 switches between threads.
+
+**The next version, 2026-12-28, 10:20.** `6c8c8b3` has the better order (below), refuses the malformed files that crashed the one before, declines blocks with names that only Lean's own generation makes, and refuses a nested type whose constructor has a name from elsewhere (17.8). It compares 40 names with
+Lean's, and by 128 bits of a SHA-256. It closes the two ways to a false statement that were found this morning (the next two paragraphs). On Mathlib it takes 163.1 G instructions with two threads and 165.2 G with four, where the version in the Arena takes 168.6 and 171.5.
+With the file in memory and eight threads it takes 8.5 s where that one takes 9.0, and 67.2 s of processor time where that takes 70.7: in the same rounds 0.48 ± 0.09 s less, the mean of twelve runs and six.
+
+The whole set of checks ran on this very program from 08:59 to 09:55, all 24 steps, and nothing is accepted that Lean refuses. So did the first reader's 28 sets, 91,682 files, in three ways beside the version of 05:50: no verdict differs. Gruszka's 650 test files give the same verdict in five ways: as in the Arena, on one thread,
+with everything offered to K2 early, with both kernels, and with limits 128 times smaller. Lean accepts every file of theirs that Orleans accepts. Orleans refuses eleven that Lean 4.37 accepts, for they bring a `Nat`, `Nat.add` or `String` of their own.
 
 **Four names were missing, 2026-12-28, 08:41.** `--lean=format` refuses a file that declares a name of Lean's prelude otherwise, if the kernel takes that name for Lean's. We compared 36 names and need 40. Where it generates a recursor, Lean's kernel (`consume_type_annotations`) puts `α` for `outParam α`, `semiOutParam α`,
 `optParam α v` and `autoParam α t`, by the names alone. A file that has none of Lean's prelude can declare `inductive outParam (α : Type) : Type` without constructors. It gets the recursor `outParam.rec : ∀ (motive : α → Prop) (t : α), motive t`, which proves `False` in 25 lines without an axiom. Lean 4.37.0 and 4.38.0-rc2 accept
 it, and so does every version of Orleans in the Arena up to `ece6885`. No test there has such a file. Lean doesn't support a prelude of one's own: `lake comparator` compares these names since 30 August 2026, with the words "the kernel makes no guarantees when fed other definitions here". A second Claude found the gap by comparing our
 list with every name in Lean's kernel. The lesson: Lean keeps a list of its own, and ours is now compared with it.
+Nothing false comes of the other places where Lean's kernel takes these names off. It checks the type of every recursor that it has made (`check_recursors`), and there each parameter, index and field is used by something that still expects the type with its mark. Only the last variable of a type without constructors is
+used by nothing else. PluPlu made 288 files that try every place with each of the four names, in both formats. Lean accepts no wrong one but those of the known kind, K0 by Lean's rules says what Lean says, and as the Arena runs Orleans it accepts none of them.
+The second Claude then made 1,287 blocks with these names in every place, and compared each recursor with one made without taking a mark off: the same in 587, which Lean accepts, and another in 692, which it refuses. The other eight are two of the known kind and six for which Lean's own rule gives no recursor.
+
+**What else a kernel takes for granted, 2026-12-28, 12:00.** Four questions followed from that, and none of them has shown another way to a false statement.
+
+- *Which names does our code know?* Forty of them have a print. Six have none and need none. `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind` compute only past the quotient's own record, which is accepted only if all four are as in Lean. `Eq` is looked at once, there, by its type and its constructor's. `_nested` only refuses: the
+  names that Orleans gives itself are numbers that no file can write.
+- *Where is a constant compared by its name alone?* Lean and K0 compare with `Bool.true` so (lean4 #16780, #17202), and a file's own type `Bool.true.{u}` proves `False` in both Leans. It is among the forty. The other places are `String.ofList`, where the terms are compared with their levels afterwards, and
+  `eagerReduce`, which only chooses a way to compute.
+- *Can a literal be made with itself?* By Lean 4.37's rules `"a"` stands for `String.ofList [Char.ofNat 97]`, so a file can define `String.ofList` by a text. With a `String` of its own that has no elements it proves `False`, for Lean 4.37.0 and for both kernels by its rules. At 269 places in Lean's own exports we put a
+  text or a byte array into the functions that literals stand for and into what these call. Lean takes every such file, and so does each kernel by Lean's rules. As in the Arena Orleans refuses the 122 in which something is computed otherwise, and accepts the 147 where only a proof, or
+  something that only a proof calls, has changed: the statement is still Lean's own.
+- *What have others found?* From the reports about Lean's kernel, nanoda and con-leche come 580 files made from Lean's exports, and 1,801 more are test files of con-leche, pestka, con-ron and pestycyd, of closed pull requests to the Arena, and out of the reports themselves. As in the Arena and in five other ways Orleans accepts five that
+  Lean refuses, all true: a text with a raw control character in it (3.1), three with a structure whose fields have one element each, which Lean 4.38 takes for a type with one element and 4.37 doesn't, or with two proofs of one proposition, and one where Lean's order of replay misses `Quot.lift`. con-leche's 27 files on the
+  flags of format 3.2 end as con-leche and Lean 4.38 say.
+
+Numbers were tried too: 80,000 random statements about numbers of up to 1,103 bits, texts and byte arrays, half of them false, 25,523 of PluPlu's, and 3,000 of which Lean 4.38 was asked each. Neither kernel accepts a false one, nor does the build with small limits. Without a variable every true one is accepted.
+Of the 5,820 true ones with a variable K2 gives up 687, and K0 refuses 145 and leaves 433 without an answer. On the 3,000 K0 says what Lean says every time.
+What stays open is Lean's as well: an axiom counts for what it says. A file that declares `Quot`, `Iff` or `Nonempty` itself and adds Lean's axioms `Quot.sound`, `propext` or `Classical.choice` over them proves `False`, in Orleans as in Lean.
+
+**Small faults that wait for the next version.** None of them lets anything false through, and no test of the Arena shows one.
+
+- A header with a Lean between those whose libraries we have (4.38.0, say) makes `--lean=format` refuse a file whose prelude has changed since, where it should decline. The first Arena on a new Lean would see honest files refused.
+- The prints read metadata as part of a term, so an honest export with `--export-mdata` is refused.
+- A `partial` constant under one of the quotient's names is refused in format 3.2, where Lean skips it.
+- A recursor in another block's record is refused in format 3.1, where Lean goes by the names. So is `Eq` if its constructor has the unsafe mark.
+- A raw control character within a text is read; Lean refuses the line.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
 the plan marked the quotient's record as done, which nobody had looked at: with `Quot : False` in it a file of 1.4 KB proves `False`. It concerns only files of format 3.1 that have 268 MB or more and come from a slow disk, and two versions in the Arena, `a22effb` and `ece6885`: the ones before gave K2 nothing of that format early. The second Claude found it while it asked what the kernels take for granted about a name. Now
@@ -1703,6 +1739,8 @@ a record is done only if K2 took that very record; the file is among the tests (
 **A better order, 2026-12-28, 04:50.** How much K2 finds again depends on which records follow each other on a thread. In the order of the types of their first eight variables Mathlib takes 161.9 G instructions on one thread, by namespace, as we had it,
 166.4 G, and as the file has them 174.4 G (DESIGN.md 17.9). With runs of up to 16,384 records and not 1,024, four threads take 164.8 G; they took 171.5 G. What is checked while the file arrives still goes in the file's order. That costs some 3 G when the
 file comes as slowly as in the Arena, and is most of the difference between the Arena's count and ours.
+Sorting what a thread takes doesn't get that back. By types only within so many records of the file after one another, one thread takes 173.8 G with 4,096 of them, 173.3 with 16,384, 172.6 with 32,768, 169.8 with 131,072 and 167.7 with 262,144: what helps
+stands far apart in the file. Offering K2 only larger declarations early doesn't either: 168.9 to 169.8 G for four limits, and 169.2 without one, with four threads and the file at 600 MB a second.
 
 **Files from a disk, 2026-12-27, 22:50** (branch `fast`, not in this version). One light thread asks the disk ahead, and the eight that decode and check read the chunks themselves (DESIGN.md 18.5). At 1.2 GB a second (in the Arena's run of
 `a22effb` the file came at 1.85) Mathlib takes 9.4 s where `52464d0` takes 11.1, with 75 s of processor time and not 87. A faster disk helps no more: without a limit the file is there after 2.6 s, not 4.6, and Mathlib takes 9.7 s either way.
@@ -1759,13 +1797,13 @@ by its nature.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena, 0.3 s behind the first. What decides now is processor time, 44 s to Corn's 36: 7 of them are Linux's, and I think that most of those go to memory (above).
-   The new way of reading, on branch `fast`, needs fewer threads. The rest goes to memory that isn't in a cache, a quarter to the reader. Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576
-   values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
-   The Arena ranks by instructions: at 174.0 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory 163.6 G on one thread: 30 G are the
+1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena: 7.52 s on a slow machine that day, 6.00 s the run before, where Corn takes 5.74 and PluPlu 5.80. What decides is processor time, 54 s to Corn's 36. 13 of ours are Linux's, on a machine
+   with hardly any free memory (above). Two changes for that are written and wait for Astra's review: the threads read the file themselves (`reader-3`), and what has been read goes back to Linux (`give-back-3`). The rest goes to memory that isn't in a cache, a quarter to the reader.
+   Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576 values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
+   The Arena ranks by instructions: at 178.4 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory and one thread 162 G: 30 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
-   Next: an application's text and row in one step (lojok's way: 63 instructions each, ours 175, so 8 to 10 G), K0's recursors compared
-   with the constructors and not generated (up to 5 G), a set of a constant's universe parameters.
+   Next: K2 checks the types within inductive blocks too (`types-3`, 4.3% fewer, waits for Astra), and a set of a constant's universe parameters. With `types-3` all that K0 still does for inductive types is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
+   An application's text and row in one step is lojok's way and takes 63 instructions, where ours are 171. It fits one thread. With chunks decoded side by side a third of a chunk's operands are in the chunk before it, so the rows would have to be made one chunk after another.
    A node of 16 bytes cost slean as many cycles as one of 24.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
@@ -1784,7 +1822,6 @@ by its nature.
    `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). It waits for
    Astra's review.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
-8. **Mathlib**: in the container and accepted. Next an export of Mathlib
-   by Lean 4.38, the Arena's `mathlib` test, and K0's memory on it.
+8. **Mathlib**: both Leans' exports are in the container and accepted, by K0 alone too. K0's memory on it is 11.6 GB with four threads, too much for the Arena's machine if it ever had to do all.
 9. `rat run --with FILE` is in rat's `main`: try it on Mathlib's file, and see what `tools/bench.sh` can
    leave to it.

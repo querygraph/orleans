@@ -96,6 +96,16 @@ tests: on 2026-12-26 a wrong `casesOn` step passed every test and rejected Mathl
 `/work/bin/guarded.sh 20 /work/bin/orleans check …`: a rule tried the same day took Mathlib to 59 GB
 and the VM killed it.
 
+## Rules of soundness that aren't seen in one place of the code
+
+- K2 keeps values from one record of a session to the next, and finds them again without asking whether the record may see what is in them. So it may look at a record only
+  if everything that the record names stands before it (`Plan::is_sound`).
+- What K2 accepts is noted by a declaration's number. Whoever reads that note asks whether the place belongs to that very declaration.
+- Every number of the file is looked at before it is used, and everything that the kernels count has a limit where it is made. A cast that doesn't fit is undefined.
+- A new decline stands after every check that refuses, or it hides a wrong file.
+- The names that Lean's kernel knows without looking are in `kernel/src/pins.rt`. For a new Lean, compare them with that Lean's own list (`primitiveTargets` in `lake/Lake/CLI/Check.lean`) and with the names in its kernel's source,
+  and make the prints with `orleans pins` and with `tools/pins.py`, which has to give the same.
+
 ## Before trusting a check
 
 - See it fail once: give it a file or a build that is wrong. `echo "$(basename $f) exit $?"`
@@ -125,6 +135,13 @@ and the VM killed it.
   with `--lean=4.37` puts K2 first without the look at whether `Nat.add` and `String` are Lean's own, which refuses most small test files. Lean 4.37's own
   checker for such a file is `leanchecker --from-export`, and runs on the Mac too.
 - When Lean refuses a file that was made to be refused, read its reason: it may be another mistake.
+- A refusal counts only if the right file beside it is accepted. Eleven files about string literals were all refused, the right one too, because their types stated no recursors.
+- Files with a `Nat`, `String` or `outParam` of their own need `--lean=4.38` or `--lean=4.37`: `--lean=format` refuses them for these names, before any declaration is checked.
+- A comparison that finds nothing may have asked nothing. Read how many it asked, and see it fail on a build that is wrong on purpose. A small file gets the short plan only if it has a `String`
+  that reaches `Nat`, `Bool` and `List`.
+- Run made-up files under a limit of memory that kills only its own child: some take all of the VM's in seconds. `/work/bin/guard GB COMMAND` in the bench container does that.
+- A script of several steps looks at `~/.bench-turn` before each of them, and says which files it left out.
+- Let a reader who didn't write it attack each change to K2, the plan or the reader before it lands. Of the seven ways to a false statement that were closed on 28 December 2026 two such readers found six, and the checks above none.
 
 ## Measuring
 
@@ -138,6 +155,10 @@ The Arena ranks by the instructions on `mathlib`. The VM has no hardware counter
 Arena's within 0.1% (234.1 and 234.3 G for `6dd2fb5`). The Arena's CPU is
 1.7 times as fast as the VM's. Fewer instructions don't mean less time: `6dd2fb5` took 41% of the
 instructions of `9c418c8` there, and as long.
+
+It has 8 processors on 4 cores and 16 GB. When `mathlib` begins, 12 GB of those are full of other tests' files and 2.6 GB are free, so Linux has to make room while Orleans reads, and half of the huge pages are refused. Our VM shows
+none of that. Orleans tells on standard error what Linux did, and the Arena publishes it. Count the whole of Mathlib and not a part: twice a part has misled us. The threads matter too: with eight, K2 finds less again than with two.
+Look into GOALS.md before a trial: it has what was tried and dropped, with figures.
 
 To choose among several small changes, build them in the combinations of a fractional factorial design and
 give the times to `tools/factorial.py`: one build against another needs four times the runs.

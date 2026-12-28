@@ -40,11 +40,11 @@ equal only by way of a third, or where that Lean comes to a theorem before the q
 - If a large file isn't in memory yet, a thread that waits for the next part gives K2 what is there
   already. `ORLEANS_EARLY=0` turns that off.
 - Recursors must be those that Lean generates.
-- With `--lean=format`, the declarations that the kernel computes with natively
-  (`Nat.add`, `String` and the like) must be those of Lean's own library, by a
-  fingerprint of each and of what it rests on. Lean itself doesn't check this,
-  so `--lean=4.37` and `--lean=4.38` don't either. The fingerprint is not a
-  cryptographic hash.
+- With `--lean=format`, the 40 declarations that the kernel takes for Lean's by
+  their names (`Nat.add`, `String`, `outParam` and the like) must be those of
+  Lean's own library of 4.34 to 4.38. Orleans compares 128 bits of a SHA-256
+  over each of them and all that it rests on. Lean itself doesn't check this,
+  so `--lean=4.37` and `--lean=4.38` don't either.
 - `nat/` is the big-number arithmetic. Rattle proves that it has no overflow and
   no index out of bounds; the rest of the program is not proved yet.
 
