@@ -18,6 +18,8 @@ docker cp -q "$root/tools/each.lean" "$box:/work/changed/each.lean"
 docker exec -i "$box" nice -n 10 bash -s "$bin" "$export" "$seed" "$copies" "$every" "$threads" <<'INNER'
 set -eu
 bin=$1; export=$2; seed=$3; copies=$4; every=$5; threads=$6
+# A part of each copy's name, and of no other: `changed` is one in Lean's own library.
+mark=orleansCopy
 cd /work/changed; lean=/work/lean/lean-4.38.0-rc2-linux
 gcc -O2 -o changed-copies changed-copies.c
 if ! cmp -s each.lean each.built; then
@@ -26,14 +28,14 @@ fi
 n=$(basename "$export" .ndjson)-$seed
 ./changed-copies "$export" "$n.ndjson" "$seed" "$copies" "$every"
 run() { local to=$1 c=0; shift; "$@" > "$to" 2> "$to.err" || c=$?; echo "$(tail -n 1 "$to")"; [ "$c" = 0 ] || [ "$c" = 4 ] || { echo "$1 ended with $c: $(tail -c 300 "$to.err")"; exit 1; }; }
-run "$n.k2" env ORLEANS_KERNELS=first "$bin" compare changed "$n.ndjson" "$threads"
-run "$n.k0" env ORLEANS_KERNELS=k0 "$bin" compare changed "$n.ndjson" "$threads"
-run "$n.lean" ./each changed "$n.ndjson" "$threads"
+run "$n.k2" env ORLEANS_KERNELS=first "$bin" compare $mark "$n.ndjson" "$threads"
+run "$n.k0" env ORLEANS_KERNELS=k0 "$bin" compare $mark "$n.ndjson" "$threads"
+run "$n.lean" ./each $mark "$n.ndjson" "$threads"
 rm "$n.ndjson"
 # By the number of the copy: what each says, r for a refusal.
-awk '
-    { kind = $0; sub(/.*k/, "", kind); id = $0; sub(/.*changed/, "", id); word = $1 == "accepted" ? "a" : $1 == "undecided" ? "u" : $1 == "K2" ? "k" : "" }
-    word == "" || !/changed[0-9]+k[0-9]+$/ { next }
+awk -v mark=$mark '
+    { kind = $0; sub(/.*k/, "", kind); id = $0; sub(".*" mark, "", id); word = $1 == "accepted" ? "a" : $1 == "undecided" ? "u" : $1 == "K2" ? "k" : "" }
+    word == "" || $0 !~ (mark "[0-9]+k[0-9]+$") { next }
     { seen[id] = 1; name[id] = $NF; said[FILENAME, id] = word }
     END {
         for (id in seen) {

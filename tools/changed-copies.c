@@ -2,7 +2,7 @@
  *
  *   changed-copies IN OUT SEED COPIES [EVERY [ONLY]]
  *
- * Behind each EVERYth definition or theorem come COPIES copies of it, each with a name of its own, `NAME.changedNkK`, and one change.
+ * Behind each EVERYth definition or theorem come COPIES copies of it, each with a name of its own, `NAME.orleansCopyNkK`, and one change.
  * N is the copy's number and K the kind of the change. All else stays as it is, but for the numbers of names, levels and terms, and nothing uses
  * a copy. So each copy is a question by itself: is this declaration right? tools/changed-copies.sh asks Orleans' kernels and Lean's.
  *
@@ -656,7 +656,7 @@ static void write_copy(Declared d, u64 seed, u32 before) {
         return;
     }
     char part[40];
-    int n = snprintf(part, sizeof part, "changed%uk%d", number, kind);
+    int n = snprintf(part, sizeof part, "orleansCopy%uk%d", number, kind);
     u32 id = next.names++;
     PUT("{\"in\":"), put_number(id), PUT(",\"str\":{\"pre\":"), put_number(new_name[d.name]), PUT(",\"str\":\""), put(part, n), PUT("\"}}\n");
     if (copy.names_itself) {
