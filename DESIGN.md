@@ -1140,9 +1140,9 @@ then the processors are the limit. From memory Mathlib takes 8.3 s and 65 s of p
 time on 170,000 declarations, and the plan is 8.4 s shorter for it; at 1.3 GB it is 27.0 s for 387,562, and 22.2 s less. So the early check costs a fifth to a half more than the same work in the plan, which has the order of namespaces and
 nobody beside it who fills the last cache with other rows. The other 3 s are Linux's, for a file that isn't in memory yet. The host was busy with other things for some of the runs, so single ones differ by up to 3 s.
 
-*What the next run will tell*: for a file of 256 MB or more Orleans now writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
-program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, and how many huge pages were given and refused. It also
-names the processor, on how many cores its eight threads run, and how large the last cache is: we know none of these three of the Arena's machine for sure.
+*What it says of its machine*: for a file of 256 MB or more Orleans writes to standard error, which the Arena publishes, what Linux says of the machine until the file was read and after (`cli/src/machine.rt`): the time in the
+program and in Linux, the processors' idle and stolen time, how often they went from one thread to another, page faults, how many huge pages were given and refused, and what Linux took back of the memory that files had. It also says how much memory
+was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28").
 
 ## 19. K2 for files of format 3.1 (2026-12-27)
 
