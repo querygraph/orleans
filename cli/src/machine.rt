@@ -70,11 +70,23 @@ impl Times {
     }
 }
 
-/// The first processor's name and its speed now, by Linux.
+/// What Linux says of the first processor: its name and its speed now, how many processors its chip shows and on how many
+/// cores, and how large its last cache is.
 pub fn processor() -> String {
     let Ok(facts) = fs::read("/proc/cpuinfo") else { return String::from("unknown") };
+    let mut cache = 0;
+    if let Ok(size) = fs::read("/sys/devices/system/cpu/cpu0/cache/index3/size") {
+        cache = field(&size, 0);
+    }
     let name = std::str::from_utf8(line(&facts, b"model name\t: ")).unwrap_or("unknown");
-    format!("{} at {} MHz", name, field(line(&facts, b"cpu MHz\t\t: "), 0))
+    format!(
+        "{} at {} MHz, {} processors on {} cores, last cache {} KB",
+        name,
+        field(line(&facts, b"cpu MHz\t\t: "), 0),
+        field(line(&facts, b"siblings\t: "), 0),
+        field(line(&facts, b"cpu cores\t: "), 0),
+        cache
+    )
 }
 
 /// `/proc/self/stat` after the program's name, which is in parentheses with whatever is in it.
@@ -148,7 +160,7 @@ mod tests {
         assert!(fact(facts, b"compact_stall ") == 12 && fact(b"", b"ctxt ") == 0);
         let named = b"processor\t: 0\nmodel name\t: AMD EPYC 9R14\ncpu MHz\t\t: 3700.123\n";
         assert!(line(named, b"model name\t: ") == b"AMD EPYC 9R14" && line(named, b"none") == b"");
-        assert!(field(line(named, b"cpu MHz\t\t: "), 0) == 3700);
+        assert!(field(line(named, b"cpu MHz\t\t: "), 0) == 3700 && field(b"32768K\n", 0) == 32768);
     }
 
     #[test]
