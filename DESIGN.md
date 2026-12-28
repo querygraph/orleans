@@ -826,7 +826,8 @@ sure: with others, a literal's arithmetic and the definition's own steps could g
 *What K2 finds equal doesn't add up to more any more.* Up to `a22effb` it joined values that it found equal into classes, and took the wanted type that a function had been checked against for the function's own. By the
 claim both are right but for numbers past Lean's limit, and there they accepted true equations that Lean refuses, depending on what the session had seen (17.8). Now it remembers pairs only, and a function's kept
 type only to recognize that very type again (`proof_class` reads it too, and only whether it is a proposition). In turn with the build before, seven runs of Mathlib from memory each, it took 64.5 s of processor time against 69.0 (the best four of each). The host was busy with other
-things, so that says only that it costs nothing that shows.
+things, so that says only that the difference doesn't show in the time. Counted, the pairs take 0.7% more instructions on Mathlib (166.4 to 167.6 G on two threads), and all that was repaired
+after `a22effb`, here and in 17.8, takes 1.5% (168.9 G).
 
 A pair has a left and a right, since the comparison has them: the variable of two binders gets the left one's type here, and the right one's in Lean. Lean's own sets of pairs don't tell the sides apart, but they end with the
 declaration, and K2's last for a session. For the same reason a second try (17.7) has a session to itself, and so has a declaration in which `eagerReduce` meets a variable: there numbers are computed in terms with variables too, so more is equal and

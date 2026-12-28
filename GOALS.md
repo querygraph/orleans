@@ -1610,7 +1610,7 @@ that Lean 4.37 refuses. The pairs are gone, and a replay now counts what it acce
 Its last look found one weakness more, which stays for now: K2 joins what it finds equal into classes, so after `g A = g B` and `g B = h B` it accepts `g A = h B` without computing the number that Lean refuses (DESIGN.md
 17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new.
 
-*That weakness is gone too*, in the version after `a22effb`. K2 keeps pairs and no classes, and the type that a function was checked against only to recognize that type again. It costs nothing that shows (DESIGN.md 17.4).
+*That weakness is gone too*, in the version after `a22effb`. K2 keeps pairs and no classes, and the type that a function was checked against only to recognize that type again. It takes 0.7% more instructions on Mathlib, and no time that shows (DESIGN.md 17.4).
 A second Claude read that repair as well and found two ways that were left for one declaration to help another: a pair counted for both of its sides, and what a second try finds on its short ways lasted for the session. Both are closed. And it
 wrote five small true theorems that K2 takes by itself and Lean refuses for a number's size, because a value brings its own type along. Those stay for now, with their files in `cli/src/cases/left/`, and a test that says so.
 Its third look found four ways more, all of them older than the repair: a function counted as checked though one of its domains had only been compared, what was found while `eagerReduce` is compared was shared with what was
@@ -1618,7 +1618,7 @@ found without, in both directions, and a closed value kept what rule K had found
 itself, and nothing counts there that was found equal without. One way is left by which one declaration helps another past a number, `left/bad_by_rule_k*`: to close it as well took 1.5% more instructions on Mathlib, and only the file made for it has the form.
 **Five ways to a false statement** (DESIGN.md 17.8) were found by reading, four of them by the same reader. A single evaluation could make more values than their numbers have bits for, and one was taken for another: a file of 250 lines passes the version in the Arena
 (`a22effb`, and all since `6dd2fb5`), and Lean refuses it. The other four need 16 GB or more of large numbers, of recursors' rules, of the file's own lists or of the list of what names what, whose places then began again. All are closed, with a bound where the things are made and a build with
-small limits for the checks (`tools/small-limits.sh`).
+small limits for the checks (`tools/small-limits.sh`). Together, what was repaired after `a22effb` takes 1.5% more instructions on Mathlib: 166.4 to 168.9 G on two threads. A count of a sixteenth part had said 1%, so count the whole.
 
 *What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
 its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.
