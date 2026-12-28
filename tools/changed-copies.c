@@ -624,7 +624,10 @@ static int change_declaration(int kind, Declared *d, u32 before, Copy *copy) {
         return to != NONE && (copy->type = walk(d->type, 0, 0)) != NONE && (copy->value = walk(d->value, 0, 0)) != NONE;
     }
     u32 is = change(kind, place);
-    if (is == NONE || loose[is = rebuild(place, is)] != 0) return 0;
+    if (is == NONE) return 0;
+    /* Before `loose` is read: this may move it. */
+    is = rebuild(place, is);
+    if (loose[is] != 0) return 0;
     *(in_type ? &copy->type : &copy->value) = is;
     return 1;
 }
