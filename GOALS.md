@@ -1793,7 +1793,7 @@ records, sessions of 2^17, 2^19 and 2^20 values take 1.8% more, 1.0% and 1.7% fe
 
 **What K2 does on Mathlib, counted, 2026-12-28, 08:00.** It evaluates 110.6 M applications: 33% while something is unfolded or a recursor goes on, 25% are what has to be checked, 23% types of results, 6% terms to compare, 6% wanted
 types, 5% go down into functions. Of the 92.5 M values that it makes 7.8% are proofs. A check asks for 12.5 M comparisons, and they take 40% of the time: 6.3 of 14.0 s are equations with variables, 5.8 other types with
-variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor does a definition: the one unfolded most, `DFunLike.coe`, is one unfolding in twenty. So there is no hot spot left to take out. Four ideas went with that:
+variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor does a definition: the one unfolded most, `DFunLike.coe`, is one unfolding in twenty. So there is no hot spot left to take out. Five ideas went with that:
 
 - *No values for proofs*, as Diesis and lojok have it: worth less than 1%, by the count above.
 - *The wanted type goes down with the check*, so that a result's type is compared with it and not made first: 0.5 to 5% more instructions on three samples, in five forms. Probably because many results' types have
@@ -1802,6 +1802,9 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 - *Each session has rows of its own*: the reader keeps three plain words of a record and looks at no other, and K2 takes the terms that it needs over, with masks and first copies found there. Such a reader takes 5.1 s of processor time where ours takes 13.0, and 1.5 GB where ours
   takes 4.8. But the sessions look at 154 million rows together (207 million with sessions of 2^15 values), and the file has 119 million. In a trial each session took over 215 to 264 million, at some 100 ns a row, mostly spent waiting for memory: 25 to 29 s more than the 53 of the whole check. A better take-over could halve that and still save nothing.
 - *A piece of the file is checked as soon as it is decoded*, while its rows are still in the cache: 67.7 s of processor time on one thread, where 46.0 are enough in our order. In the file's order without that it takes 51.2.
+- *A term in 16 bytes*, not 24, with what a part is (a variable, closed, an application, a function) beside its number, so that K2 needn't read the part's row to know it. Built at 14:00 for K2's evaluator, beside the rows as they are, in three forms: two
+  arrays of 8 bytes, the same with an application's closed beginning evaluated as one value, and one row of 16 bytes. K2 takes 10, 11 and 8% more processor time than now, each form beside the present build on two threads, Mathlib in memory, two rounds. The second form
+  takes 172.3 G instructions, not 156.0, the making of its arrays included. An application's arguments stand mostly in the rows right before it, so a shorter row saves few misses, and taking it apart costs more. slean found the same: as many cycles with 16 bytes as with 24.
 
 **Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
 
@@ -1833,13 +1836,11 @@ by its nature.
    reader's, 9 G K0's on inductive types, the rest K2's.
    Next: a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
    An application's text and row in one step is lojok's way and takes 63 instructions, where ours are 171. It fits one thread. With chunks decoded side by side a third of a chunk's operands are in the chunk before it, so the rows would have to be made one chunk after another.
-   A node of 16 bytes cost slean as many cycles as one of 24.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
    rejection; names with two ids; the name of a `let`; the prelude check the
    Arena wants; the two slow tests.
-3. **Store**: 16 or 8 bytes a term with cold fields beside; proofs' terms
-   apart from the rest, so they can be dropped when their theorem is checked.
+3. **Store**: proofs' terms apart from the rest, so they can be dropped when their theorem is checked.
 4. **Kernel** (G9.2), in `kernel/`: levels are in, by 4.37's rules (4.38's
    complete comparison comes with format 3.2); next the checker that follows `type_checker.cpp`, each
    declaration from nothing, fresh variables always. Fast paths come after,
