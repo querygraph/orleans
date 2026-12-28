@@ -20,7 +20,7 @@ pub enum ByK0 {
     Accepted,
     /// A fault of K2's, or a true statement that Lean's way misses.
     Refused,
-    /// It stopped at the end of its patience.
+    /// It stopped at the end of its patience, or it can't say.
     Undecided,
 }
 
@@ -91,8 +91,9 @@ fn ask(store: &Store, plan: &Plan, shares: &Shares, part: usize, run: &Run, mark
         let by_k0 = match checked {
             _ if checker.is_left() => ByK0::Undecided,
             Ok(()) => ByK0::Accepted,
-            Err(_) if !by_k2 => continue,
-            Err(_) => ByK0::Refused,
+            Err(Stop::Reject(_)) if !by_k2 => continue,
+            Err(Stop::Reject(_)) => ByK0::Refused,
+            Err(_) => ByK0::Undecided,
         };
         all.push(Said { decl: first as u32, by_k0 });
     }
