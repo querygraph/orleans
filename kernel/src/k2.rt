@@ -931,15 +931,7 @@ impl K2 {
         if decl.name != p.a || decl.kind != DeclKind::Induct || decl.flags & HAS_PROJECTIONS == 0 || run.n != s.lists[more] {
             return Err(self.fail(11));
         }
-        let ctors = more + 4 + s.lists[more + 3] as usize;
-        if s.lists[ctors] != 1 {
-            return Err(self.fail(11));
-        }
-        let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
-        if s.lists[s.decls[ctor as usize].params as usize] != s.lists[decl.params as usize] {
-            return Err(self.fail(11));
-        }
-        let c = self.heap.constant(s, ctor, hv.b);
+        let c = self.constructor(s, env, hv.a, hv.b)?;
         let ty = self.type_of(s, env, c, depth + 1)?;
         let mut ty = self.type_at(s, env, ty, run, depth)?;
         let mut k = 0;
@@ -963,6 +955,17 @@ impl K2 {
         }
         let w = self.pi_of(s, env, ty, depth)?;
         self.heap.domain(s, env, w)
+    }
+
+    /// The one constructor of the inductive type `of`, at the type's levels. The file may say that it has one and be wrong.
+    fn constructor(&mut self, s: &Store, env: &Env, of: u32, levels: u32) -> Result<u32, Stop> {
+        let more = s.decls[of as usize].more as usize;
+        let ctors = more + 4 + s.lists[more + 3] as usize;
+        if s.lists[ctors] != 1 {
+            return Err(self.fail(11));
+        }
+        let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
+        Ok(self.heap.constant(s, ctor, levels))
     }
 
     // Checking.
@@ -1666,22 +1669,17 @@ impl K2 {
             let (h, n) = if av.tag() == T_APP { (av.a, av.c) } else { (app, 0) };
             let hv = self.heap.look(h);
             if hv.tag() == T_CONST && hv.a == rec.induct {
-                let more = s.decls[rec.induct as usize].more as usize;
-                let ctors = more + 4 + s.lists[more + 3] as usize;
-                if s.lists[ctors] > 0 {
-                    let ctor = self.heap.visible(s, env, s.lists[ctors + 1])?;
-                    let c = self.heap.constant(s, ctor, hv.b);
-                    let keep = if rec.params < n { rec.params } else { n };
-                    let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep })? };
-                    let its = self.type_of(s, env, made, depth + 1)?;
-                    let met = self.met;
-                    let same = self.same(s, env, app, its, depth + 1);
-                    if self.met != met && !self.eager && w.top() == 0 {
-                        self.by_rule_k = true;
-                    }
-                    if same? {
-                        rule = 0;
-                    }
+                let c = self.constructor(s, env, hv.a, hv.b)?;
+                let keep = if rec.params < n { rec.params } else { n };
+                let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep })? };
+                let its = self.type_of(s, env, made, depth + 1)?;
+                let met = self.met;
+                let same = self.same(s, env, app, its, depth + 1);
+                if self.met != met && !self.eager && w.top() == 0 {
+                    self.by_rule_k = true;
+                }
+                if same? {
+                    rule = 0;
                 }
             }
         }
@@ -2583,10 +2581,8 @@ impl K2 {
         if decl.kind != DeclKind::Induct || decl.flags & HAS_ETA == 0 {
             return Ok(false);
         }
-        let more = decl.more as usize;
-        let ctor = self.heap.visible(s, env, s.lists[more + 5 + s.lists[more + 3] as usize])?;
         // The fields are those of the constructor's type, whatever the file's count of them says.
-        let c = self.heap.constant(s, ctor, hv.b);
+        let c = self.constructor(s, env, hv.a, hv.b)?;
         let its = self.type_of(s, env, c, depth + 1)?;
         let mut its = self.type_at(s, env, its, run, depth)?;
         let mark = self.heap.scope();

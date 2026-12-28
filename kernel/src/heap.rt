@@ -1264,7 +1264,7 @@ impl Heap {
         Ok(self.make(T_SORT, level, 0, 0, 0))
     }
 
-    /// The parameters at `params` in the store's lists under the levels of `list`, as many.
+    /// The parameters at `params` in the store's lists under the levels of `list`, if they are as many.
     fn sub_for(&mut self, s: &Store, params: u32, list: u32) -> Result<u32, Stop> {
         if list == 0 {
             return Ok(0);
@@ -1281,7 +1281,8 @@ impl Heap {
             self.sub_of.put(k, sub);
             return Ok(sub);
         }
-        if self.subs.len() == SUBS {
+        // In a wrong file a type's constructor, which is taken at the type's levels, can have other parameters than the type.
+        if self.subs.len() == SUBS || s.lists[params as usize] != self.vals[list as usize].c {
             return Err(Stop::Later);
         }
         self.subs.push(Sub { params, list });
@@ -1344,8 +1345,8 @@ impl Heap {
 
     // Constants.
 
-    /// The constant of the declaration `d`, which is visible, at the levels of `list`, as many
-    /// as it has parameters.
+    /// The constant of the declaration `d`, which is visible, at the levels of `list`. `sub_for` looks whether they are as many as its
+    /// parameters.
     pub fn constant(&mut self, s: &Store, d: u32, list: u32) -> u32 {
         let v = self.make(T_CONST, d, list, 0, 0);
         if self.vals[v as usize].core == 0 {
@@ -2575,7 +2576,27 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::{placed, Closed, CLOSED_BITS, ID, KEY_BITS};
+    use crate::check::known;
+    use crate::k2::K2;
+    use crate::level::Levels;
+    use orleans_term::{DeclKind, Store};
     use std::{assert, panic};
+
+    #[test]
+    fn a_list_of_levels_is_for_as_many_parameters() {
+        let mut s = Store::new();
+        let (Ok(u), Ok(v), Ok(one), Ok(two)) = (s.name_text(0, b"u"), s.name_text(0, b"v"), s.name_text(0, b"one"), s.name_text(0, b"two")) else { panic!() };
+        let Ok(prop) = s.sort(0) else { panic!() };
+        assert!(s.plain(DeclKind::Axiom, 0, 0, one, &[u], prop, 0, &[], 0).is_ok());
+        assert!(s.plain(DeclKind::Axiom, 0, 0, two, &[u, v], prop, 0, &[], 1).is_ok());
+        s.freeze();
+        let Ok(levels) = Levels::new(&s) else { panic!() };
+        let mut k2 = K2::new(&s, levels, known(&s));
+        let Ok(sub) = k2.heap.own_params(&s, s.decls[0].params) else { panic!() };
+        let list = k2.heap.subs[sub as usize].list;
+        assert!(k2.heap.sub_for(&s, s.decls[0].params, list).is_ok());
+        assert!(k2.heap.sub_for(&s, s.decls[1].params, list).is_err());
+    }
 
     #[test]
     fn a_place_and_what_is_kept_there_say_which_key_it_is() {
