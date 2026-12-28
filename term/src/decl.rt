@@ -27,7 +27,8 @@ pub const K: u32 = 4;
 pub const IS_REC: u32 = 8;
 pub const IS_REFLEXIVE: u32 = 16;
 /// The flags that format 3.2 gives an inductive type; `K` is its `isK`. They are the file's
-/// claims, and the kernel checks each.
+/// claims, and the kernel checks each. A type of format 3.1 gets the first three from the reader,
+/// for K2 (`Store::works_out_flags`).
 pub const HAS_ETA: u32 = 32;
 pub const HAS_LARGE_ELIM: u32 = 64;
 pub const HAS_PROJECTIONS: u32 = 128;
@@ -54,4 +55,11 @@ pub struct Decl {
     /// Where the words that its kind adds start in the list pool.
     pub more: u32,
     pub block: u32,
+}
+
+impl Decl {
+    /// The flags without what the reader worked out for a type of format 3.1.
+    pub fn said(&self) -> u32 {
+        if self.flags & OF_3_2 != 0 { self.flags } else { self.flags & !(HAS_ETA | HAS_LARGE_ELIM | HAS_PROJECTIONS) }
+    }
 }

@@ -1,5 +1,5 @@
-//! K2, a kernel over the values of `heap.rt`. For a file of Lean 4.38 it sees each definition,
-//! theorem and opaque constant before K0 does, and **what it accepts is accepted**. It answers
+//! K2, a kernel over the values of `heap.rt`. It sees each definition, theorem and opaque
+//! constant before K0 does, and **what it accepts is accepted**. It answers
 //! "accepted" or nothing. Nothing is a failure, a limit, or a case it doesn't do, and K0 then
 //! decides from fresh state: only K0 rejects. So a rule here has to be one of Lean's, or to
 //! follow from them, and may give up wherever that isn't plain.
@@ -20,8 +20,11 @@
 //! What it may do and Lean may not, it doesn't: a recursor whose major premise is a proof stays
 //! as it is unless it has rule K or the premise's type has eta, and so does one whose type has no
 //! large elimination.
+//!
+//! These are Lean 4.38's rules. For a file of format 3.1 they are 4.37's too, but for the places that ask
+//! `K2::v438` and for levels, which K2 always compares completely (DESIGN.md 19).
 
-use crate::check::{nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
+use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
 use crate::heap::{larger, Down, Frame, Heap, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{Equals, Fields, Pairs};
@@ -94,6 +97,8 @@ const R_ETA: u32 = 8;
 #[derive(Drop)]
 pub struct K2 {
     pub heap: Heap,
+    /// Whether the file is one of Lean 4.38's, and not of 4.37's.
+    pub v438: bool,
     known: Known,
     pub nat_max: u64,
     fuel: u64,
@@ -128,8 +133,8 @@ pub struct K2 {
     /// The place of the last of the constants that K2 brings in by itself, for a literal's type
     /// or a number's constructor.
     base: u32,
-    /// The place after the last of those that the data of a byte array's literal is made of, and
-    /// whether the session has made any.
+    /// The place after the last of those that a byte array's literal is made of (a string's by Lean 4.37's
+    /// rules), and whether the session has made any.
     data_base: u32,
     has_data: bool,
 }
@@ -269,6 +274,7 @@ impl K2 {
         own_u32(&mut proofs);
         K2 {
             heap: Heap::new(levels, op_names(&known)),
+            v438: true,
             known,
             nat_max: 0,
             fuel: 0,
@@ -325,7 +331,9 @@ impl K2 {
         if self.base == 0 {
             let known = [self.known.nat, self.known.nat_zero, self.known.nat_succ, self.known.string, self.known.byte_array, self.known.bool_true, self.known.bool_false];
             self.base = after_all(s, env, &known, if env.quot != NEVER { env.quot + 1 } else { 1 });
-            let known = [self.known.uint8, self.known.uint8_of_nat, self.known.list_nil, self.known.list_cons, self.known.array_mk];
+            let known = &self.known;
+            let its = if self.v438 { [known.uint8, known.uint8_of_nat, known.array_mk] } else { [known.char, known.char_of_nat, known.string_of_list] };
+            let known = [known.list_nil, known.list_cons, its[0], its[1], its[2]];
             self.data_base = after_all(s, env, &known, 0);
         }
         // Not for K2: a declaration that names what isn't before it, and those among which the
@@ -1318,10 +1326,15 @@ impl K2 {
             }
             w = next;
         }
-        let mv = self.heap.look(w);
-        if mv.tag() == T_STR && name == self.known.string && i == 0 {
-            // `String` has eta, so a literal has its first projection.
-            return Ok(self.heap.make(T_BYTES, mv.a, mv.b, 0, 0));
+        let mut mv = self.heap.look(w);
+        if mv.tag() == T_STR && name == self.known.string {
+            if self.v438 {
+                // `String` has eta, so a literal has its first projection.
+                return Ok(if i == 0 { self.heap.make(T_BYTES, mv.a, mv.b, 0, 0) } else { 0 });
+            }
+            let made = self.of_characters(s, env, mv, depth)?;
+            let made = self.whnf(s, env, made, depth + 1)?;
+            mv = self.heap.look(made);
         }
         if mv.tag() == T_BYTES && name == self.known.byte_array && i == 0 {
             return self.data_of(s, env, mv, depth);
@@ -1344,24 +1357,45 @@ impl K2 {
     /// `byte_array_lit_data`: the one field of a byte array's literal, `Array.mk` of the list of
     /// its bytes, each as `UInt8.ofNat` of a number.
     fn data_of(&mut self, s: &Store, env: &Env, literal: Value, depth: u32) -> Result<u32, Stop> {
-        let of_nat = self.heap.named(s, env, self.known.uint8_of_nat)?;
         let uint8 = self.heap.named(s, env, self.known.uint8)?;
+        let of_nat = self.heap.named(s, env, self.known.uint8_of_nat)?;
+        let mk = self.heap.named_at_zero(s, env, self.known.array_mk)?;
+        let mut bytes: Vec<u32> = Vec::new();
+        for &byte in &s.text[literal.a as usize..(literal.a + literal.b) as usize] {
+            bytes.push(byte as u32);
+        }
+        let list = self.list_of(s, env, uint8, of_nat, &bytes, depth)?;
+        let run = self.heap.run_of(&[uint8, list]);
+        self.heap.apply(mk, run)
+    }
+
+    /// Lean 4.37's `string_lit_to_constructor`: `String.ofList` of a literal's characters, each as
+    /// `Char.ofNat` of a number.
+    fn of_characters(&mut self, s: &Store, env: &Env, literal: Value, depth: u32) -> Result<u32, Stop> {
+        let char = self.heap.named(s, env, self.known.char)?;
+        let of_nat = self.heap.named(s, env, self.known.char_of_nat)?;
+        let of_list = self.heap.named(s, env, self.known.string_of_list)?;
+        let points = code_points(&s.text[literal.a as usize..(literal.a + literal.b) as usize]);
+        let list = self.list_of(s, env, char, of_nat, &points, depth)?;
+        self.heap.apply_one(of_list, list)
+    }
+
+    /// The list of what `make` makes of these numbers, each of the type `ty`.
+    fn list_of(&mut self, s: &Store, env: &Env, ty: u32, make: u32, numbers: &[u32], depth: u32) -> Result<u32, Stop> {
         let cons = self.heap.named_at_zero(s, env, self.known.list_cons)?;
         let nil = self.heap.named_at_zero(s, env, self.known.list_nil)?;
-        let mk = self.heap.named_at_zero(s, env, self.known.array_mk)?;
         self.has_data = true;
-        let mut list = self.heap.apply_one(nil, uint8)?;
-        let mut k = literal.b;
+        let mut list = self.heap.apply_one(nil, ty)?;
+        let mut k = numbers.len();
         while k > 0 {
             k -= 1;
             self.step(depth)?;
-            let byte = self.heap.small(s.text[(literal.a + k) as usize] as u64);
-            let byte = self.heap.apply_one(of_nat, byte)?;
-            let run = self.heap.run_of(&[uint8, byte, list]);
+            let number = self.heap.small(numbers[k] as u64);
+            let item = self.heap.apply_one(make, number)?;
+            let run = self.heap.run_of(&[ty, item, list]);
             list = self.heap.apply(cons, run)?;
         }
-        let run = self.heap.run_of(&[uint8, list]);
-        self.heap.apply(mk, run)
+        Ok(list)
     }
 
     /// `field` of a definition's application whose body, below a binder for each argument, is
@@ -1476,7 +1510,13 @@ impl K2 {
         if val.c <= at || env.quot >= self.heap.place {
             return Ok(0);
         }
-        let mk = self.whnf(s, env, self.heap.args[(val.b + at) as usize], depth + 1)?;
+        let of = self.heap.args[(val.b + at) as usize];
+        if !self.v438 && self.is_proof(s, env, of, depth + 1)? {
+            // By Lean 4.37's rules the quotient of a proposition is one, so all that is in it is equal. Lean goes on where a
+            // `Quot.mk` is written, and nowhere else: here nothing does, as with recursors.
+            return Ok(0);
+        }
+        let mk = self.whnf(s, env, of, depth + 1)?;
         let mv = self.heap.look(mk);
         if mv.tag() != T_APP || mv.c != 3 {
             return Ok(0);

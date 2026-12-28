@@ -1004,3 +1004,78 @@ What was tried and left:
   The same reader's second look, at `de1c356`, was at 17.8 and at claims 10, 11 and 13; what it found is in both.
 - Both kernels on all of Mathlib, Lean and Init (3.2): the substitution kernel accepts every declaration that K2 accepts. Lean 4.37's Mathlib is accepted by
   4.37's rules, and ten large files are read to the same digests, in chunks of other sizes too.
+
+## 19. K2 for files of format 3.1 (proposed 2026-12-27), for review
+
+### 19.1 Why
+
+K0 is alone on these files, and that is slow. The Arena has four large ones; a trial (K2 first, the plan in Lean's order as now) against what the Arena
+counted for `6957560`:
+
+| | K0 alone, in the Arena | trial, our counter |
+| --- | --- | --- |
+| `navier-stokes-euler` | 1,691 G, 14.8 s | 61.5 G |
+| `cedar` | 251 G, 2.6 s | 25.5 G |
+| `con-leche` | 191 G, 2.2 s | 23.2 G |
+| `reachability` | 76 G, 2.2 s | 9.0 G, with four times the steps for K2 |
+
+Of 125,000 declarations of `navier-stokes-euler` K2 gave up 439, nearly all because they stand before the constants of literals. `reachability` has three
+proofs by computation that take 2.2 M reductions together, and K2 stops at 500,000 steps.
+
+### 19.2 What would change
+
+- *Who asks for what.* `--lean=format`, as the Arena runs it, asks K2 first for format 3.1 too. `--lean=4.37`, and a file of that Lean without the
+  option, still get K0 alone: that is Lean 4.37's own answer, with what that Lean misses.
+- *What a type offers.* K2 goes by three flags of format 3.2: large elimination, projections and eta. The reader works them out for a block of 3.1
+  (`Store::works_out_flags`): large elimination if the recursor has a universe parameter more than the type, projections if there is also one
+  constructor and no index, and eta if the type isn't recursive either.
+- *Two rules of K2 are other ones* (`K2::v438`). A string's literal is `String.ofList` of its characters wherever a field of it is asked for (`K2::of_characters`), and has no byte
+  array's literal for its first projection. And `Quot.lift` stays at a proof.
+- *The short plan* (17.9) is for both formats. Before all else come `String.ofList` and `Char.ofNat`, as in Lean 4.37's replay, and what 4.37's
+  kernel brings in by itself has to be among what they need. With it K2 can begin while the file is read (18).
+
+### 19.3 What is claimed
+
+15. **Whatever K2 finds equal here is equal by Lean 4.37's rules, or by a chain of them, if levels that are one universe are equal.** The rules in which 4.38
+    differs, one by one (`git diff v4.37.0 v4.38.0-rc2 -- src/kernel`):
+
+    | Lean 4.38 | K2 on a file of 3.1 |
+    | --- | --- |
+    | levels are compared completely | so does K2; 4.37 misses some |
+    | types with one value: also functions into them, and structures of propositions and such types | the same; by 4.37 it takes eta on both sides, so a chain |
+    | a partial application of a recursor is given its missing arguments | K2 has only eta against a function, as 4.37 |
+    | the first projection of a string's literal is a byte array's literal | 4.37's own rule: the literal is `String.ofList` of its characters |
+    | theorems aren't unfolded | nor by K2: it may find less |
+    | a recursor of a type without large elimination doesn't reduce | nor in K2: it may find less, and only proofs are concerned |
+    | eta for the premise of a recursor needs the flag | the same: 4.37 has it for a structure whose recursor eliminates into every universe |
+    | projections need the flag; no look at whether the field is a proposition | the flag asks for one constructor, no index and large elimination. 4.37 gives a type in `Prop` that recursor only if each field is a proposition or stands among the arguments of the result; without an index these are parameters, so every field is a proposition |
+    | `Quot` is in `Sort (max 1 u)` | the type is the file's own; see claim 16 |
+
+16. **No reduction of K2 tells two equal values apart** (claim 5, for 4.37's rules). In 17.4 three changes of 4.38 make that so. Here: levels are compared completely by K2;
+    a recursor of a proposition that has neither eta nor rule K stays, wherever its premise is a proof, `Acc.rec` among them (`K2::iota`, as in 4.38); and
+    `Quot.lift` stays if the quotient is a proposition, and `Quot.ind` with it, though its result is a proof anyway (`K2::quot`). The 18 files of `tests/oracle/chains.py` are about the second.
+17. **A flag that K2 goes by is right in a file that is accepted**: if it is set, 4.37 allows what it stands for. The flags follow from the number of universe parameters, constructors and
+    indices and from `isRec`. K0 checks each block, makes the recursors itself and compares all of these; one that differs is a rejection or no verdict. The other way round
+    it doesn't hold: 4.37 projects from some types whose flag isn't set, one without large elimination for example. There K2 finds less, and K0 decides.
+18. **What is accepted beyond Lean 4.37 is true.** That Lean refuses some true files, for three reasons. Its comparison isn't transitive: it takes two values of `Unit` for equal, and
+    not two of `Unit × Unit`. Its normal forms of levels miss that two are one universe (six of the 114 cases of `tools/cases.sh`, `level37…` and `level38…`). And its replay leaves out
+    `Quot.lift` when it looks for what a declaration needs, so a theorem that names `Quot.lift` and not `Quot` may come before the quotient, and fails; the short plan goes by the file's order.
+    Of twelve such theorems that differ only in their name, Lean accepts three and refuses nine: it goes through the names in the order of their hashes.
+    Orleans would accept such files with `--lean=format` and still refuse them with `--lean=4.37`. In the trial none of the Arena's 43 tests of format 3.1 changed its outcome.
+
+### 19.4 What has to be shown before it lands
+
+- Both kernels on all of the four files, on Lean 4.37's `Lean` and Mathlib, and on every small file of format 3.1: nothing that K2 accepts and K0 doesn't, but for claim 18's.
+- Broken copies of files of format 3.1 against Lean 4.37's own verdict, the crafted files (`tests/oracle`) as format 3.1, and the chains with `Quot`.
+- The order, which running both kernels says nothing about, since that takes the short plan too: exact `--lean=4.37` against Lean on every small file, and files that name `Quot.lift` and not `Quot`,
+  with the quotient before the theorem and behind it.
+- A full plan that loses, after a failure, an extension that the short plan had accepted.
+- That the build does nothing else on files of 3.2: the same instructions on `mathlib` and the same verdicts.
+
+Shown so far, on `0bf9774`:
+
+- *1,289 small files*, each checked exactly, with both kernels, by `--lean=format`, with everything offered early, and by Lean 4.37.0. Exact Orleans says what Lean says wherever it decides, but for four files of
+  `tests/oracle` (`level-identity-us6-…`, `level-sharing-…-us6`), where Lean goes by whether two levels are one object in memory; the build without this section answers those four the same. `--lean=format` accepts 22 that Lean refuses, all of claim 18:
+  7 for a level, 4 of `chains.py` and 2 for types with one value because Lean's comparison isn't transitive, and 9 for the order of names above.
+- *37,552 broken copies* of 401 accepted files, one record changed in each, K2 first by the rules of 4.37 and without the look at Lean's own constants: two are accepted that Lean refuses, both for a level.
+  Lean was asked about all that Orleans accepted, by either way, and about a tenth of what it refused.
