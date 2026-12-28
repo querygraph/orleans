@@ -65,13 +65,14 @@ const CASES: [(&str, &str); 50] = [
 
 /// The same for files of format 3.1 and Lean 4.37. `tests/oracle/older/Older.lean` is where they come from.
 /// Those about texts have small types of their own for it (`tests/oracle/older/small.py`).
-const OLDER: [(&str, &str); 14] = [
+const OLDER: [(&str, &str); 15] = [
     ("good_older", include_str!("cases/older/good_older.ndjson")),
     ("good_text", include_str!("cases/older/good_text.ndjson")),
     ("bad_field", include_str!("cases/older/bad_field.ndjson")),
     ("bad_field_of_some", include_str!("cases/older/bad_field_of_some.ndjson")),
     ("bad_field_of_some_said_large", include_str!("cases/older/bad_field_of_some_said_large.ndjson")),
     ("bad_quotient", include_str!("cases/older/bad_quotient.ndjson")),
+    ("bad_quotient_beside_definition", include_str!("cases/older/bad_quotient_beside_definition.ndjson")),
     ("bad_quotient_of_proposition", include_str!("cases/older/bad_quotient_of_proposition.ndjson")),
     ("bad_reach", include_str!("cases/older/bad_reach.ndjson")),
     ("bad_recursive_eta", include_str!("cases/older/bad_recursive_eta.ndjson")),

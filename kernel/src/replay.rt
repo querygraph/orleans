@@ -1387,8 +1387,9 @@ pub fn plan(store: &Store, threads: usize, v438: bool, by_variables: bool, short
     turns.resize(units.len(), Turn::Light);
     for &d in early {
         let place = pos[d as usize] as usize;
-        // The file has the first records at other places, where K2 saw more before them.
-        if place >= sound.len() && place < units.len() {
+        // The file has the first records at other places, where K2 saw more before them. And only its own
+        // record is done with it: what is called `Quot.mk` may be a definition, and has the quotient's place.
+        if place >= sound.len() && place < units.len() && units[place] == d {
             turns[place] = Turn::Done;
         }
     }
