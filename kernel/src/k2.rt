@@ -28,7 +28,7 @@ mod cases;
 
 use cases::{Came, Cases};
 use crate::check::{code_points, nat_big_op, nat_bytes, nat_may_be_huge, nat_small_op, Env, Known, NEVER};
-use crate::heap::{larger, Down, Frame, Heap, OfBlock, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, COPIED, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, PROOF, SMALL};
+use crate::heap::{larger, Down, Frame, Heap, OfBlock, Run, Value, C_CTOR, C_DEF, C_QUOT, C_REC, C_STUCK, CLASS, COPIED, DATA, FIELD, MAKES, NO, OK, OP_SHIFT, OWN, PROOF, SMALL};
 use crate::heap::{T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::kept::{EQUAL, EQUAL_EAGERLY, Fields, NOT_EQUAL, Pairs};
 use crate::level::{Levels, Stop};
@@ -1717,7 +1717,8 @@ impl K2 {
             let av = self.heap.look(app);
             let (h, n) = if av.tag() == T_APP { (av.a, av.c) } else { (app, 0) };
             let hv = self.heap.look(h);
-            if hv.tag() == T_CONST && hv.a == rec.induct {
+            // A state of `cases` leaves out what its program doesn't look at, but this rule compares.
+            if hv.tag() == T_CONST && hv.a == rec.induct && (av.top() <= OWN || !cases::leaves_out(self, s, app)) {
                 let c = self.constructor(s, env, hv.a, hv.b)?;
                 let keep = if rec.params < n { rec.params } else { n };
                 let made = if keep == 0 { c } else { self.heap.apply(c, Run { at: av.b, n: keep })? };
