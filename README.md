@@ -28,7 +28,9 @@ equal only by way of a third, or where that Lean comes to a theorem before the q
   (`src/kernel` of Lean 4), function by function, working by substitution on terms.
   `PORTS.md` says which file each module follows. K0 starts each declaration from an
   empty state, checks inductive types and axioms, and is alone in rejecting. Of
-  Mathlib's 812,805 definitions and theorems it is left with about 550.
+  Mathlib's 812,805 definitions and theorems it is left with about 550. In an inductive
+  type of format 3.2 it asks K2 first whether the types of the constructors and recursors
+  are well typed.
 - Lean refuses some numerals only because they are too large for it. Orleans's limit isn't
   exactly Lean's, so it accepts a few true equations between very large numbers that Lean
   refuses.
