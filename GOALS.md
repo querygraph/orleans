@@ -1728,6 +1728,8 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 - *The wanted type goes down with the check*, so that a result's type is compared with it and not made first: 0.5 to 5% more instructions on three samples, in five forms. Probably because many results' types have
   a beta redex and most domains are a variable, so the comparison as terms fails where it would save something.
 - *A table of checked beginnings*: an application's type and instance arguments, up to the first explicit one, are checked once for each list of them. 162.3 G and not 163.1: too little for its lines.
+- *Each session has rows of its own*: the reader keeps three plain words of a record and looks at no other, and K2 takes the terms that it needs over, with masks and first copies found there. Such a reader takes 5.1 s of processor time where ours takes 13.0, and 1.5 GB where ours
+  takes 4.8. But the sessions look at 154 million rows together (207 million with sessions of 2^15 values), and the file has 119 million. In a trial each session took over 215 to 264 million, at some 100 ns a row, mostly spent waiting for memory: 25 to 29 s more than the 53 of the whole check. A better take-over could halve that and still save nothing.
 - *A piece of the file is checked as soon as it is decoded*, while its rows are still in the cache: 67.7 s of processor time on one thread, where 46.0 are enough in our order. In the file's order without that it takes 51.2.
 
 **Three looks at where the time goes, 2026-12-27, evening.** None of them is a change yet.
@@ -1735,8 +1737,7 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 - *Values with two lifetimes*, BLean's way: those without variables stay for a long session, and the others are forgotten between declarations once there are more than so many. On a sixteenth of the
   checking (7.76 G) that costs 0.4% more instructions with 2^17 of them, 0.9% with 2^16, 2.2% with 2^15, 3.7% with 2^14 and 6.4% with 2^13. Simulated caches miss 3% less often at the second level and 4% at the third with
   2^15. Too little, so it is dropped. Our values take less of the time than BLean's: 37% of what misses cost is the store's rows.
-- *Terms of a session's own*, copied from the store when a session first evaluates them: it would take 199 M rows where the file has 119 M, if it takes each closed term whole. Not begun; it has to pay for
-  itself by a reader without masks and copies.
+- *Terms of a session's own*, copied from the store when a session first evaluates them: tried on 28 December and dropped (above).
 - *The tables of copies* cost the reader a third of its time and none of its instructions: on one thread it takes 11.0 to 13.4 s with them, 7.0 to 7.9 s without, for 31.4 and 31.3 G. That is waiting for memory.
 
 **Where the memory goes, 2026-12-28.** Of the 5.4 GB for Mathlib 2.85 are the rows, 2.0 the reader's table of copies, which goes when the file has been read, and 0.5 the rest. The threads touch the table before the rows. So where huge pages are short, as in
