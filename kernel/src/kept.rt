@@ -5,8 +5,17 @@ use crate::term::Memo;
 
 const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Pairs of values that were compared, the lower first, each with what was found: 1 if they are
-/// equal, 2 if they weren't found so.
+/// What was found of two values: they are equal.
+pub const EQUAL: u32 = 1;
+/// They weren't found equal.
+pub const NOT_EQUAL: u32 = 2;
+/// They are equal, found while `eagerReduce` was compared, which computes more.
+pub const EQUAL_EAGERLY: u32 = 3;
+
+/// Pairs of values that were compared, each with what was found, for the other declarations of a session too.
+///
+/// The left value comes first: a variable under two binders has the type that the left one gives it, so the other
+/// way round it may be another question.
 ///
 /// Only the last ones are kept, until a declaration has taken `MANY` steps: from there on it keeps
 /// all of its own, since terms that share much would be compared again and again.

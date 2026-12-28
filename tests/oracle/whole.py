@@ -5,7 +5,8 @@
 
 One file for each way through the program that has gone wrong once, or could without any other test
 seeing it. Lean accepts `good_` ones and refuses `bad_` ones: ask it again after any change here
-(`leanchecker --from-export FILE`, 4.38), and list a new file in `cli/src/verdicts.rt`.
+(`leanchecker --from-export FILE`, 4.38), and list a new file in `cli/src/verdicts.rt`. Those in `left/` are true, and
+K2 takes them though Lean refuses them for the size of a number.
 """
 import os, sys
 
@@ -136,11 +137,17 @@ class Case(proofs.Case):
 
 
 CASES = {}
+LEFT = {}
 BARE = set()
 
 
 def case(f):
     CASES[f.__name__] = f
+
+
+def left(f):
+    LEFT[f.__name__] = f
+    return f
 
 
 def bare(f):
@@ -442,6 +449,103 @@ def bad_joined_by_type(f):
     f.theorem("asked", f.pi(f.z, f.Pa), proof)
 
 
+def related(f):
+    """`joined`, with `F (h A)` for a fourth. Of the four each is the next, and the last the first, without the power; the first and
+    the third are equal by it alone, and so are the second and the fourth. `R T x` says something of `x : T`."""
+    joined(f)
+    f.w = f.of("F", f.of("h", f.number(HUGE)))
+    f.axiom("az", f.z), f.axiom("aw", f.w)
+    v = f.name("v")
+    f.axiom("R", f.pi(f.sort(f.level(param=v)), f.var(0), f.prop), [v])
+    f.r = lambda x: f.of(f.const("R", [0]), f.x, x)
+
+
+@case
+def bad_other_way_round(f):
+    # `one` asks whether `t` is `s`, and finds it: a variable has the type that the left one gives it. `two` asks whether `s` is `t`, for
+    # which K2 needs the power. Lean refuses `two`, for the proofs `ax` and `az`.
+    related(f)
+    nat = f.const("Nat")
+    f.axiom("S", f.pi(f.y, f.prop))
+    f.axiom("Both", f.pi(f.prop, f.prop, f.prop))
+    t = f.pi(f.x, f.of("Both", f.r(f.var(0)), f.of("S", f.const("ax"))))
+    s = f.pi(f.y, f.of("Both", f.r(f.const("aw")), f.of("S", f.const("az"))))
+    f.definition("k", f.pi(f.prop, nat, f.prop), f.fun(f.prop, nat, f.of("N", f.var(0))), hints="abbrev")
+    f.axiom("kt", f.pi(nat, f.of("k", t, f.var(0))))
+    f.axiom("cs", s)
+    heavier(f, "one", f.pi(nat, f.of("k", s, f.var(0))), f.const("kt"))
+    f.theorem("two", t, f.const("cs"))
+
+
+@case
+def bad_after_second_try(f):
+    # `one` needs 640,000 steps in Lean's order, more than K2 has. Its second try finds on a short way that `f (g A)` is `f (h B)`,
+    # which Lean never asks for `one`. It is what `two` asks, and Lean refuses that for the power.
+    joined(f)
+    nat, number, functions = f.const("Nat"), f.number, f.pi(f.const("Nat"), f.const("Nat"))
+    f.axiom("u", nat), f.axiom("c", f.pi(nat, nat, nat)), f.axiom("Both", f.pi(f.prop, f.prop, f.prop))
+    f.definition("f", f.pi(functions, nat), f.fun(functions, f.const("u")), hints=REGULAR)
+    f.definition("e", f.pi(nat, nat), f.fun(nat, f.const("u")), hints=REGULAR)
+    f.slow_number(16)
+    # It has no use for its first argument. The second takes longer to compare than a short way has, which is 256 steps, and
+    # less than the arguments of one definition get in a second try, so that these are compared.
+    f.definition("last", f.pi(nat, nat, nat, f.prop), f.fun(nat, nat, nat, f.of("N", f.of("c", f.var(1), f.var(0)))), hints="abbrev")
+    f.axiom("d", f.pi(*[nat] * 9))
+
+    def parts(name):
+        for part in range(8):
+            f.definition("%s%d.0" % (name, part), nat, number(part), hints=REGULAR)
+            for i in range(1, 24):
+                f.definition("%s%d.%d" % (name, part, i), nat, f.const("%s%d.%d" % (name, part, i - 1)), hints={"regular": i + 1})
+        return f.of("d", *[f.const("%s%d.23" % (name, part)) for part in range(8)])
+
+    x, y = f.of("f", f.of("g", number(HUGE))), f.of("f", f.of("h", f.of("Nat.add", number(HUGE - 1), number(1))))
+    # The last argument is compared first.
+    says = lambda n, at, of: f.pi(nat, f.of("Both", f.of("last", at, of, f.var(0)), f.of("N", f.of("e", f.of("Nat.add", f.const("slow"), number(n))))))
+    f.axiom("n1", says(1, x, parts("p")))
+    f.axiom("n2", f.of("N", x))
+    heavier(f, "one", says(2, y, parts("q")), f.const("n1"))
+    f.theorem("two", f.of("N", y), f.const("n2"))
+
+
+# K2 takes these, by a third type: a value has its own type, and not the one that it was wanted to have.
+
+
+@left
+def bad_by_argument(f):
+    related(f)
+    f.theorem("asked", f.w, f.of(f.fun(f.y, f.var(0)), f.const("ax")))
+
+
+@left
+def bad_by_let(f):
+    related(f)
+    f.theorem("asked", f.w, f.expr(letE={"name": f.name("x"), "type": f.y, "value": f.const("ax"), "body": f.var(0), "nondep": False}))
+
+
+@left
+def bad_by_variable(f):
+    # A variable has the type that the left one gives it; in Lean, that of the right one.
+    related(f)
+    f.axiom("r", f.pi(f.x, f.r(f.var(0))))
+    f.theorem("asked", f.pi(f.y, f.r(f.const("aw"))), f.const("r"))
+
+
+@left
+def bad_by_function(f):
+    related(f)
+    f.axiom("r", f.pi(f.x, f.r(f.var(0))))
+    f.theorem("asked", f.pi(f.y, f.r(f.const("aw"))), f.fun(f.x, f.of("r", f.var(0))))
+
+
+@left
+def bad_by_proof(f):
+    # Proofs among the arguments aren't compared, nor their types.
+    related(f)
+    f.axiom("S", f.pi(f.y, f.prop))
+    f.by(f.of("S", f.const("ax")), f.of("S", f.const("az")))
+
+
 @case
 def bad_unit_too_large(f):
     # All terms of a structure without fields are equal.
@@ -477,13 +581,14 @@ def bad_field_too_large(f):
 
 
 def main(out):
-    os.makedirs(out, exist_ok=True)
-    for name in CASES:
-        f = Case(name in BARE)
-        CASES[name](f)
-        with open(os.path.join(out, name + ".ndjson"), "w") as file:
-            file.write("\n".join(f.lines) + "\n")
-    print("%d cases" % len(CASES))
+    for to, cases in ((out, CASES), (os.path.join(out, "left"), LEFT)):
+        os.makedirs(to, exist_ok=True)
+        for name in cases:
+            f = Case(name in BARE)
+            cases[name](f)
+            with open(os.path.join(to, name + ".ndjson"), "w") as file:
+                file.write("\n".join(f.lines) + "\n")
+        print("%d cases in %s" % (len(cases), to))
 
 
 if __name__ == "__main__":

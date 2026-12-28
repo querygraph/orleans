@@ -10,7 +10,7 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 35] = [
+const CASES: [(&str, &str); 36] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
@@ -34,6 +34,7 @@ const CASES: [(&str, &str); 35] = [
     ("bad_name_too_large", include_str!("cases/bad_name_too_large.ndjson")),
     ("bad_negative", include_str!("cases/bad_negative.ndjson")),
     ("bad_nested_negative", include_str!("cases/bad_nested_negative.ndjson")),
+    ("bad_other_way_round", include_str!("cases/bad_other_way_round.ndjson")),
     ("bad_power", include_str!("cases/bad_power.ndjson")),
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
     ("bad_proofs_too_large", include_str!("cases/bad_proofs_too_large.ndjson")),
@@ -203,6 +204,31 @@ fn has(names: &[String], wanted: &str) -> bool {
 #[test]
 fn a_second_try_passes_no_number_by() {
     assert!(verdict(include_str!("cases/bad_slower_power.ndjson"), Kernels::K2First, 1) == Some(false));
+}
+
+/// What the second try for `one` finds equal on a short way, `two` asks. Alone it would come to a number that Lean refuses,
+/// and so it does after `one`.
+#[test]
+fn what_a_second_try_finds_is_not_the_next_ones() {
+    assert!(verdict(include_str!("cases/bad_after_second_try.ndjson"), Kernels::K2First, 1) == Some(false));
+}
+
+/// True, but Lean needs a number for each that is too large, and K2 doesn't meet it (DESIGN.md 17.8). A change that
+/// ends one of them is welcome, and takes it from the list there too.
+const LEFT: [(&str, &str); 5] = [
+    ("by_argument", include_str!("cases/left/bad_by_argument.ndjson")),
+    ("by_function", include_str!("cases/left/bad_by_function.ndjson")),
+    ("by_let", include_str!("cases/left/bad_by_let.ndjson")),
+    ("by_proof", include_str!("cases/left/bad_by_proof.ndjson")),
+    ("by_variable", include_str!("cases/left/bad_by_variable.ndjson")),
+];
+
+#[test]
+fn k2_takes_some_true_equations_that_lean_refuses() {
+    for (name, text) in LEFT {
+        assert!(verdict(text, Kernels::K0, 1) == Some(false), "{}: K0", name);
+        assert!(verdict(text, Kernels::K2First, 1) == Some(true), "{}: K2", name);
+    }
 }
 
 /// The names of what K2 accepts while the text is read as a file, in chunks of so many bytes, and the

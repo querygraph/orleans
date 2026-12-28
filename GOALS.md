@@ -1607,10 +1607,12 @@ Lean's limit could be accepted. Every build up to `cdbd67e` does that; found by 
 never stopped; and K0 could decline a right file if its patience ended while it computed a number. A small file shows the second for 1,536 of 1,700 patiences. Both are mended, and a test tries every patience for two files.
 Reading the repair, the same reader found a third fault, in every build since 26 December: the equal pairs that K0 kept from one record to the next (`KEEP_EQUAL`, above) had no direction, so that `--lean=4.37` accepted a true theorem
 that Lean 4.37 refuses. The pairs are gone, and a replay now counts what it accepted: if a record is missing, it declines. So such a rule is read by somebody else before it lands, and a limit is tried at every value and not at three.
-Its last look found one weakness more, which stays for now: K2 joins what it finds equal into classes, so after `g A = g B` and `g B = h B` it accepts `g A = h B` without computing the number that Lean refuses (the last form in
-DESIGN.md 17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new.
+Its last look found one weakness more, which stays for now: K2 joins what it finds equal into classes, so after `g A = g B` and `g B = h B` it accepts `g A = h B` without computing the number that Lean refuses (DESIGN.md
+17.8). The equation is true. In files of format 3.2 every build since K2 came first does that, in those of 3.1 it is new.
 
 *That weakness is gone too*, in the version after `a22effb`. K2 keeps pairs and no classes, and the type that a function was checked against only to recognize that type again. It costs nothing that shows (DESIGN.md 17.4).
+A second Claude read that repair as well and found two ways that were left for one declaration to help another: a pair counted for both of its sides, and what a second try finds on its short ways lasted for the session. Both are closed. And it
+wrote five small true theorems that K2 takes by itself and Lean refuses for a number's size, because a value brings its own type along. Those stay for now, with their files in `cli/src/cases/left/`, and a test that says so.
 
 *What the machine did.* For a file of 256 MB or more, standard error now also has what Linux counted meanwhile: time in the program and in the system, what all processors did, huge pages, and which processor it is, with
 its cores and its last cache. The Arena publishes that and tells nothing else about its machine, and there we use more processor time for `mathlib` and `cslib` than we can explain.
