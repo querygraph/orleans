@@ -37,6 +37,9 @@ const MARK: u32 = 28;
 const LINE: usize = 16;
 /// The bits of a row's id that say nothing of the first line.
 const NEAR: u32 = 5;
+/// There is a place for so many rows, and no table has fewer places than `LEAST`. Both are powers of two.
+const SHARE: usize = 4;
+const LEAST: usize = 1 << 10;
 
 /// The table's own memory.
 #[derive(Drop)]
@@ -79,8 +82,8 @@ impl Table {
         if terms >= ANY_VARIABLE as usize {
             return Table { words: Pages::new() };
         }
-        let mut places = 1 << 10;
-        while places < terms / 4 {
+        let mut places = LEAST;
+        while places < terms / SHARE {
             places *= 2;
         }
         Table { words: Pages::zeros(places) }

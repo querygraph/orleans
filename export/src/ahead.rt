@@ -942,7 +942,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     };
     let room = shelf.nodes.len();
     let mut table = Table::new(room);
-    // A small file may have a set for each row. Of Mathlib's hardly one in a hundred needs one.
+    // A small file may have a set for each row. Of Mathlib's one in thirty needs one.
     shelf.store.deep = Deep::with_room(if room < MANY { room + 1 } else { room / SHARE });
     let rows = Rows::new(shelf.nodes.as_mut_ptr(), room, shelf.store.deep.sets(), table.places());
     let mut done = Vec::new();

@@ -16,8 +16,8 @@ Rattle.
   that a term's 32-bit mask has no room for, `pages.rt` for arrays on huge pages), `nat/`
   (`orleans_nat`, big numbers; proved: keep `rat prove -p orleans_nat` passing), `export/`
   (`orleans_export`, the lean4export reader; `ahead.rt` takes a file by chunks on all threads,
-  with `usual.rt` for the lines that nearly all of it is and `copies.rt` for first copies, and
-  `read.rt`, on one thread, alone refuses a file), `kernel/` (`orleans_kernel`: K0 in `check.rt`,
+  with `usual.rt` for the lines that nearly all of it is, `rows.rt` for the rows while they are filled in and
+  `copies.rt` for first copies, and `read.rt`, on one thread, alone refuses a file), `kernel/` (`orleans_kernel`: K0 in `check.rt`,
   K2 in `k2.rt` and `heap.rt`, the plan in `replay.rt`) and `cli/` (`orleans`, the program).
 - References, all under `~/src/lean`: `slean` (upstream `vjeux/slean`, its
   kernel in `engines/slean-kernel`), `slean-arena` (the same repository's branch
