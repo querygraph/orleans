@@ -1692,11 +1692,19 @@ some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our 
 by our estimate, give the rows two thirds more of theirs and the tables hardly any: about even. Three builds that make the pages in another order (rows first, or each part of a table only when a thread needs it) are no faster where memory is free, 0.15 ± 0.10 s slower. So the order stays. What would help is that memory stays free, but the first trial of that is slower (above).
 Where Linux's 13 s go while `mathlib` is read there can only be guessed from its counts for our six largest files (a fit within 9%, each file left out in turn): 3.5 to 6 s for the file itself, 3 to 5 s for making room for huge pages (7,487 times that a thread waited for one), 2 to 6 s for 225,000 switches between threads.
 
+**What the Arena measured of the next one, 2026-12-28, 16:50** (`ad8dbb4`, version 2026-12-28.2, pull request 643, merged at 16:44). Every test with one right answer is right (502). `mathlib`: 7.42 s, 167.3 G instructions, 53.8 s of processor time, 5.43 GB. So 6% fewer instructions, as our counter had said, and hardly less
+time. It had another processor this time, with 96 MB of last cache. The file was read after 4.6 s, not 5.5. But Linux refused 2,140 of 3,605 huge pages, where it had been 1,828 of 3,480, and threads waited 7,987 times for one: 9.9 s of Linux's work until then, where it had been 13.2. The program itself took 42.9 s for its fewer instructions,
+where it had been 40.5: more of its memory was on small pages. `cslib` 2.78 s (3.39), `cedar` 0.82 (0.92), `con-leche` 0.72 (0.97), `navier-stokes-euler` 2.17 (1.68), all tests together 66.6 s (67.8).
+
+*PluPlu takes 4.40 s in the same run*, for 172.1 G instructions: 33.1 s of processor time, of that 1.9 s in Linux. It asks for huge pages only as far as `/proc/buddyinfo` says that they are ready, for its tables, and not for the 2.7 GB of its rows. It had 899,000 page faults and only 491 searches for a huge page. So small pages cost Linux little, and
+the searching costs us most of what it does. (Its machine was a faster one, at 5.1 GHz with 32 MB of last cache, so the times can't be compared to the percent.) With what has been read given back, as in the next version, GitHub's runners refuse no huge page any more, and the searches go from 2,900 to 190.
+
 **The way a file is read, and the types in blocks, 2026-12-28, 13:00.** Two changes that stood on branches since the night go into the next version, which follows the one of the next paragraph. One light thread asks the disk ahead, and the eight others read for themselves (DESIGN.md 18.2). And K0
 asks K2 first for the types of constructors and recursors (DESIGN.md 21). The user decided that they needn't wait for Astra's review if every check passes. A third Claude had read both for faults. It found no way to a false statement. It found that a true equation with a number too large for Lean gets through in an
 inductive type as well: 13 of the 46 files that it made for that are accepted (DESIGN.md 17.8). On Mathlib this version takes 156.0 G instructions with two threads, where the one in the Arena (`ece6885`) takes 168.8.
 
-*Timed with the file from the disk*, 12:23 to 12:33, eight threads, in a container with 8 processors and 16 GB, which other files had filled before each run, as in the Arena. The means of nine rounds for Mathlib and four for `cslib`, by the clock that doesn't jump (AGENTS.md):
+*Timed with the file dropped from the container's memory*, 12:23 to 12:33, eight threads, in a container with 8 processors and 16 GB, which other files had filled before each run, as in the Arena. The means of nine rounds for Mathlib and four for `cslib`, by the clock that doesn't jump (AGENTS.md). BLean
+found afterwards that only the first such run on this Mac comes from the real disk, and later ones probably from macOS's own memory below the VM. So the pull request's words "coming from the disk" say too much:
 
 | | `ece6885` | this version | and what has been read goes back to Linux |
 | --- | --- | --- | --- |
@@ -1773,8 +1781,9 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
   A second reader found on the same day, at 16:09, that this has to hold for a key too that nobody asks for (in format 3.2 the header has such), that Lean 4.37 refuses such a key when it comes twice, and that it reads U+FFFD where bytes aren't UTF-8. So we said yes to
   `"<0xff>" = String.ofList [Char.ofNat 7]` and Lean no. A file of format 3.1 that isn't UTF-8 is declined now.
   Then we changed one or two lines of small honest exports at random, as JSON (odd bytes, escapes, keys twice, missing or foreign, numbers, brackets, lines) and asked Lean and Orleans about each file. We refused a file of format 3.1 for an
-  unknown key in its first line, which Lean 4.37 doesn't look at: declined now. The second reader found two limits of that Lean's JSON parser that we hadn't: 10,000 levels within each other, and exponents of 100,000. Since `23ddd5d` 12,000 files of format 3.1 and 8,000 of 3.2 have no
-  verdict against Lean's.
+  unknown key in its first line, which Lean 4.37 doesn't look at: declined now. The second reader found four more: that Lean's JSON parser takes no more than 10,000 levels within each other and no exponent above 100,000; that we refused an axiom with a `rules` that weren't a recursor's,
+  because we read a key by what it means elsewhere; and that Lean ends with "too many bound variables" on a variable of 1,048,575, where we had room for 24 bits. All are repaired with `680ebbf`. Of 48,000 such
+  files of format 3.1 and 16,000 of 3.2 none has a verdict against Lean's any more; of 8,000 of the latter `ad8dbb4` accepts 12 that Lean refuses, each for a control byte in a key of the header.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
