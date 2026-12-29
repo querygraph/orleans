@@ -1,8 +1,8 @@
 # name	reviewed revision	date	paths. Written by tools/references.sh pin; see GOALS.md, G4 and G5.
-slean	3ed7487ea112	2026-12-25	engines/slean-kernel engines/slean-term engines/slean-olean/src/ndjson ports/slean-leanexport specs/014-kernel specs/017-storage-and-format perf/OPPORTUNITIES.md
+slean	0421a4923c43	2026-12-28	engines/slean-kernel engines/slean-term engines/slean-olean/src/ndjson ports/slean-leanexport specs/014-kernel specs/017-storage-and-format perf/OPPORTUNITIES.md
 slean-arena	b452fd4096c1	2026-12-26	engines/slean-kernel engines/slean-term
-gruszka	8600997709f9	2026-12-25	src docs CHANGELOG.md
-lean4	0353461d95a1	2026-12-25	src/kernel src/LeanExport src/LeanExport.lean src/LeanChecker.lean src/Lean/Replay.lean src/Lean/Util/FoldConsts.lean src/Lean/Level.lean
+gruszka	3bf9bd405557	2026-12-28	src docs CHANGELOG.md
+lean4	d3bf6e3a6a61	2026-12-28	src/kernel src/LeanExport src/LeanExport.lean src/LeanChecker.lean src/Lean/Replay.lean src/Lean/Util/FoldConsts.lean src/Lean/Level.lean
 lean4export	cd26dd8cde59	2026-12-25	.
 rattle	3237c1496bb7	2026-12-25	rattle/library rattle/docs skills
 rat	dbd05077840f	2026-12-25	.

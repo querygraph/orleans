@@ -1850,14 +1850,21 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 the Arena, the table gets them for its four seconds, and the rows, which everything reads until the end, get small ones. Giving memory back shows too: from the verdict to the end of the process our VM takes 36 ms with huge pages and 274 with
 small ones, and the Arena 109. Of the 13 million terms of `Lean.ndjson` 58% are in proofs only, and nothing after the proof names them. A store that forgets them would be less than half as large; Corn needs 0.7 GB.
 
-**Lean's kernel after 4.38.0-rc2**, read on 28 December up to `06736177e9`: 18 commits. Orleans follows rc2, and so has none of the three that change a verdict:
+**Lean's kernel after 4.38.0-rc2**, read on 28 December up to `d3bf6e3a6a`: 19 commits. Orleans follows rc2, and so has none of the three that change a verdict:
 
 - #17319 hides the value of a `have` (a `let` with `nondep`) from its body, so it is checked as a function applied to that value. Our terms keep the mark (`NONDEP`), and neither kernel looks at it.
 - #17291 takes metadata out of a nested occurrence's parameters before it looks for the auxiliary type. With it, `leanexport` writes terms apart that differ only in this mark or in a binder's name or kind.
 - #17366: an auxiliary type has no projections, is impredicative if the block or the type that it copies is, and eliminates into every universe only if both do. That is one line in `inductive.rt`.
 
 The others are for speed. Two of them are ideas that K0 hasn't: variables are used again for binders with equal types (#17517), so that what was found under one binder counts under the next, and an application's arguments are checked before anything is put into its type (#17516). K2 does both
-by its nature.
+by its nature. #17620 doesn't replace universe parameters by themselves. In K2 all constants that are used at their own parameters share the checked declaration's substitution already, and K0 has too little of Mathlib left to gain by it.
+
+**slean up to `0421a4923c` and Gruszka up to `3bf9bd4`**, read the same day: 28 commits in slean's kernel since the last review, one in Gruszka. None changes a rule for an export, and there is nothing to port. What they repaired, held against Orleans:
+
+- *A file's own `Nat.add` that gets longer at each step* took slean 7 minutes, and a `Nat.brecOn.go` that calls itself 22 GB (`64cbc31288`). It ran the operations to see whether they are Lean's. Orleans goes by the prints of `pins.rt`, and slean now has such a table too (`c8fea6a538`).
+- *Two theorems that prove each other*, each in a module where the other one is right (`0c2aba26d1`), and definitions that unfold to themselves (`637d19439f`). A file has one declaration of a name, the plan refuses circles, and partial definitions are left out as in Lean's replay.
+- *Right proofs refused* for too many steps, because a normal form wasn't kept for the terms that led to it (`6ba65cb710`). Nothing in Orleans refuses for the number of steps: K2 gives up after so many, and K0 puts a record off until no other waits, but then goes on to its end.
+- *Two lists of levels with one name* past 2^30 words (Gruszka). Ours have their limit where they are made, in the reader, the store and K0.
 
 ### Next
 
