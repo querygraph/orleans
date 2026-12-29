@@ -966,7 +966,8 @@ mod tests {
     const FULL: u32 = 128 + 96 * 32 * 23;
 
     /// A file of terms over variables, some closed, some with a variable that no mask has, and a
-    /// few with one that no set has. If `full`, `FULL` more come first.
+    /// few with one that no set has. If `full`, `FULL` more come first, and a third of the variables
+    /// lie past the mask: some of their sets have a number by then, and most will never.
     fn random_terms(seed: u64, rows: u32, full: bool) -> Vec<u8> {
         let mut x = seed;
         let mut next = |below: u32| -> u32 {
@@ -1005,7 +1006,7 @@ mod tests {
             let (a, b, c) = (near(), near(), near());
             let line = match if i < 8 { 0 } else { next(12) } {
                 0 | 1 => {
-                    let variable = if next(12) == 0 { 28 + next(8) } else if next(100) == 0 { 120 + next(20) } else { next(7) };
+                    let variable = if full && next(3) == 0 { 32 + next(96) } else if next(12) == 0 { 28 + next(8) } else if next(100) == 0 { 120 + next(20) } else { next(7) };
                     format!("{{\"bvar\":{},\"ie\":{}}}\n", variable, i)
                 }
                 2 | 3 => format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", i, a, b),
@@ -1047,7 +1048,10 @@ mod tests {
                     let mut text: Vec<u8> = Vec::new();
                     match s.deep.sets().of(&node) {
                         _ if node.kind() == Kind::BVar => assert!(node.copy == orleans_term::expr::ANY_VARIABLE),
-                        Some(set) if !set.is_empty() && has_copies(&node, set) => shape(&s, k as u32, 0, set, &mut text),
+                        Some(set) if !set.is_empty() && has_copies(&node, set) => {
+                            assert!(s.deep.sets().of(&s.nodes[node.copy as usize]).is_some());
+                            shape(&s, k as u32, 0, set, &mut text)
+                        }
                         set => {
                             assert!(node.copy == k as u32);
                             unknown += set.is_none() as usize;
