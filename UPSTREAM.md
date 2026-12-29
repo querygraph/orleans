@@ -174,5 +174,8 @@ Orleans reads a file of 6.7 GB that the Arena's machine doesn't have in memory y
 past the system's cache. `OpenOptions::custom_flags` refuses `O_DIRECT` (`library/third_party/rust/std/src/fs/options.rt:139`), and so does the contract of
 `linux::open` (`may_open` in `logic/linux/signatures`).
 
+What it costs, 2026-12-28: in one run of the Arena on `mathlib`, on a machine with 16 GB, PluPlu reads the file that way and takes 1.9 s of Linux's work in all. Orleans (`ad8dbb4`) reads through the cache and takes 10.4 s, a fifth of its processor
+time. Some of that is for memory of its own. Giving back what has been read (`fadvise64`) saves about a fifth of Linux's work on GitHub's runners, but each page is still made, filled, copied and given back.
+
 I had written here that the library can't ask for a part of a file ahead of time either, and has no priority for a thread. That was wrong:
 `std::os::linux` has `readahead`, `fadvise64`, `pread64`, and `setpriority` for the calling thread.
