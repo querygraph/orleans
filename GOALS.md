@@ -1763,6 +1763,20 @@ The first is quicker in every one of the 28 rounds, by 0.46 ± 0.04 s or 3%, and
 and room alone doesn't make them. That the run was 1.1 s faster has another cause, or is chance: the program itself took 36.4 s, where it had been 42.9. What to try next is PluPlu's way: ask for huge pages only as far as `/proc/buddyinfo` has them ready. (PluPlu takes 30.4 s of processor time in the same run of the Arena.)
 With 165.0 G we are 4.9 G before PluPlu, so the small table (3.7% more) would cost that place.
 
+**Huge pages only if they are ready, timed on GitHub's runners, 2026-12-29** (branches `pages-ready`, `rows-on-small-pages`, `copies-by-rows-2`; `tools/trial` on branch `trials`). The version in the Arena against three trials. `ready`: an array gets huge pages only if
+`/proc/buddyinfo` has as many and 128 more. `rows`: the terms' rows never ask. `table`: the small table of copies. Seconds against the version in the Arena in the same round, on `mathlib` with four threads:
+
+| memory before the run | rounds | `ready` | `rows` | `table` | the Arena's version: refused, waited for |
+| --- | --- | --- | --- | --- | --- |
+| full, free pages side by side | 8 | +0.99 ± 0.06 | +0.81 ± 0.05 | +0.02 ± 0.06 | about 1, 150 |
+| full, read in no order | 8 | +0.68 ± 0.07 | +0.34 ± 0.05 | −0.33 ± 0.09 | 18, 370 |
+| 1,100 free and 5,000 cached pages held in place | 4 | −0.63 ± 0.25 | −0.91 ± 0.41 | −1.11 ± 0.47 | 840, 5,200 |
+| 1,100 and 12,000 held in place, on three machines | 12 | **−4.25 ± 0.16** | −3.60 ± 0.20 | −2.31 ± 0.20 | 2,060 to 2,310, 8,900 to 9,700 |
+
+The last row is most like the Arena (2,719 refused, 9,689 waited for), and there the Arena's version takes 17 to 24 s. What it saves is Linux's work: 11.5 s of 16 to 23. In the Arena that work is 10.2 s in all, on eight threads, so the gain there has to be smaller than here. *Where Linux can make huge pages, asking for them is worth 5 to 7%*,
+so `ready` loses on a machine with little memory that isn't broken up. The earlier trials (28 December) had only the first two rows' memory, which is why they said nothing about this.
+A pipe of a user whose pipes hold 16,384 pages has room for two more pages at most, and a write into it then waits for ever: that held up one job for 80 minutes.
+
 **The checks of the version with the repair, 2026-12-28, 22:32** (`f62c476`; later commits change tests, tools and notes only). The whole set, all 24 steps, ran from 18:42 to 19:58. On Mathlib with both kernels it had met its time limit, so that ran again with four threads until 20:05. Nothing is accepted that Lean refuses but for the true equations above and three files
 on which Lean ends with "deep recursion detected". The Arena's 505 tests as of `0f1680b` have no wrong outcome, whether everything is offered to K2 early or not. Of 432,957 changed copies of Lean's library and 6,889 of `Init` K2 accepts none that K0 or Lean refuses. (On one, of `Nat.extendedGcd_zero_left`, Lean hadn't ended after seven minutes. K0 leaves it undecided, and K2 doesn't accept it.) In 197,594 right copies K2 finds none wrong.
 Of 3,544 files of others and of ours 40 end otherwise than with `ad8dbb4`, each because of a change that is described here, in six ways of running Orleans; the first reader's 28 sets, 91,678 files, in three, all end as with that. 8,000 slow equations between numbers get Lean's verdict, and so do 16,000 small files with changed lines, but where Orleans declines.
