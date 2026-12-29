@@ -11,6 +11,7 @@
 
 use core::operations;
 use core::ptr::NonNull;
+use std::fs;
 use std::mem::{self, ManuallyDrop};
 use std::ops::{DerefSlice, DerefSliceMut};
 use std::vec::Zeroable;
@@ -187,8 +188,56 @@ impl<T: Drop> Drop for Pages<T> {
     }
 }
 
-/// One mapping of so many huge pages, or null.
+/// So many huge pages have to be ready beyond those that an array takes: Linux keeps some back, and what is read of a
+/// file takes others before the array is written.
+const SPARE: usize = 128;
+
+/// How many huge pages Linux has ready. If it doesn't say, any number is.
+fn ready() -> usize {
+    match fs::read("/proc/buddyinfo") {
+        Ok(text) => count_ready(&text),
+        Err(_) => usize::MAX,
+    }
+}
+
+/// What `/proc/buddyinfo` says: a line for each zone of the memory, which ends with the zone's name and the numbers of its
+/// free blocks of 1, 2, 4 pages and so on. A huge page is the tenth size, and larger blocks have several.
+fn count_ready(text: &[u8]) -> usize {
+    let (mut total, mut size, mut number) = (0usize, 0u32, 0usize);
+    // Whether the word so far is a number: the zone `DMA32` isn't one.
+    let (mut in_word, mut in_number) = (false, false);
+    let mut k = 0;
+    while k <= text.len() {
+        let c = if k < text.len() { text[k] } else { b'\n' };
+        if c >= b'0' && c <= b'9' && (in_number || !in_word) {
+            in_number = true;
+            number = (number * 10 + (c - b'0') as usize) & 0xffff_ffff;
+        } else {
+            if in_number && c <= b' ' {
+                if size >= 9 && size < 20 {
+                    total += number << (size - 9);
+                }
+                size += 1;
+            }
+            // The numbers of the blocks come after the last word.
+            if c > b' ' || c == b'\n' {
+                size = 0;
+            }
+            in_number = false;
+            number = 0;
+        }
+        in_word = c > b' ';
+        k += 1;
+    }
+    total
+}
+
+/// One mapping of so many huge pages, or null. It is null too if Linux hasn't so many ready: it would look for them each
+/// time that a page is touched, nearly always in vain, and that takes longer than the huge pages save.
 fn map(count: usize) -> *mut u8 {
+    if ready() < count + SPARE {
+        return core::ptr::null_mut();
+    }
     // SAFETY: each mapping is new or in the place of one that nobody has used, and is given back
     // unless it is the result.
     unsafe {
@@ -207,7 +256,15 @@ fn map(count: usize) -> *mut u8 {
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{HUGE, LEAST, Pages};
+    use super::{HUGE, LEAST, Pages, count_ready};
+
+    /// Only blocks of 2 MiB and more count, by their sizes, in every zone.
+    #[test]
+    fn huge_pages_that_are_ready() {
+        assert!(count_ready(b"") == 0);
+        assert!(count_ready(b"Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2 \n") == 5);
+        assert!(count_ready(b"Node 0, zone    DMA32   3677   1869   1190    783    591    362    149     63     19    121     35 \nNode 1, zone   Normal  33069  16669   3978   1810   2501   1317   1456   1438    868    269    634") == 121 + 70 + 269 + 1268);
+    }
 
     /// Zeros of every size are zeros, keep what is written, and go where they came from.
     #[test]
