@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: [ways]
+        plan: [arena-1, arena-2, arena-3, half]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,4 +76,5 @@ jobs:
       - name: A disk as fast as the Arena's
         run: bash tools/trial/disk.sh mathlib.ndjson.zst /arena
       - name: The runs
+        timeout-minutes: 45
         run: python3 tools/trial/run.py "$HOME/builds" /arena/mathlib.ndjson tools/trial/${{ matrix.plan }}.txt

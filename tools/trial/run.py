@@ -52,12 +52,14 @@ PINS = []
 
 
 def pipes(pages):
-    """Pipes for so many pages: what is spliced into one stays where it is until the pipe is closed, and Linux can't move it."""
+    """Pipes for so many pages: what is spliced into one stays where it is until the pipe is closed, and Linux can't move it.
+    By itself Linux gives a user whose pipes hold 16,384 pages no more than two for each further one, and a write would wait for ever."""
+    root('echo 0 > /proc/sys/fs/pipe-user-pages-soft')
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 1 << 16), hard))
     for k in range(pages):
         if k % 16 == 0:
-            PINS.append(os.pipe())
+            PINS.append(os.pipe2(os.O_NONBLOCK))
         yield PINS[-1][1]
 
 
