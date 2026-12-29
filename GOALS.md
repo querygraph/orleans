@@ -1770,6 +1770,8 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
 - A `partial` definition called like one of the quotient's four constants is left out in format 3.2, as Lean's replay does.
 - In format 3.1 a recursor that stands in another type's record is declined. Lean goes by the names there, and we refused it.
 - A byte below 0x20 in a string refuses the line in format 3.1 too, as Lean 4.37's reader does. In the first line, which that Lean doesn't look at, it makes the file declined.
+  A second reader found on the same day, at 16:09, that this has to hold for a key too that nobody asks for (in format 3.2 the header has such), that Lean 4.37 refuses such a key when it comes twice, and that it reads U+FFFD where bytes aren't UTF-8. So we said yes to
+  `"<0xff>" = String.ofList [Char.ofNat 7]` and Lean no. A file of format 3.1 that isn't UTF-8 is declined now.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
