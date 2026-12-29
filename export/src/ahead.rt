@@ -1199,7 +1199,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let mut shelf = Shelf {
         store,
         info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 },
-        nodes: Pages::zeros(count(file, size)),
+        nodes: Pages::small_zeros(count(file, size)),
         rows: 0,
         names: 1,
         ends: Vec::new(),

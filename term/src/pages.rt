@@ -54,6 +54,13 @@ impl<T: Zeroable + Drop> Pages<T> {
     }
 }
 
+impl<T: Zeroable + Drop> Pages<T> {
+    /// `len` zeros on pages of 4 KiB.
+    pub fn small_zeros(len: usize) -> Pages<T> {
+        Pages { items: ManuallyDrop::new(Vec::zeroed(len)), mapped: 0 }
+    }
+}
+
 impl<T> Pages<T> {
     /// An empty array, which grows as a `Vec` does.
     pub fn new() -> Pages<T> {
