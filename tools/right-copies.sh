@@ -1,7 +1,7 @@
 #!/bin/bash
 # Does K2 ever find a right declaration wrong? No verdict shows it, for K0 is asked then. But it means that K2 had a wrong value, and the next wrong value
 # may make a false theorem true. Until 28 December 2026 K2 accepted `False` where the reader had no number left for a set of variables (DESIGN.md
-# 17.3): all that asks about wrong declarations was clean then, and here K2 lost 21 of Init's right ones, and hundreds under small limits.
+# 17.3): all that asks about wrong declarations was clean then, and here K2 lost 20 of Init's right ones, and hundreds under small limits.
 #
 #   tools/right-copies.sh BINARY-IN-CONTAINER EXPORT-IN-CONTAINER [SEED [EVERY [THREADS]]]
 #

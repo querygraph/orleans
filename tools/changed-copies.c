@@ -599,6 +599,7 @@ static u32 read_term(const char *l, const char *end, Node *x) {
         x->c = (u32)(us - text), x->d = (u32)((us - text) >> 32);
         return field(l, end, "\"ie\":");
     }
+    if (!memcmp(l, "{\"byteArrayVal\":", 16)) return field(l, end, "\"ie\":");
     int is_first = !memcmp(l, "{\"ie\":", 6);
     if (!is_first && memcmp(l, "{\"forallE\":", 11)) return NONE;
     u32 id = is_first ? (u32)number_at(l + 6) : field(l, end, "\"ie\":");
@@ -616,6 +617,7 @@ static u32 read_term(const char *l, const char *end, Node *x) {
         x->kind = NAT, x->a = (u32)at, x->b = (u32)(at >> 32);
     } else if (!memcmp(q, "\"strVal\"", 8)) x->kind = STR;
     else if (!memcmp(q, "\"sort\"", 6)) x->kind = SORT, x->a = number_at(q + 7);
+    else fail("this isn't for", "an export with metadata");
     return id;
 }
 
