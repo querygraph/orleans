@@ -160,10 +160,9 @@ impl Batch {
         self.refuses = false;
     }
 
-    /// Looks for the first line with such a string.
-    #[inline(always)]
+    /// Notes that `scan` is dirty at this line, if it is the first.
     fn note(&mut self, scan: &Scan, line: usize) {
-        if scan.is_dirty() && self.dirty == 0 {
+        if self.dirty == 0 {
             self.dirty = line + 1;
             self.refuses = scan.is_refused(self.strict);
         }
@@ -1362,14 +1361,18 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
                 batch.line = line;
                 batch.refused = Some(what);
                 batch.fault = scan.fault || batch.strict && is_refused_by_lean(bytes, start);
-                batch.note(&scan, line);
+                if scan.is_dirty() {
+                    batch.note(&scan, line);
+                }
                 return false;
             }
             if runs {
                 batch.run_of_one();
             }
         }
-        batch.note(&scan, line + batch.more() + batch.further);
+        if scan.is_dirty() {
+            batch.note(&scan, line + batch.more() + batch.further);
+        }
         if !scan.next_line() {
             return true;
         }

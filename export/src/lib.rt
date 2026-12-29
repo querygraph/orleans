@@ -602,6 +602,41 @@ mod tests {
         for keys in other {
             assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Refused(2, What::Syntax))), "{:?}", keys);
         }
+        // It doesn't look at the first line at all.
+        let mut header: Vec<u8> = Vec::new();
+        header.extend_from_slice(&META[..META.len() - 2]);
+        header.extend_from_slice(b",\"x\":0}\n");
+        assert!(matches!(read_bytes(&header, 1), Err(Failure::Refused(1, _))));
+    }
+
+    /// Lean 4.37's JSON parser has a limit for exponents, and one for the depth.
+    #[test]
+    fn what_nobody_asks_for_has_limits() {
+        let takes = |value: &[u8]| {
+            let mut line: Vec<u8> = Vec::new();
+            line.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\",\"x\":");
+            line.extend_from_slice(value);
+            line.extend_from_slice(b"}}\n");
+            match read_bytes(&with_meta(&line), 1) {
+                Ok(_) => true,
+                Err(Failure::Refused(2, What::Syntax)) => false,
+                Err(_) => panic!("refused"),
+            }
+        };
+        let fine: [&[u8]; 4] = [b"1e100000", b"-0.5E+0000100000", b"1e-100001", b"1e-99999999999999999999"];
+        for value in fine {
+            assert!(takes(value), "{:?}", value);
+        }
+        let high: [&[u8]; 4] = [b"1e100001", b"0e+100001", b"1E4294967296", b"1e18446744073709551616"];
+        for value in high {
+            assert!(!takes(value), "{:?}", value);
+        }
+        let nested = |levels: usize| {
+            let mut value = vec![b'['; levels];
+            value.resize(2 * levels, b']');
+            value
+        };
+        assert!(takes(&nested(9_994)) && !takes(&nested(9_995)) && !takes(&nested(200_000)));
     }
 
     /// A recursor's rule that has rules, whose rule has rules, and so on: with a call for each of them the stack would run out.
