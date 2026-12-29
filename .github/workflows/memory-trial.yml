@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: [small, scattered]
+        plan: [ways]
     steps:
       - uses: actions/checkout@v7
         with:

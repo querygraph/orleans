@@ -22,7 +22,7 @@ def root(command):
 def read_all(path, size, how):
     """Reads a file in pieces of a MB (`large`), page by page (`small`), or page by page in no order (`scattered`).
 
-    Linux gives back the pages that were read first. After `scattered` they lie anywhere, so it has to move others
+    `scattered:N` takes N pages too that can't be moved (`pin`). Linux gives back the pages that were read first. After `scattered` they lie anywhere, so it has to move others
     for each huge page."""
     f = os.open(path, os.O_RDONLY)
     step = MB
@@ -39,9 +39,42 @@ def read_all(path, size, how):
     os.close(f)
 
 
+def ready():
+    """How many huge pages Linux has ready. PluPlu's report counts 445 of them in the Arena when Mathlib begins."""
+    out = 0
+    for line in open('/proc/buddyinfo'):
+        counts = [int(x) for x in line.split('zone')[1].split()[1:]]
+        out += sum(n << k for k, n in enumerate(counts[9:]))
+    return out
+
+
+PINS = []
+
+
+def pin(pages):
+    """Takes so many pages that Linux can't move, one by one, for as long as this program runs: those of pipes. With the memory
+    full of single pages they come to lie anywhere, and no huge page can be made around one."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 1 << 16), hard))
+    root('echo 0 > /proc/sys/fs/pipe-user-pages-soft')
+    for _ in range(pages // 16):
+        r, w = os.pipe()
+        for _ in range(16):
+            os.write(w, bytes(4096))
+        PINS.append((r, w))
+
+
+def unpin():
+    while PINS:
+        for f in PINS.pop():
+            os.close(f)
+
+
 def fill(how):
     """Drops what is cached, fills the memory with other files, and lets a program take `FREE` MB and end."""
-    root('sync; echo 3 > /proc/sys/vm/drop_caches')
+    unpin()
+    root('sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory')
+    how, _, pins = how.partition(':')
     if how == 'empty':
         return
     readers = []
@@ -56,6 +89,8 @@ def fill(how):
         r.start()
     for r in readers:
         r.join()
+    if pins:
+        pin(int(pins))
     subprocess.run([sys.executable, '-c', 'b = bytearray(%d << 20)\nfor k in range(0, len(b), 4096): b[k] = 1' % FREE], check=True)
 
 
@@ -88,6 +123,7 @@ def of_threads():
 def run(name, how):
     fill(how)
     memory = words('/proc/meminfo')
+    there = ready()
     before, used, work, room = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
     t = time.monotonic()
     r = subprocess.run([os.path.join(builds, name), 'check', file, '4', '--lean=format'], capture_output=True, text=True)
@@ -95,8 +131,8 @@ def run(name, how):
     after, now, done, made = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
     out = {'time': t, 'user': now.ru_utime - used.ru_utime, 'linux': now.ru_stime - used.ru_stime,
            'all': sum(done[:2]) - sum(work[:2]), 'room': made - room, 'stolen': done[2] - work[2]}
-    print('%-6s %6.2f s | %5.1f s in the program, %5.1f in Linux; all processors %5.1f, of that to make room %4.1f; stolen %.1f | %s, exit %d | free before: %d MB, cached %d MB' % (
-        name, t, out['user'], out['linux'], out['all'], out['room'], out['stolen'], r.stdout.strip(), r.returncode, memory['MemFree'] >> 10, memory['Cached'] >> 10))
+    print('%-6s %6.2f s | %5.1f s in the program, %5.1f in Linux; all processors %5.1f, of that to make room %4.1f; stolen %.1f | %s, exit %d | free before: %d MB, huge pages ready %d, cached %d MB' % (
+        name, t, out['user'], out['linux'], out['all'], out['room'], out['stolen'], r.stdout.strip(), r.returncode, memory['MemFree'] >> 10, there, memory['Cached'] >> 10))
     print('       ' + ', '.join('%s %d' % (k, after.get(k, 0) - before.get(k, 0)) for k in WATCHED))
     for line in r.stderr.splitlines():
         print('       ' + line)
