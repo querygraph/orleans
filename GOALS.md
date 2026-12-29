@@ -1772,6 +1772,9 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
 - A byte below 0x20 in a string refuses the line in format 3.1 too, as Lean 4.37's reader does. In the first line, which that Lean doesn't look at, it makes the file declined.
   A second reader found on the same day, at 16:09, that this has to hold for a key too that nobody asks for (in format 3.2 the header has such), that Lean 4.37 refuses such a key when it comes twice, and that it reads U+FFFD where bytes aren't UTF-8. So we said yes to
   `"<0xff>" = String.ofList [Char.ofNat 7]` and Lean no. A file of format 3.1 that isn't UTF-8 is declined now.
+  Then we changed one or two lines of small honest exports at random, as JSON (odd bytes, escapes, keys twice, missing or foreign, numbers, brackets, lines) and asked Lean and Orleans about each file. We refused a file of format 3.1 for an
+  unknown key in its first line, which Lean 4.37 doesn't look at: declined now. The second reader found two limits of that Lean's JSON parser that we hadn't: 10,000 levels within each other, and exponents of 100,000. Since `23ddd5d` 12,000 files of format 3.1 and 8,000 of 3.2 have no
+  verdict against Lean's.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
