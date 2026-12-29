@@ -1786,6 +1786,7 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
   files of format 3.1 and 16,000 of 3.2 none has a verdict against Lean's any more; of 8,000 of the latter `ad8dbb4` accepts 12 that Lean refuses, each for a control byte in a key of the header.
 - The second reader's last find, repaired at 17:20: K0 refused some true equations that Lean accepts, in both formats and in every version so far. Two sums that take more than 512 steps to compute are first compared by their arguments, which Lean doesn't do. If that met a power
   past Lean's limit, K0 refused the declaration for it, though Lean never makes the power where a function drops it. K2 gives such a declaration up. Now a refusal within this guess counts for nothing (`good_powers_dropped`, and 18 files of the reader's with Lean's verdicts).
+  None of our checks had such an equation, so `tools/slow-numbers.sh` makes them at random. Of 6,469 true ones that Lean accepts, `ad8dbb4` refuses 605, in both formats alike. With the repair 20,300 equations, a third of them false, all have Lean's verdict.
 - An `Eq` whose constructor has the unsafe mark, which Lean 4.37 passes over, is declined.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
