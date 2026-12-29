@@ -2,10 +2,10 @@
 //! any thread can decode a batch of whole lines while another resolves the batch before it.
 //!
 //! This file and `scan.rt` are all that know the format's keys (lean4export 3.x). Keys may come in
-//! any order. A key that the format doesn't have is refused, since a newer format may mean
-//! something by it; only the first line's and a metadata's own may be passed over.
+//! any order. A key that format 3.2 doesn't have is refused, as by Lean 4.38's reader, but for the
+//! first line's and a metadata's own. In format 3.1 it is passed over, as by Lean 4.37's.
 
-use crate::scan::Scan;
+use crate::scan::{Names, Scan};
 use crate::usual::{Between, FUNCTION, FUNCTION_TYPE, ROOM, SEVEN, SHORTEST_APP, SIX, applications, eight, function_types, functions};
 use orleans_term::Fault;
 
@@ -114,8 +114,10 @@ pub struct Batch {
     pub refused: Option<What>,
     /// Lean 4.38's reader is sure to refuse that line too, if the file is of format 3.2.
     pub fault: bool,
-    /// One more than the first line with a string that Lean's reader of this format refuses, or 0.
+    /// One more than the first line with a string that Lean's reader of this format doesn't take as it is, or 0.
     pub dirty: usize,
+    /// Whether it refuses that line.
+    pub refuses: bool,
     /// The file is of format 3.2, whose reader (Lean 4.38's) takes a record only with its own
     /// kind's keys, all of them. Format 3.1's (Lean 4.37's) wants them all too and passes over
     /// any other. `clear` keeps this.
@@ -124,7 +126,7 @@ pub struct Batch {
 
 impl Batch {
     pub fn new() -> Batch {
-        Batch { records: Vec::new(), pairs: Vec::new(), runs: 0, further: 0, row: 0, coming: Between::NONE, words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, strict: false }
+        Batch { records: Vec::new(), pairs: Vec::new(), runs: 0, further: 0, row: 0, coming: Between::NONE, words: Vec::new(), text: Vec::new(), lists: Vec::new(), line: 0, refused: None, fault: false, dirty: 0, refuses: false, strict: false }
     }
 
     /// Makes a run of the last record if it is an application that `general` read.
@@ -155,6 +157,16 @@ impl Batch {
         self.refused = None;
         self.fault = false;
         self.dirty = 0;
+        self.refuses = false;
+    }
+
+    /// Looks for the first line with such a string.
+    #[inline(always)]
+    fn note(&mut self, scan: &Scan, line: usize) {
+        if scan.is_dirty() && self.dirty == 0 {
+            self.dirty = line + 1;
+            self.refuses = scan.is_refused(self.strict);
+        }
     }
 }
 
@@ -472,6 +484,7 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
     if scan.mark(b'}') {
         return Ok(());
     }
+    let mut others = Names::new();
     loop {
         let Some(range) = scan.key() else { return Err(What::Syntax) };
         let key = key_of(scan, range);
@@ -480,7 +493,7 @@ fn object(scan: &mut Scan, batch: &mut Batch, fields: &mut Fields) -> Result<(),
             if batch.strict {
                 return Err(What::Unknown);
             }
-            if !scan.skip(batch.strict) {
+            if !scan.pass(range, &mut others) {
                 return Err(What::Syntax);
             }
         } else {
@@ -680,6 +693,7 @@ fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
     let at = batch.words.len();
     batch.words.extend_from_slice(&[0, 0, 0]);
     let mut seen = 0u32;
+    let mut others = Names::new();
     loop {
         let Some(range) = scan.key() else { return Err(What::Syntax) };
         let part = if scan.is(range, b"types") {
@@ -695,7 +709,7 @@ fn inductive(scan: &mut Scan, batch: &mut Batch) -> Result<Record, What> {
             if batch.strict {
                 return Err(What::Unknown);
             }
-            if !scan.skip(batch.strict) {
+            if !scan.pass(range, &mut others) {
                 return Err(What::Syntax);
             }
         } else {
@@ -1348,18 +1362,14 @@ fn decode_lines(bytes: &[u8], batch: &mut Batch, runs: bool) -> bool {
                 batch.line = line;
                 batch.refused = Some(what);
                 batch.fault = scan.fault || batch.strict && is_refused_by_lean(bytes, start);
-                if scan.is_dirty(batch.strict) && batch.dirty == 0 {
-                    batch.dirty = line + 1;
-                }
+                batch.note(&scan, line);
                 return false;
             }
             if runs {
                 batch.run_of_one();
             }
         }
-        if scan.is_dirty(batch.strict) && batch.dirty == 0 {
-            batch.dirty = line + batch.more() + batch.further + 1;
-        }
+        batch.note(&scan, line + batch.more() + batch.further);
         if !scan.next_line() {
             return true;
         }

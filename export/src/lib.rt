@@ -557,7 +557,7 @@ mod tests {
         }
     }
 
-    /// Lean 4.37's reader takes what isn't UTF-8, and no control byte.
+    /// Both of Lean's readers refuse a control byte, and what isn't UTF-8 is something else for 4.37's.
     #[test]
     fn a_strings_bytes_have_to_be_what_leans_reader_takes() {
         let name = |bytes: &[u8]| {
@@ -573,10 +573,34 @@ mod tests {
             assert!(malformed(&name(bytes)) == Some((2, What::Syntax)) && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
         }
         for bytes in other {
-            assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
+            assert!(refusal(&name(bytes), 1) == Some((2, What::Syntax)) && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
         }
         for bytes in fine {
             assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)).is_none(), "{:?}", bytes);
+        }
+    }
+
+    /// Lean 4.37's reader passes over a key that it doesn't know, but it has to be one, and no second of its name.
+    #[test]
+    fn keys_that_nobody_asks_for_have_to_be_keys() {
+        let name = |keys: &[u8]| {
+            let mut line: Vec<u8> = Vec::new();
+            line.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\"");
+            line.extend_from_slice(keys);
+            line.extend_from_slice(b"}}\n");
+            with_meta(&line)
+        };
+        let fine: [&[u8]; 3] = [b",\"x\":0", b",\"x\":0,\"y\":{\"x\":[1.5]}", b",\"\xc3\xa4\":0"];
+        for keys in fine {
+            assert!(read_bytes(&name(keys), 1).is_ok(), "{:?}", keys);
+        }
+        let control: [&[u8]; 2] = [b",\"x\ty\":0", b",\"\x00\":0"];
+        for keys in control {
+            assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Malformed(2, What::Syntax))), "{:?}", keys);
+        }
+        let other: [&[u8]; 3] = [b",\"\xff\":0", b",\"x\":0,\"x\":1", b",\"x\":0,\"y\":0,\"x\":0"];
+        for keys in other {
+            assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Refused(2, What::Syntax))), "{:?}", keys);
         }
     }
 

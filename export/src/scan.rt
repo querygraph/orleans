@@ -10,8 +10,8 @@ use std::simd::prelude::*;
 pub struct Scan<'a> {
     pub bytes: &'a [u8],
     pub at: usize,
-    /// A string was read that JSON doesn't allow, and was taken: one with a control byte, or one
-    /// that isn't UTF-8. Both of Lean's readers refuse the first, and Lean 4.38's the second too.
+    /// A string or a key was read that JSON doesn't allow, and was taken: one with a control byte, which both of
+    /// Lean's readers refuse, or one that isn't UTF-8. Lean 4.38's refuses that too, and 4.37's reads U+FFFD in its place.
     has_control: bool,
     isnt_utf8: bool,
     /// A string was refused for what no JSON reader takes: a lone surrogate, an escape that
@@ -52,9 +52,10 @@ fn utf8(code: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// The names in the objects that `Scan::skip` is in, one after another, without their escapes.
+/// The names in the objects that `Scan::skip` is in, one after another, without their escapes, or
+/// those that `Scan::pass` has passed over in one object.
 #[derive(Drop)]
-struct Names {
+pub struct Names {
     text: Vec<u8>,
     ends: Vec<usize>,
     /// Whether an object may have a name only once.
@@ -65,6 +66,11 @@ struct Names {
 const MANY_NAMES: usize = 1 << 10;
 
 impl Names {
+    /// None yet, in objects that may have each only once.
+    pub fn new() -> Names {
+        Names { text: Vec::new(), ends: Vec::new(), once: true }
+    }
+
     fn of(&self, k: usize) -> &[u8] {
         &self.text[if k == 0 { 0 } else { self.ends[k - 1] }..self.ends[k]]
     }
@@ -100,8 +106,13 @@ impl<'a> Scan<'a> {
         Scan { bytes, at, has_control: false, isnt_utf8: false, fault: false }
     }
 
-    /// Whether a string was read that Lean's reader refuses: Lean 4.38's if `strict`, or 4.37's.
-    pub fn is_dirty(&self, strict: bool) -> bool {
+    /// Whether a string or a key was read that Lean's readers don't take as it is.
+    pub fn is_dirty(&self) -> bool {
+        self.has_control || self.isnt_utf8
+    }
+
+    /// Whether Lean's reader refuses it: Lean 4.38's if `strict`, or 4.37's.
+    pub fn is_refused(&self, strict: bool) -> bool {
         self.has_control || strict && self.isnt_utf8
     }
 
@@ -266,20 +277,30 @@ impl<'a> Scan<'a> {
         if !self.eat(b'"') {
             return None;
         }
+        let start = self.run();
+        let end = self.at;
+        if self.eat(b'"') && self.mark(b':') { Some((start, end)) } else { None }
+    }
+
+    /// Moves to the next quote or backslash, or the end of the line, and notes what a string can't have in it. Gives where it was.
+    fn run(&mut self) -> usize {
         let start = self.at;
+        let mut ascii = true;
         loop {
             let byte = self.peek();
-            if byte == b'"' {
+            if byte == b'"' || byte == b'\\' || byte == NEWLINE {
                 break;
             }
-            if byte == NEWLINE || byte == b'\\' {
-                return None;
+            if byte < 0x20 {
+                self.has_control = true;
             }
+            ascii &= byte < 0x80;
             self.at += 1;
         }
-        let end = self.at;
-        self.at += 1;
-        if self.mark(b':') { Some((start, end)) } else { None }
+        if !ascii && std::str::from_utf8(&self.bytes[start..self.at]).is_err() {
+            self.isnt_utf8 = true;
+        }
+        start
     }
 
     /// Whether the bytes from `start` to `end`, a range that `key` gave, are `text`.
@@ -352,22 +373,7 @@ impl<'a> Scan<'a> {
     /// The string after its opening quote.
     fn string_rest(&mut self, out: &mut Vec<u8>) -> bool {
         loop {
-            let start = self.at;
-            let mut ascii = true;
-            loop {
-                let byte = self.peek();
-                if byte == b'"' || byte == b'\\' || byte == NEWLINE {
-                    break;
-                }
-                if byte < 0x20 {
-                    self.has_control = true;
-                }
-                ascii &= byte < 0x80;
-                self.at += 1;
-            }
-            if !ascii && std::str::from_utf8(&self.bytes[start..self.at]).is_err() {
-                self.isnt_utf8 = true;
-            }
+            let start = self.run();
             out.extend_from_slice(&self.bytes[start..self.at]);
             let byte = self.peek();
             if byte == NEWLINE {
@@ -414,11 +420,19 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// Passes over the value of a key that Lean 4.37's reader never asks for. `names` are the object's others of that kind: it
+    /// refuses a second one of the same name.
+    pub fn pass(&mut self, key: (usize, usize), names: &mut Names) -> bool {
+        names.text.extend_from_slice(&self.bytes[key.0..key.1]);
+        names.end(0) && self.skip(false)
+    }
+
     /// Passes over one JSON value that nobody reads. It has to be one all the same, for Lean's readers
     /// refuse the line otherwise. 4.38's (`strict`) also refuses a number with a fraction or an
     /// exponent, and those before it an object with a name twice.
     pub fn skip(&mut self, strict: bool) -> bool {
-        let mut names = Names { text: Vec::new(), ends: Vec::new(), once: !strict };
+        let mut names = Names::new();
+        names.once = !strict;
         let mut text: Vec<u8> = Vec::new();
         // What is open around here, the innermost last: whether it is an object or a list, and how
         // many names there were before it.

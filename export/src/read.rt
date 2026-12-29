@@ -411,7 +411,8 @@ impl Reading {
             if dirty {
                 let line = self.line + batch.dirty as u64 - 1;
                 // Lean 4.37's reader doesn't look at the file's first line.
-                return Err(if strict || line > 1 { Failure::Malformed(line, What::Syntax) } else { Failure::Refused(line, What::Syntax) });
+                let certain = batch.refuses && (strict || line > 1);
+                return Err(if certain { Failure::Malformed(line, What::Syntax) } else { Failure::Refused(line, What::Syntax) });
             }
             if let Some(what) = batch.refused {
                 // Lean's reader doesn't look at the file's first line.
