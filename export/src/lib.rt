@@ -590,7 +590,15 @@ mod tests {
             line.extend_from_slice(b"}}\n");
             with_meta(&line)
         };
-        let fine: [&[u8]; 3] = [b",\"x\":0", b",\"x\":0,\"y\":{\"x\":[1.5]}", b",\"\xc3\xa4\":0"];
+        // Some of these mean something in other records, where their values would be wrong.
+        let fine: [&[u8]; 6] = [
+            b",\"x\":0",
+            b",\"x\":0,\"y\":{\"x\":[1.5]}",
+            b",\"\xc3\xa4\":0",
+            b",\"rules\":[{}]",
+            b",\"k\":\"x\",\"hints\":{},\"levelParams\":0",
+            b",\"i\":-1.5,\"data\":[]",
+        ];
         for keys in fine {
             assert!(read_bytes(&name(keys), 1).is_ok(), "{:?}", keys);
         }
@@ -598,7 +606,7 @@ mod tests {
         for keys in control {
             assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Malformed(2, What::Syntax))), "{:?}", keys);
         }
-        let other: [&[u8]; 3] = [b",\"\xff\":0", b",\"x\":0,\"x\":1", b",\"x\":0,\"y\":0,\"x\":0"];
+        let other: [&[u8]; 4] = [b",\"\xff\":0", b",\"x\":0,\"x\":1", b",\"x\":0,\"y\":0,\"x\":0", b",\"rules\":0,\"rules\":0"];
         for keys in other {
             assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Refused(2, What::Syntax))), "{:?}", keys);
         }
@@ -607,6 +615,17 @@ mod tests {
         header.extend_from_slice(&META[..META.len() - 2]);
         header.extend_from_slice(b",\"x\":0}\n");
         assert!(matches!(read_bytes(&header, 1), Err(Failure::Refused(1, _))));
+    }
+
+    /// Lean ends on a variable that needs more than 20 bits.
+    #[test]
+    fn a_variable_can_be_too_large_for_lean() {
+        let ends = |lines: &[u8]| match read_bytes(&with_meta(lines), 1) {
+            Ok(_) => 0,
+            Err(Failure::Refused(line, What::Store(Fault::TooLarge))) => line,
+            Err(_) => panic!("refused"),
+        };
+        assert!(ends(b"{\"bvar\":1048574,\"ie\":0}\n") == 0 && ends(b"{\"bvar\":1048575,\"ie\":0}\n") == 2);
     }
 
     /// Lean 4.37's JSON parser has a limit for exponents, and one for the depth.

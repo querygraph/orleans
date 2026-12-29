@@ -46,6 +46,8 @@ const CARRIED: u32 = HAS_PARAM | HAS_FVAR;
 
 /// How deep a traversal goes before the file is declined. Lean has no such number.
 const DEPTH: u32 = 500_000;
+// A term is lifted by as many binders as a traversal has passed.
+const _: () = assert!(DEPTH < expr::MAX_LOOSE);
 /// How many loose variables are kept once they are made.
 const BVARS: usize = 256;
 const LIMIT: usize = 0xffff_ffff;
