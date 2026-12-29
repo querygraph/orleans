@@ -284,9 +284,9 @@ impl Rows {
         }
         let (Some(p), Some(q)) = (self.sets.of(&a), self.sets.of(&b)) else { return false };
         if made.kind == APP {
-            alike_with_gaps(wide(x), wide(y), wide(p), wide(q))
+            alike_sets(wide(x), wide(y), wide(p), wide(q))
         } else {
-            alike_with_gaps(wide(x), wide(y.outside()), wide(p), wide(q.outside()))
+            alike_sets(wide(x), wide(y.outside()), wide(p), wide(q.outside()))
         }
     }
 }
@@ -324,11 +324,45 @@ fn alike(x: u32, y: u32, p: u32, q: u32) -> bool {
     if x >> s == p >> t && y >> s == q >> t {
         return true;
     }
-    u.count_ones() == v.count_ones() && alike_with_gaps(x as u128, y as u128, p as u128, q as u128)
+    u.count_ones() == v.count_ones() && alike_with_gaps((y as u64) << 32 | x as u64, (q as u64) << 32 | p as u64)
 }
 
+/// What is in one half of a word or in the other.
+#[inline(always)]
+fn either(both: u64) -> u32 {
+    ((both | both >> 32) & 0xffff_ffff) as u32
+}
+
+/// The same of two pairs that read equally many variables, each with its second mask in the high half of a word.
 #[inline(never)]
-fn alike_with_gaps(x: u128, y: u128, p: u128, q: u128) -> bool {
+fn alike_with_gaps(xy: u64, pq: u64) -> bool {
+    let (mut a, mut b) = (xy, pq);
+    loop {
+        let (u, v) = (either(a), either(b));
+        if u == 0 || v == 0 {
+            return u == v;
+        }
+        // From the next variable of both on,
+        a >>= u.trailing_zeros();
+        b >>= v.trailing_zeros();
+        let differ = a ^ b;
+        if differ == 0 {
+            return true;
+        }
+        // over all that follow it without a gap in either. If those were 32, the difference would be among them.
+        let run = (!(either(a) & either(b))).trailing_zeros();
+        if either(differ).trailing_zeros() < run {
+            return false;
+        }
+        let rest = (0xffff_ffff_u64 >> run) * 0x1_0000_0001;
+        a = a >> run & rest;
+        b = b >> run & rest;
+    }
+}
+
+/// And of sets.
+#[inline(never)]
+fn alike_sets(x: u128, y: u128, p: u128, q: u128) -> bool {
     let (mut x, mut y, mut p, mut q) = (x, y, p, q);
     loop {
         let (u, v) = (x | y, p | q);
@@ -360,7 +394,7 @@ fn alike_with_gaps(x: u128, y: u128, p: u128, q: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{Table, after, alike, alike_with_gaps};
+    use super::{Table, after, alike, alike_sets};
     use crate::rows::Rows;
     use orleans_term::{Deep, Sets};
     use orleans_term::expr::{self, ANY_VARIABLE, Kind, Node};
@@ -409,7 +443,7 @@ mod tests {
             }
             let [(x, y), (p, q)] = pairs;
             let expected = readers(x, y)[..] == readers(p, q)[..];
-            assert!(alike_with_gaps(x, y, p, q) == expected);
+            assert!(alike_sets(x, y, p, q) == expected);
             if most <= 32 {
                 assert!(alike(x as u32, y as u32, p as u32, q as u32) == expected);
             }
@@ -417,7 +451,7 @@ mod tests {
         }
         assert!(found[0] > 5000 && found[1] > 5000);
         let all = !0u128;
-        assert!(alike_with_gaps(all, 0, all, 0) && !alike_with_gaps(all, 0, 0, all) && !alike_with_gaps(all, 0, all, 1));
+        assert!(alike_sets(all, 0, all, 0) && !alike_sets(all, 0, 0, all) && !alike_sets(all, 0, all, 1));
         assert!(alike(1 << 31, 1, 2, 1) && !alike(1 << 31, 1, 1, 2) && alike(!0, !0, !0, !0) && !alike(0, 0, 0, 1 << 31));
     }
 
