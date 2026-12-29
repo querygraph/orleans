@@ -6,7 +6,7 @@ The first build is what the others are compared with. The order changes from rou
 that only goes forward. A run's work is counted twice: what Linux says of the process, and what all processors did,
 since some of the work is done by threads of Linux's own.
 """
-import multiprocessing, os, random, resource, statistics, subprocess, sys, time
+import ctypes, gc, mmap, multiprocessing, os, random, resource, statistics, subprocess, sys, time
 
 builds, file, plan = sys.argv[1:4]
 MB = 1 << 20
@@ -22,7 +22,7 @@ def root(command):
 def read_all(path, size, how):
     """Reads a file in pieces of a MB (`large`), page by page (`small`), or page by page in no order (`scattered`).
 
-    `scattered:N` takes N pages too that can't be moved (`pin`). Linux gives back the pages that were read first. After `scattered` they lie anywhere, so it has to move others
+    `scattered:N:M` holds single pages in place too (`break_up`). Linux gives back the pages that were read first. After `scattered` they lie anywhere, so it has to move others
     for each huge page."""
     f = os.open(path, os.O_RDONLY)
     step = MB
@@ -51,17 +51,35 @@ def ready():
 PINS = []
 
 
-def pin(pages):
-    """Takes so many pages that Linux can't move, one by one, for as long as this program runs: those of pipes. With the memory
-    full of single pages they come to lie anywhere, and no huge page can be made around one."""
+def pipes(pages):
+    """Pipes for so many pages: what is spliced into one stays where it is until the pipe is closed, and Linux can't move it."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 1 << 16), hard))
-    root('echo 0 > /proc/sys/fs/pipe-user-pages-soft')
-    for _ in range(pages // 16):
-        r, w = os.pipe()
-        for _ in range(16):
-            os.write(w, bytes(4096))
-        PINS.append((r, w))
+    for k in range(pages):
+        if k % 16 == 0:
+            PINS.append(os.pipe())
+        yield PINS[-1][1]
+
+
+def break_up(free, cached):
+    """Takes `FREE` MB and gives them back but for `free` single pages anywhere in them, and holds `cached` single pages of
+    the files that fill the rest. No huge page can be made where one of these lies."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    size = FREE * MB
+    room = mmap.mmap(-1, size, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    for k in range(0, size, 4096):
+        room[k] = 1
+    start = ctypes.addressof(ctypes.c_char.from_buffer(room))
+    for w, k in zip(pipes(free), random.sample(range(size // 4096), free)):
+        if libc.vmsplice(w, (ctypes.c_size_t * 2)(start + 4096 * k, 4096), ctypes.c_size_t(1), 0) != 4096:
+            sys.exit('vmsplice: ' + os.strerror(ctypes.get_errno()))
+    gc.collect()
+    room.close()
+    for w in pipes(cached):
+        f = os.open('%s%d' % (OTHER, random.randrange(4)), os.O_RDONLY)
+        os.posix_fadvise(f, 0, 0, os.POSIX_FADV_RANDOM)
+        assert os.splice(f, w, 4096, offset_src=4096 * random.randrange(3700 * MB // 4096)) == 4096
+        os.close(f)
 
 
 def unpin():
@@ -74,7 +92,7 @@ def fill(how):
     """Drops what is cached, fills the memory with other files, and lets a program take `FREE` MB and end."""
     unpin()
     root('sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory')
-    how, _, pins = how.partition(':')
+    how, *pins = how.split(':')
     if how == 'empty':
         return
     readers = []
@@ -90,7 +108,7 @@ def fill(how):
     for r in readers:
         r.join()
     if pins:
-        pin(int(pins))
+        return break_up(*map(int, pins))
     subprocess.run([sys.executable, '-c', 'b = bytearray(%d << 20)\nfor k in range(0, len(b), 4096): b[k] = 1' % FREE], check=True)
 
 

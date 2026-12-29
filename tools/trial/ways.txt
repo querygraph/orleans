@@ -1,7 +1,6 @@
 # Which way to fill the memory is like the Arena's: 445 huge pages ready, and then 2,719 refused and 9,689 waited for.
-1 small now
-1 scattered now
-1 scattered:2000 now
-1 scattered:8000 now
-1 scattered:32000 now
-1 scattered:100000 now
+1 scattered:900:0 now
+1 scattered:2000:0 now
+1 scattered:2000:3000 now
+1 scattered:2000:12000 now
+1 scattered:1000:40000 now
