@@ -192,30 +192,37 @@ impl<T: Drop> Drop for Pages<T> {
 /// file takes others before the array is written.
 const SPARE: usize = 128;
 
-/// How many huge pages Linux has ready, by `/proc/buddyinfo`. It counts, for each zone of the memory, the free blocks of
-/// 1, 2, 4 pages and so on. A huge page is the tenth size. Without that file any number is.
+/// How many huge pages Linux has ready. If it doesn't say, any number is.
 fn ready() -> usize {
-    let Ok(text) = fs::read("/proc/buddyinfo") else { return usize::MAX };
-    let (mut total, mut place, mut number, mut in_number) = (0usize, 0u32, 0usize, false);
+    match fs::read("/proc/buddyinfo") {
+        Ok(text) => count_ready(&text),
+        Err(_) => usize::MAX,
+    }
+}
+
+/// What `/proc/buddyinfo` says: a line for each zone of the memory, which ends with the zone's name and the numbers of its
+/// free blocks of 1, 2, 4 pages and so on. A huge page is the tenth size, and larger blocks have several.
+fn count_ready(text: &[u8]) -> usize {
+    let (mut total, mut size, mut number, mut in_number) = (0usize, 0u32, 0usize, false);
     let mut k = 0;
-    while k < text.len() {
-        let c = text[k];
-        if c >= b'0' && c <= b'9' && (in_number || k != 0 && text[k - 1] == b' ') {
+    while k <= text.len() {
+        let c = if k < text.len() { text[k] } else { b'\n' };
+        if c >= b'0' && c <= b'9' {
             in_number = true;
             number = (number * 10 + (c - b'0') as usize) & 0xffff_ffff;
         } else {
-            if in_number {
-                if place >= 9 && place < 20 {
-                    total += number << (place - 9);
+            if in_number && c <= b' ' {
+                if size >= 9 && size < 20 {
+                    total += number << (size - 9);
                 }
-                place += 1;
+                size += 1;
+            }
+            // The numbers of the blocks come after the last word.
+            if c > b' ' || c == b'\n' {
+                size = 0;
             }
             in_number = false;
             number = 0;
-            // A zone's name is the last thing before its counts.
-            if c >= b'A' || c == b'\n' {
-                place = 0;
-            }
         }
         k += 1;
     }
@@ -246,7 +253,15 @@ fn map(count: usize) -> *mut u8 {
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{HUGE, LEAST, Pages};
+    use super::{HUGE, LEAST, Pages, count_ready};
+
+    /// Only blocks of 2 MiB and more count, by their sizes, in every zone.
+    #[test]
+    fn huge_pages_that_are_ready() {
+        assert!(count_ready(b"") == 0);
+        assert!(count_ready(b"Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2 \n") == 5);
+        assert!(count_ready(b"Node 0, zone    DMA32   3677   1869   1190    783    591    362    149     63     19    121     35 \nNode 1, zone   Normal  33069  16669   3978   1810   2501   1317   1456   1438    868    269    634") == 121 + 70 + 269 + 1268);
+    }
 
     /// Zeros of every size are zeros, keep what is written, and go where they came from.
     #[test]
