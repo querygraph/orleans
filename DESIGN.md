@@ -910,6 +910,7 @@ more than 32 bits say, and it stops where its own stack ends. A true equation ca
 K2 used to find by the arguments, while Lean computes both sides first. So both kernels compute closed arithmetic before they compare its arguments:
 a power, a shift or a product whatever it takes, and any other operation within a few steps (256 in K2, 512 in K0). Where these run out, its arguments
 are slow to compute and are compared first, which Lean doesn't do; but K0 goes on as Lean does if they ran out inside a power, a product or a shift.
+That comparison may meet a number too large for Lean, in an argument that Lean never computes. In K0 this counts for nothing, and Lean's way comes next (`Checker::guess_by_args`).
 An abbreviation at the heads of two closed values is unfolded in both before their arguments
 are looked at, as in Lean. One of them waits: a projection function whose last argument is the structure (`s.x`, not `x + y`, which is a field of an instance at
 two arguments more). Lean compares two of these by their structures as they are, K2's unfolding would reduce the whole structure, and the Arena has a
@@ -1042,12 +1043,12 @@ together (here 0.16 to 0.4 ms from memory, and 1 to 3 ms from the disk). Otherwi
 - *A thread copies the next chunk itself and decodes it, as soon as it has come.* While it hasn't, the thread gives K2 definitions, theorems and
   opaque constants that are there already (`kernel/src/early.rt`), in runs of 2,048 in the file's order, and asks after each whether the chunk has
   come. It leaves out one with more than 8,192 rows and gives one up after 20,000 steps: the plan begins with the long ones.
-- *What has been read goes back to the system* (`Course::give_back`). The thread that has done the last of 16 chunks says that 16 others, which end 64 before it, needn't stay in memory. So the
-  file takes about 100 MB at a time and not 6.7 GB, and the system needn't look for something to drop whenever the store asks for a page (18.5). Nobody waits for that.
 - *It does the same while its own chunk has to wait for others*: for its turn at the shelf, and for the rows of the chunks before it. The chunk stays
   on the thread's desk with the `Step` that comes next, and K2 is asked until that `is_ready`. In the first version the threads span and yielded
   there. Chunks come from a disk several at a time, as many threads decode them together, and then all but one have to wait: that took 4 to 5 s of
   the system's time in a run on Mathlib, and more of the threads' own.
+- *What has been read goes back to the system* (`Course::give_back`). The thread that has done the last of 16 chunks says that 16 others, which end 64 before it, needn't stay in memory. So the
+  file takes about 100 MB at a time and not 6.7 GB, and the system needn't look for something to drop whenever the store asks for a page (18.5). Nobody waits for that.
 - *What K2 accepts so, the short plan leaves out* (17.9). All else is as before: what K2 gives up early, or doesn't come to, is the
   plan's, and so are inductive blocks and all that K0 does.
 - *The store* hands out a view (`Growing::look`, `Store::so_far`): the store as it was at the end of a chunk such that all chunks up to it are done.
@@ -1152,7 +1153,7 @@ nobody beside it who fills the last cache with other rows. The other 3 s are Lin
 
 *In a memory full of files*, as in the Arena, timed on 28 December (GOALS.md has the table): Mathlib takes 9.06 s, where `ece6885`, with a second reader beside each thread and without section 21 and the order of 17.9, takes 10.05. The last piece comes after 3.0 s, not 5.2. This way of reading goes to the Arena before Astra's review, as the user decided.
 
-*Giving the file back.* Once a chunk is decoded nobody reads it again. In the first form `watch` told Linux after each 16 chunks that it needn't keep them (`fadvise64` with `POSIX_FADV_DONTNEED`), and stayed within 40 chunks of what the others had begun. The file then holds 100 MB at a time, not 6.7 GB. Linux
+*Giving the file back.* Once a chunk is decoded nobody needs it again, unless the file has to be read once more on one thread to be refused. In the first form `watch` told Linux after each 16 chunks that it needn't keep them (`fadvise64` with `POSIX_FADV_DONTNEED`), and stayed within 40 chunks of what the others had begun. The file then holds 100 MB at a time, not 6.7 GB. Linux
 took back 1.0 GB from other files and not 7.6, and saved 1.0 s of processor time. But the last piece came after 5.5 s, so more was checked early, in the file's order: 0.17 ± 0.05 s slower in all.
 
 In the second form, which stays, `watch` has nothing to do with it and waits for nobody. It was timed on GitHub's runners, which have 16 GB like the Arena's machine (GOALS.md): Mathlib takes 0.42 to 0.50 s less of 13.5 to 15.3. Linux refuses hardly any huge page then, where it refused 421 to 578 of 2,700.

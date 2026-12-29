@@ -396,6 +396,29 @@ def endless(f):
     f.axiom("asked", f.const("c"))
 
 
+def dropped(f, x, y):
+    """`N (x + first 1 HUGE)` and `N (y + first 1 HUGER)`: each number takes a step for each unit, and `first` drops the power."""
+    f.nat()
+    nat, number, var = f.const("Nat"), f.number, f.var
+    f.definition("first", f.pi(nat, nat, nat), f.fun(nat, nat, var(1)), hints=REGULAR)
+    counted = lambda n, start: f.of(f.const("Nat.rec", [f.one]), f.fun(nat, nat), number(start), f.fun(nat, nat, f.of("Nat.succ", var(0))), number(n - start))
+    side = lambda n, start, exponent: f.of("N", f.of("Nat.add", counted(n, start), f.of("first", number(1), f.huge(number(exponent)))))
+    f.axiom("n", side(x, 0, HUGE))
+    f.theorem("asked", side(y, 1, 2 * HUGE), f.const("n"))
+
+
+@case
+def good_powers_dropped(f):
+    # Lean computes both sums, and never meets a power. K0 first compares the arguments of a sum that takes so many steps, which is a guess, and
+    # what the guess refuses, the two different powers, Lean needn't.
+    dropped(f, 601, 601)
+
+
+@case
+def bad_powers_dropped(f):
+    dropped(f, 602, 601)
+
+
 # In what follows two terms are equal, and are found so without the power that is in both. Lean computes it before it
 # looks for anything else, and refuses its size.
 

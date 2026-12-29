@@ -1784,6 +1784,9 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
   unknown key in its first line, which Lean 4.37 doesn't look at: declined now. The second reader found four more: that Lean's JSON parser takes no more than 10,000 levels within each other and no exponent above 100,000; that we refused an axiom with a `rules` that weren't a recursor's,
   because we read a key by what it means elsewhere; and that Lean ends with "too many bound variables" on a variable of 1,048,575, where we had room for 24 bits. All are repaired with `680ebbf`. Of 48,000 such
   files of format 3.1 and 16,000 of 3.2 none has a verdict against Lean's any more; of 8,000 of the latter `ad8dbb4` accepts 12 that Lean refuses, each for a control byte in a key of the header.
+- The second reader's last find, repaired at 17:20: K0 refused some true equations that Lean accepts, in both formats and in every version so far. Two sums that take more than 512 steps to compute are first compared by their arguments, which Lean doesn't do. If that met a power
+  past Lean's limit, K0 refused the declaration for it, though Lean never makes the power where a function drops it. K2 gives such a declaration up. Now a refusal within this guess counts for nothing (`good_powers_dropped`, and 18 files of the reader's with Lean's verdicts).
+- An `Eq` whose constructor has the unsafe mark, which Lean 4.37 passes over, is declined.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and

@@ -79,7 +79,6 @@ fn frame() -> usize {
     core::ptr::from_ref(&here).addr()
 }
 pub const NONE: u32 = 0xffff_ffff;
-/// `LEAN_NAT_MAX_SIZE_DEFAULT`: 128 MiB.
 /// A declaration that made more terms than this gives its tables' memory back when the next
 /// begins: 28 bytes a term, so 56 MiB and the tables beside.
 const RELEASE_ABOVE: usize = 1 << 21;
@@ -87,6 +86,7 @@ const RELEASE_ABOVE: usize = 1 << 21;
 /// A table with more slots than this starts small again when it is cleared.
 const TABLE_SMALL_AGAIN: usize = 1 << 13;
 
+/// `LEAN_NAT_MAX_SIZE_DEFAULT`: 128 MiB.
 pub const NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 /// `lean_nat_size_in_bytes` on x86-64 with GMP, of a number of this many 32-bit limbs with
@@ -729,9 +729,6 @@ pub struct Checker {
     pub v438: bool,
     /// `g_nat_max_size`: Lean's `LEAN_NAT_MAX_SIZE`, in bytes.
     pub nat_max: u64,
-    /// Set by a block or the quotient when the kernel makes a constant that the file hasn't:
-    /// a later declaration that names it finds nothing here, and in Lean the kernel's.
-    pub missing: bool,
     /// How many steps K0 took for this declaration of those that `spend` counts.
     pub spent: u64,
     /// After how many it stops: at the end of its patience, which it has for the sake of other records that wait for a
@@ -836,7 +833,6 @@ impl Checker {
             limit: 0,
             v438: false,
             nat_max: NAT_MAX_SIZE,
-            missing: false,
             spent: 0,
             most: u64::MAX,
             soon: false,
@@ -2239,7 +2235,6 @@ impl Checker {
     /// Begins with the record of this place, for which K0 has so much patience.
     pub fn begin_record(&mut self, place: u32, patience: u64) {
         self.limit = place;
-        self.missing = false;
         self.spent = 0;
         self.most = patience;
         self.soon = false;
@@ -3221,6 +3216,35 @@ impl Checker {
         Ok(if r == TRUE { EQUAL } else if r == FALSE { DIFF } else { CONTINUE })
     }
 
+    /// Whether two sums, products and so on by one operation of `Nat` are the same by their arguments, before
+    /// either is computed. A guess that Lean doesn't make (`NAT_WAITS`): `false` says nothing, nor does a refusal.
+    fn guess_by_args(&mut self, s: &Store, env: &Env, t: u32, u: u32, op: u32) -> Result<bool, Stop> {
+        if self.is_def_eq_args(s, env, t, u)? {
+            return Ok(true);
+        }
+        // `a + j` and `b + k` with literals `j > k` are the same when `a + (j - k)`
+        // and `b` are: addition goes by its second argument, one `succ` a step.
+        // The second arguments are evaluated, as `reduce_nat` is about to.
+        if op != NAT_ADD_OP {
+            return Ok(false);
+        }
+        let x = self.look(s, t);
+        let y = self.look(s, u);
+        let xf = self.look(s, x.a);
+        let yf = self.look(s, y.a);
+        let Some(j) = self.nat_arg(s, env, x.b)? else { return Ok(false) };
+        let Some(k) = self.nat_arg(s, env, y.b)? else { return Ok(false) };
+        let c = nat::cmp(&j, &k);
+        if c == 0 {
+            return Ok(false);
+        }
+        let (big, small, d) = if c > 0 { (xf.b, yf.b, nat::sub(&j, &k)) } else { (yf.b, xf.b, nat::sub(&k, &j)) };
+        let lit = self.terms.nat_limbs(s, &self.levels, &d)?;
+        let add = self.terms.app(s, &self.levels, xf.a, big)?;
+        let left = self.terms.app(s, &self.levels, add, lit)?;
+        self.is_def_eq(s, env, left, small)
+    }
+
     /// `lazy_delta_reduction`.
     fn lazy_delta_reduction(&mut self, s: &Store, env: &Env, t_n: &mut u32, u_n: &mut u32) -> Result<u32, Stop> {
         // The arithmetic of either side that `reduce_nat_soon` found nothing for.
@@ -3261,34 +3285,23 @@ impl Checker {
                         // guess can go as deep as the numbers are large (`slowA` against
                         // `slowA - 1`, a `succ` a level): past `NAT_WAIT_DEPTH` Lean's way is taken.
                         if self.nat_wait < NAT_WAIT_DEPTH && !self.pair_find(s, FAILURE, *t_n, *u_n)? {
+                            let (depth, nat_wait, eager) = (self.depth, self.nat_wait, self.eager);
                             self.nat_wait += 1;
-                            let mut same = self.is_def_eq_args(s, env, *t_n, *u_n)?;
-                            // `a + j` and `b + k` with literals `j > k` are the same when `a + (j - k)`
-                            // and `b` are: addition goes by its second argument, one `succ` a step.
-                            // The second arguments are evaluated, as `reduce_nat` is about to.
-                            if !same && ht == NAT_ADD_OP {
-                                let x = self.look(s, *t_n);
-                                let y = self.look(s, *u_n);
-                                let xf = self.look(s, x.a);
-                                let yf = self.look(s, y.a);
-                                if let Some(j) = self.nat_arg(s, env, x.b)? {
-                                    if let Some(k) = self.nat_arg(s, env, y.b)? {
-                                        let c = nat::cmp(&j, &k);
-                                        if c != 0 {
-                                            let (big, small, d) = if c > 0 { (xf.b, yf.b, nat::sub(&j, &k)) } else { (yf.b, xf.b, nat::sub(&k, &j)) };
-                                            let lit = self.terms.nat_limbs(s, &self.levels, &d)?;
-                                            let add = self.terms.app(s, &self.levels, xf.a, big)?;
-                                            let left = self.terms.app(s, &self.levels, add, lit)?;
-                                            same = self.is_def_eq(s, env, left, small)?;
-                                        }
-                                    }
+                            let guess = self.guess_by_args(s, env, *t_n, *u_n, ht);
+                            self.nat_wait = nat_wait;
+                            match guess {
+                                Ok(true) => return Ok(TRUE),
+                                Ok(false) => self.pair_add(s, FAILURE, *t_n, *u_n),
+                                Err(Stop::Reject(_)) => {
+                                    // Lean compares nothing here, so it refuses nothing here: it computes both
+                                    // sides, which comes next. The pair isn't noted, so that Lean's own look at the
+                                    // arguments, if it comes to that, refuses what Lean refuses.
+                                    // Where the guess stopped, nothing was put back.
+                                    self.depth = depth;
+                                    self.eager = eager;
                                 }
+                                Err(stop) => return Err(stop),
                             }
-                            self.nat_wait -= 1;
-                            if same {
-                                return Ok(TRUE);
-                            }
-                            self.pair_add(s, FAILURE, *t_n, *u_n);
                         }
                     } else if (wt && hu == NONE) || (wu && ht == NONE) {
                         let other = if wt { *u_n } else { *t_n };

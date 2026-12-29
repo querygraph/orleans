@@ -10,12 +10,13 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 53] = [
+const CASES: [(&str, &str); 55] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_partial_lift", include_str!("cases/good_partial_lift.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_powers_dropped", include_str!("cases/good_powers_dropped.ndjson")),
     ("good_slow_last", include_str!("cases/good_slow_last.ndjson")),
     ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
     ("good_structure", include_str!("cases/good_structure.ndjson")),
@@ -52,6 +53,7 @@ const CASES: [(&str, &str); 53] = [
     ("bad_other_way_round", include_str!("cases/bad_other_way_round.ndjson")),
     ("bad_own_lift", include_str!("cases/bad_own_lift.ndjson")),
     ("bad_power", include_str!("cases/bad_power.ndjson")),
+    ("bad_powers_dropped", include_str!("cases/bad_powers_dropped.ndjson")),
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
     ("bad_proofs_too_large", include_str!("cases/bad_proofs_too_large.ndjson")),
     ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
