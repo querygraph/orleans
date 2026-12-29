@@ -32,11 +32,14 @@ const PROJ: u32 = Kind::Proj as u32;
 /// A place has the id of a row, which is below `ANY_VARIABLE`, and in the bits from this one on a mark:
 /// most rows that aren't what is looked for have another. It is 0 if it is free.
 const MARK: u32 = 28;
-/// So many places are a line of the cache. A row is looked for in a line that it shares with those whose
-/// newest parts are near its own, and in two that are anywhere.
+/// So many places are a line of the cache. A row is looked for in one of the lines that it shares with those
+/// whose newest parts are near its own, and in two that are anywhere.
 const LINE: usize = 16;
-/// The bits of a row's id that say nothing of the first line.
-const NEAR: u32 = 5;
+/// The bits of a row's id that say nothing of the first line, and how many lines beside each other that is one of.
+const NEAR: u32 = 7;
+const BESIDE: usize = 4;
+/// No row has this id.
+const NOWHERE: u32 = 0xffff_ffff;
 /// There is a place for so many rows, and no table has fewer places than `LEAST`. Both are powers of two.
 const SHARE: usize = 4;
 const LEAST: usize = 1 << 10;
@@ -141,25 +144,47 @@ impl Places {
     /// free. `next` and `hash` are the same for all that `is` holds for.
     #[inline(always)]
     fn find<F: Fn(u32) -> bool + Drop>(&self, id: u32, next: u32, hash: u64, is: F) -> u32 {
-        let mark = (hash >> 60) as u32;
-        let first = hash as usize % LINE;
-        for line in [next as usize >> NEAR, hash as usize >> 8, hash as usize >> 32] {
-            let line = (line & self.lines) * LINE;
-            for k in 0..LINE {
-                let word = self.word(line + (first + k) % LINE);
-                let mut place = word.load(Ordering::Relaxed);
-                if place == 0 {
-                    match word.compare_exchange(0, mark << MARK | id, Ordering::Relaxed, Ordering::Relaxed) {
-                        Ok(_) => return id,
-                        Err(other) => place = other,
-                    }
-                }
-                if place >> MARK == mark && is(place & ANY_VARIABLE) {
-                    return place & ANY_VARIABLE;
-                }
+        let own = ((hash >> 60) as u32) << MARK | id;
+        // Rows with a well-known part all have the same `next`, so they share `BESIDE` lines and not one.
+        let mut line = (next as usize >> NEAR) * BESIDE | (hash >> 40) as usize % BESIDE;
+        let mut lines = 0;
+        loop {
+            let there = self.find_in(line, hash as usize % LINE, own, &is);
+            if there != NOWHERE {
+                return there;
+            }
+            line = if lines == 0 { hash as usize >> 8 } else { hash as usize >> 32 };
+            lines += 1;
+            if lines == 3 {
+                return id;
             }
         }
-        id
+    }
+
+    /// The same in one line, from its place `first` on; `NOWHERE` if it is full, and has none. `own` is what
+    /// the row's own place gets.
+    #[inline(always)]
+    fn find_in<F: Fn(u32) -> bool>(&self, line: usize, first: usize, own: u32, is: &F) -> u32 {
+        let line = (line & self.lines) * LINE;
+        let mut k = first;
+        loop {
+            let word = self.word(line + k % LINE);
+            let mut place = word.load(Ordering::Relaxed);
+            if place == 0 {
+                match word.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return own & ANY_VARIABLE,
+                    Err(other) => place = other,
+                }
+            }
+            // The marks are the same.
+            if (place ^ own) < 1 << MARK && is(place & ANY_VARIABLE) {
+                return place & ANY_VARIABLE;
+            }
+            k += 1;
+            if k == first + LINE {
+                return NOWHERE;
+            }
+        }
     }
 }
 
@@ -181,7 +206,9 @@ impl Rows {
         let own = made.kind != APP && made.y & 1 != 0;
         let y = if made.kind == APP { made.y } else { made.y >> 1 };
         let hash = mix(made, own, made.x > y, (made.x | y).count_ones());
-        self.places.find(id, next, hash, |r| self.is(r, made))
+        // Copied, so that the compiler needn't read where the rows are after each look at one.
+        let (rows, made) = (*self, *made);
+        rows.places.find(id, next, hash, |r| rows.is(r, &made))
     }
 
     /// `first_copy` where a part reads a variable past the mask. They read `f_reads` and `x_reads`.
@@ -318,6 +345,35 @@ fn wide(set: Set) -> u128 {
     (high as u128) << 64 | low as u128
 }
 
+/// The same where all lie within 64.
+#[inline(always)]
+fn alike_words(x: u64, y: u64, p: u64, q: u64) -> bool {
+    let (mut x, mut y, mut p, mut q) = (x, y, p, q);
+    loop {
+        let (u, v) = (x | y, p | q);
+        if u == 0 || v == 0 {
+            return u == v;
+        }
+        let (s, t) = (u.trailing_zeros(), v.trailing_zeros());
+        x >>= s;
+        y >>= s;
+        p >>= t;
+        q >>= t;
+        let differ = (x ^ p) | (y ^ q);
+        if differ == 0 {
+            return true;
+        }
+        let run = (!((x | y) & (p | q))).trailing_zeros();
+        if differ.trailing_zeros() < run {
+            return false;
+        }
+        x >>= run;
+        y >>= run;
+        p >>= run;
+        q >>= run;
+    }
+}
+
 /// Whether the variables of `x` and `y` lie among each other as those of `p` and `q`.
 #[inline(always)]
 fn alike(x: u32, y: u32, p: u32, q: u32) -> bool {
@@ -378,6 +434,9 @@ fn alike_sets(x: u128, y: u128, p: u128, q: u128) -> bool {
         y >>= s;
         p >>= t;
         q >>= t;
+        if (x | y | p | q) >> 64 == 0 {
+            return alike_words(x as u64, y as u64, p as u64, q as u64);
+        }
         let differ = (x ^ p) | (y ^ q);
         if differ == 0 {
             return true;

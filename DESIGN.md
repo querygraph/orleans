@@ -1320,7 +1320,7 @@ PluPlu does without: it keeps, in the rows themselves, links from a row to the f
 
 1. If `next` is `id`, the row is a first copy. Nothing is looked at.
 2. Otherwise the row `next` is compared with this one (`Rows::is`).
-3. If that isn't a copy, the row is looked for in a table of 4 bytes for a place: the id of a row, and 4 bits of a hash. There is one place for four rows, in lines of 16. A row is looked for in three lines, the first of which it shares with the rows whose newest parts are near its own. Each row there with the same
+3. If that isn't a copy, the row is looked for in a table of 4 bytes for a place: the id of a row, and 4 bits of a hash. There is one place for four rows, in lines of 16. A row is looked for in three lines. The first is one of four beside each other, which it shares with the rows whose newest parts are near its own: with one for a well-known part, that line was full, and all 16 places of it were looked at. Each row there with the same
    4 bits is compared as in 2. If none is a copy, the row takes the first free place on its way, and is a first copy in any case.
 
 Two rows are compared by what they are made of. Both have to be of one kind, their first parts copies of one term, and so their second parts. And what the parts read has to lie among each other alike: for the variables that either part reads, from the innermost on, the sequence of who reads it, the first part, the second or both,
