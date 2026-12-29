@@ -125,6 +125,9 @@ and the VM killed it.
 - `tools/small-limits.sh OUTPUT` builds Orleans with all limits of a K2 session 128 times smaller, and with hardly any numbers for sets of variables, for the tools that take a binary. It may decline more, and not decide
   otherwise or crash. Until 28 December 2026 a session could have more values than numbers for them, and a file more sets than numbers, which proved `False`. No other check came near either. A new table or limit
   belongs into this build on the day it is made.
+- `tools/right-copies.sh BINARY EXPORT [SEED [EVERY]]` asks whether K2 ever finds a right declaration wrong, in the export and in copies whose binders stand far apart or that say the same in another way. No
+  verdict shows that, for K0 is asked then; but it says that K2 had a wrong value. On Lean's library and on Mathlib K2 finds none wrong. This is the check that would have found the sets without numbers: run it
+  for each change to K2 or to what the reader says of a term, and for the build with small limits too.
 - `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict
   may change.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
