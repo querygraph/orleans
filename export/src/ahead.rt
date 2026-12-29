@@ -60,7 +60,7 @@ const FOOT: usize = 1 << 20;
 /// No row is written in fewer bytes: `{"bvar":0,"ie":0}` and a newline.
 const SHORTEST: u64 = 18;
 
-/// A file of `MANY` rows has numbers for the sets of variables (`Sets`) of one row in `SHARE`. Of Mathlib's hardly one in a hundred needs
+/// A file of `MANY` rows has numbers for the sets of variables (`Sets`) of one row in `SHARE`. Of Mathlib's one in thirty needs
 /// one. A smaller file has one for each row. `tools/small-limits.sh` makes far fewer do.
 const MANY: usize = 1 << 16;
 const SHARE: usize = 4;

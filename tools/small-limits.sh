@@ -16,6 +16,6 @@ trap 'rm -r "$work"' EXIT
 (cd "$root" && tar cf - term/src nat/src export/src kernel/src cli/src cli/orleans.profile tools/arena-build.sh) | tar xf - -C "$work"
 sed 's/^pub const SMALL: u32 = 0;/pub const SMALL: u32 = 7;/' "$root/kernel/src/heap.rt" > "$work/kernel/src/heap.rt"
 grep -q '^pub const SMALL: u32 = 7;' "$work/kernel/src/heap.rt"
-sed 's/^const MANY: usize = 1 << 16;/const MANY: usize = 64;/; s/^const SHARE: usize = 4;/const SHARE: usize = 512;/' "$root/export/src/ahead.rt" > "$work/export/src/ahead.rt"
+sed 's/^const MANY: usize = .*/const MANY: usize = 64;/; s/^const SHARE: usize = .*/const SHARE: usize = 512;/' "$root/export/src/ahead.rt" > "$work/export/src/ahead.rt"
 grep -q '^const MANY: usize = 64;' "$work/export/src/ahead.rt" && grep -q '^const SHARE: usize = 512;' "$work/export/src/ahead.rt"
 sh "$work/tools/arena-build.sh" "$out"

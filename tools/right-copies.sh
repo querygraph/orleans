@@ -7,8 +7,8 @@
 #
 # The export is of format 3.2. tools/changed-copies.c writes copies that are still right: two of each EVERYth definition or theorem with a change of another
 # kind each, one with its binders far apart, and two changes of that. The export itself is asked about first. K2 may leave a declaration because its
-# steps or its room are used up (reasons 1 and 10) or because it isn't asked (5, 7, 9, 13). For any other reason, or if a file isn't accepted, this fails.
-# Run it for a binary of tools/small-limits.sh too.
+# steps or its room are used up (reasons 1 and 10) or because it isn't asked (5, 7, 9, 13). For any other reason, or if a file is refused, this fails.
+# Run it for a binary of tools/small-limits.sh too: that may decline what K0 alone can't decide.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 box=${ORLEANS_BENCH:-orleans-bench}
@@ -24,8 +24,8 @@ ask() {
     local c=0
     ORLEANS_SLOW=1 "$bin" check "$1" "$threads" --lean=format > "$n.said" 2> "$n.err" || c=$?
     grep -a 'gave up, reason' "$n.err" | sed 's/.*reason \([0-9]*\):.*, /\1 /' > "$n.left" || true
-    echo "$(basename "$1"): exit $c, $(tail -n 1 "$n.said" | cut -c 1-200); K2 left $(cut -d' ' -f1 "$n.left" | sort -n | uniq -c | awk '{ printf "%s%d for reason %d", s, $1, $2; s = ", " }')"
-    [ "$c" = 0 ] || bad=1
+    echo "$(basename "$1"): exit $c, $(tail -n 1 "$n.said" | cut -c 1-200); of $(grep -a '^K2: [0-9]* of' "$n.err" | awk '{ n += $4 } END { print n + 0 }') K2 left $(cut -d' ' -f1 "$n.left" | sort -n | uniq -c | awk '{ printf "%s%d for reason %d", s, $1, $2; s = ", " }')"
+    [ "$c" = 0 ] || [ "$c" = 2 ] || bad=1
     if grep -Ev '^(1|5|7|9|10|13) ' "$n.left" > "$n.wrong"; then bad=1; echo "found wrong: $(wc -l < "$n.wrong")"; head -n 5 "$n.wrong"; fi
 }
 ask "$export"
