@@ -11,6 +11,7 @@
 
 use core::operations;
 use core::ptr::NonNull;
+use std::fs;
 use std::mem::{self, ManuallyDrop};
 use std::ops::{DerefSlice, DerefSliceMut};
 use std::vec::Zeroable;
@@ -187,8 +188,46 @@ impl<T: Drop> Drop for Pages<T> {
     }
 }
 
-/// One mapping of so many huge pages, or null.
+/// So many huge pages have to be ready beyond those that an array takes: Linux keeps some back, and what is read of a
+/// file takes others before the array is written.
+const SPARE: usize = 128;
+
+/// How many huge pages Linux has ready, by `/proc/buddyinfo`. It counts, for each zone of the memory, the free blocks of
+/// 1, 2, 4 pages and so on. A huge page is the tenth size. Without that file any number is.
+fn ready() -> usize {
+    let Ok(text) = fs::read("/proc/buddyinfo") else { return usize::MAX };
+    let (mut total, mut place, mut number, mut in_number) = (0usize, 0u32, 0usize, false);
+    let mut k = 0;
+    while k < text.len() {
+        let c = text[k];
+        if c >= b'0' && c <= b'9' && (in_number || k != 0 && text[k - 1] == b' ') {
+            in_number = true;
+            number = (number * 10 + (c - b'0') as usize) & 0xffff_ffff;
+        } else {
+            if in_number {
+                if place >= 9 && place < 20 {
+                    total += number << (place - 9);
+                }
+                place += 1;
+            }
+            in_number = false;
+            number = 0;
+            // A zone's name is the last thing before its counts.
+            if c >= b'A' || c == b'\n' {
+                place = 0;
+            }
+        }
+        k += 1;
+    }
+    total
+}
+
+/// One mapping of so many huge pages, or null. It is null too if Linux hasn't so many ready: it would look for them each
+/// time that a page is touched, nearly always in vain, and that takes longer than the huge pages save.
 fn map(count: usize) -> *mut u8 {
+    if ready() < count + SPARE {
+        return core::ptr::null_mut();
+    }
     // SAFETY: each mapping is new or in the place of one that nobody has used, and is given back
     // unless it is the result.
     unsafe {
