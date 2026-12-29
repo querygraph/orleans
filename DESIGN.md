@@ -1297,8 +1297,12 @@ Nobody has written these two down: they are what is left of `List.get!Internal`,
 - *From a state on.* K2's own functions do the reductions: `unfold`, `iota`, `beta`, `zeta`, a projection of a constructor (`step`). They go on until a recursor or a projection looks at a register, or something is there: a number, a
   constructor's application, a function (`derive`). A list or a tree without registers counts as data too, and is put into one: else each of its elements would be a state.
 - *What the next registers are made of* is a **plan** in terms of those before: a register as it is, a number, a constructor's application, a part of the program that waits, or a function that holds some registers.
-- *What it gives up:* a program that looks at a proof (`Eq.rec` on data, `Acc.rec`), or at a type; quotients; more than 64 registers, 4,096 states or 2^26 words of memory; whatever K2 itself gives up while it finds a
-  state. Then K2 goes on as if nobody had asked.
+- *Quotients.* `Quot.mk` is a constructor with one field, and `Quot.lift` looks at its quotient.
+- *Rule K.* A program over a `Finset` goes through `Eq.rec` with a proof of `f q = q`, where the quotient `q` is in a register. Lean goes on if the two sides are equal, and doesn't look at the proof. So the state keeps what the proof claims,
+  with registers (`claimed`). If the sides are equal whatever the registers hold, the step is taken when the state is made. If not, the state looks at the register at which the last side gets stuck, and what it finds is put
+  everywhere, not only where it looked, since the other side may have the same register (`compared`, `State::everywhere`).
+- *What it gives up:* a program that looks at a proof in another way (`Acc.rec`), or at a type; a cast from `T n` to `T m` with two numbers in registers; more than 64 registers, 4,096 states or 2^26 words of memory; whatever K2 itself gives up
+  while it finds a state. Then K2 goes on as if nobody had asked.
 
 ### 20.5 The machine
 
@@ -1312,12 +1316,14 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
 
 ### 20.7 Why the answer is right
 
-19. **A reduction stays one if something is put in the place of a variable.** So a state's transition holds for whatever its registers hold. It is found with K2's own rules, the ones of section 17, less those that look at more than the
-    head: rule K, eta for the premise of a recursor, and quotients.
+19. **A reduction stays one if something is put in the place of a variable.** So a state's transition holds for whatever its registers hold. It is found with K2's own rules, the ones of section 17, less eta for the premise of a recursor. Rule K compares two
+    things, and what is equal with variables stays so as well.
 20. **A register holds something that is equal, by reductions, to what stands in its place in the program.** At first it is that itself. Evaluating it is a chain of reductions inside an argument, and by need or not makes no
     difference to what it comes to.
-21. **What is left out isn't needed.** For a proof or a type a state has a variable that no word belongs to. No reduction gets past such a variable, and if the program looks at one, the machine gives up. So whatever it finds
-    it finds for anything that may stand there, and it doesn't matter whether `role` was right that this was a proof.
+21. **What is left out isn't needed.** For a proof, and for data in a type or in a constructor's parameter, a state has a variable that no word belongs to. No reduction gets past such a variable, and if the program looks at one, the machine gives up.
+    But rule K compares, and one variable stands for all data that is left out: `T n` and `T m` are the same value then, and a cast from one to the other would go through though Lean stops there. With an axiom that says that two such types are equal
+    a false statement could follow. So `K2::iota` doesn't compare what names that variable (`leaves_out`), here or in any reduction that K2 does on the way. Proofs may be compared by their one variable: what a proof proves is said by the function that it is given to and by
+    the arguments before it, which have been found equal by then. This was missing in the first version with rule K; found when this claim was read again, before anything was built.
 22. **Nothing of a state gets into K2's own values.** Its variables have numbers from 3,500 on, and K2 stops where one of its own would get there (`Heap::fresh`). The variable that stands for every proof has a
     proposition for its type of which K2 takes whatever is applied to a proof of it for another proof, so nothing else may ever be that variable. The first version let K2's own numbers go on to 4,093, so a theorem under 3,500 binders
     `Prop` could have met it; found when this claim was written down. What K2 keeps for a value is kept by the value, so what it finds for one with registers is never
@@ -1353,7 +1359,7 @@ The left column is from hours with other work on the machine, the right one most
 ### 20.10 Open
 
 - Only `Bool.true` is asked for. A comparison of two numbers, or of two lists, could go the same way.
-- Rule K and quotients, for programs over `Fin` with casts, `Multiset` and `Finset`.
+- Casts between `T n` and `T m`: two registers would have to be compared as numbers. And what a state leaves out would need a variable for each thing, not one for all.
 - *A wrong proof by computation takes as long as before*, since only K0 refuses, and it goes Lean's way: the Arena's five wrong ones of this kind take 0.8 to 1.5 s each, others' best 0.01 to 0.06 s. K2 or the machine could refuse
   where it has a reason that no kernel can get past: a type that a term has and the one that it has to have come to two different constructors, or to two numbers, or to one inductive type at arguments of which one pair does. If Lean's rules made these
   equal, `false = true` would hold by `rfl`. So Lean may run out of time on such a declaration but can't accept it. That is a new kind of verdict for K2 and needs a section of its own; here only the question whether the argument holds.
