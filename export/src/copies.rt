@@ -6,573 +6,490 @@
 //! those that the term reads. A kernel that keeps a term's value by the values of those variables
 //! finds it again for a copy, if it asks by the first of them (`Node::copy`).
 //!
-//! Every thread that fills in rows looks each up here, in one table for all of them. A place of
-//! the table holds all that makes a term a copy: its kind, the copies that its parts are of, and
-//! which of its variables each part reads. So nothing rests on a hash, and one place, sixteen
-//! bytes, is all that is read. Which of a term's copies is the first is up to the threads.
+//! Two terms are copies if they are of one kind, their parts are copies of the same terms, and what
+//! these read lies among each other alike. Every thread that fills in rows looks for the first copy
+//! of each, and compares the rows themselves, so nothing rests on a hash. It looks
+//! 1. nowhere, for a row right after the first copy of its newest part: no row before that can be
+//!    made of that part. So it is with one in three of the terms that read variables;
+//! 2. right after the first copy of its newest part, where most copies are found: a term is mostly
+//!    made of what was written just before it, and its copies are made of copies of that;
+//! 3. in a table of all those that have been looked for there in vain. It has a place for four rows
+//!    of the file, and a term that finds none free where it is looked for is a copy of none.
 //!
-//! Two applications in five come right after the newest of their parts, and one in three is a copy
-//! of such a one. Those have no place in the table: each term has a word for what makes the row
-//! after it an application of it. The threads come to those words in the file's order, eight to a
-//! line of the cache, and the table is half as large.
-//!
-//! A term of which nobody knows what it reads is a copy of none, and none is one of it: K2 keeps a
-//! function by its first copy and the values of the variables that this one reads. So it is for a
-//! variable past `Set::MOST`, and when the table of sets is full, which only a file made for that does.
+//! A row that another thread is still at counts as another one. So which of a term's copies is the
+//! first is up to the threads, and now and then a term has two.
 //!
 //! Terms that read variables are made of others here, so none of them is a file's first row,
 //! whose id is 0.
 
+use crate::rows::Rows;
+use orleans_term::expr::{ANY_VARIABLE, INEXACT, Kind, Node};
 use orleans_term::{Pages, Set};
-use orleans_term::expr::{ANY_VARIABLE, Kind, Node};
-use std::hint;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-/// A term with more variables is a copy of none.
-const VARIABLES: u32 = 17;
-/// The low bits of a place's first word: the id of the term that took it.
-const ID: u64 = (1 << 28) - 1;
-/// After so many places the term is a copy of none.
-const TRIES: usize = 24;
-/// So many of them are near the newest part's.
-const NEAR: usize = 4;
-/// Where the copy of a part is in a place's words.
-const PART: u32 = 36;
+const APP: u32 = Kind::App as u32;
+const PROJ: u32 = Kind::Proj as u32;
+/// A place has the id of a row, which is below `ANY_VARIABLE`, and in the bits from this one on a mark:
+/// most rows that aren't what is looked for have another. It is 0 if it is free.
+const MARK: u32 = 28;
+/// So many places are a line of the cache. A row is looked for in a line that it shares with those whose
+/// newest parts are near its own, and in two that are anywhere.
+const LINE: usize = 16;
+/// The bits of a row's id that say nothing of the first line.
+const NEAR: u32 = 5;
 
-const APP: u64 = 0;
-const LAM: u64 = 1;
-const PI: u64 = 2;
-const PROJ: u64 = 3;
-/// What the kinds of functions and function types are above theirs here.
-const ABOVE: u64 = Kind::Lam as u64 - LAM;
+/// The table's own memory.
+#[derive(Drop)]
+pub struct Table {
+    words: Pages<u32>,
+}
 
 /// The table, as each thread has it.
-///
-/// A place's first word is 0 till a thread takes it, and its second is 0 till that thread has
-/// written it, which it does next: neither is ever 0 after.
 #[derive(Clone, Copy, Drop)]
-pub struct Copies {
-    at: *mut u64,
-    /// The bits of twice a place.
-    places: usize,
+pub struct Places {
+    at: *mut u32,
+    /// The bits of a line's number.
+    lines: usize,
     /// Whether there is a table. No term is a copy without.
-    on: bool,
-    /// For each pair of variable masks, its contribution to both fields of the key.
-    packed: *const u32,
-    /// What makes the row of an id an application of the term before it, or 0 if nobody has found
-    /// that it is one: `after`.
-    after: *mut u64,
-    /// How many words those are.
-    rows: usize,
+    there: bool,
 }
 
 // SAFETY: the threads that have it look at its words only by atomic reads and writes, and are done
 // before the `Table` is dropped.
-unsafe impl Send for Copies {}
+unsafe impl Send for Places {}
 
-unsafe impl Sync for Copies {}
+unsafe impl Sync for Places {}
 
-/// The table's own memory. After the places that a hash can say, a power of two, there are
-/// `TRIES` more.
-#[derive(Drop)]
-pub struct Table {
-    words: Pages<u64>,
-    bits: u32,
-    packed: Vec<u32>,
-    after: Pages<u64>,
+/// What a row is made of: its kind, its two parts, what these are copies of, and the masks of the
+/// variables that they read. The second of a binder's is as its body has it, the binder's own first.
+#[derive(Clone, Copy, Drop)]
+struct Made {
+    kind: u32,
+    a: u32,
+    b: u32,
+    first: u32,
+    second: u32,
+    x: u32,
+    y: u32,
 }
 
 impl Table {
-    /// For so many terms, each with an id below `ANY_VARIABLE`. About one in seven of a large file's
-    /// gets a place.
+    /// For so many terms, each with an id below `ANY_VARIABLE`.
     pub fn new(terms: usize) -> Table {
         if terms >= ANY_VARIABLE as usize {
-            return Table { words: Pages::new(), bits: 0, packed: Vec::new(), after: Pages::new() };
+            return Table { words: Pages::new() };
         }
-        let mut bits = 10;
-        while (1 << bits) < terms / 2 {
-            bits += 1;
+        let mut places = 1 << 10;
+        while places < terms / 4 {
+            places *= 2;
         }
-        // Low and high bytes are the two parts' variable masks. Drop a position
-        // absent from both, or prepend its two bits to the smaller pair's answer.
-        // Positions 1..17 are the second part's and 18..34 the first part's.
-        let mut packed: Vec<u32> = Vec::zeroed(1 << 16);
-        let mut i = 1usize;
-        while i < packed.len() {
-            let rest = packed[(i >> 1) & 0x7f7f];
-            packed[i] = if i & 0x101 == 0 {
-                rest
-            } else {
-                (rest << 1) | ((i as u32 & 0x100) << 10) | ((i as u32 & 1) << 1)
-            };
-            i += 1;
-        }
-        Table { words: Pages::zeros(2 * ((1 << bits) + TRIES)), bits, packed, after: Pages::zeros(terms + 1) }
+        Table { words: Pages::zeros(places) }
     }
 
-    pub fn copies(&mut self) -> Copies {
-        Copies {
-            at: self.words.as_mut_ptr(),
-            places: (2 << self.bits) - 2,
-            on: self.words.len() != 0,
-            packed: self.packed.as_ptr(),
-            after: self.after.as_mut_ptr(),
-            rows: self.after.len(),
-        }
+    pub fn places(&mut self) -> Places {
+        let there = self.words.len() != 0;
+        Places { at: self.words.as_mut_ptr(), lines: if there { self.words.len() / LINE - 1 } else { 0 }, there }
     }
 }
 
-impl Copies {
-    /// Touches the pages of the `part`th of `parts` parts of both arrays, before any thread
+impl Places {
+    /// Touches the pages of the `part`th of `parts` parts of the table, before any thread
     /// looks at them: a page that is read before it is written interrupts every thread.
     pub fn touch(&self, part: usize, parts: usize) {
-        if !self.on {
+        if !self.there {
             return;
         }
-        const PAGE: usize = 512;
-        let pages = (self.places + 2 + 2 * TRIES) / PAGE;
+        const PAGE: usize = 1024;
+        let pages = (self.lines + 1) * LINE / PAGE;
         let mut page = pages * part / parts;
         let end = pages * (part + 1) / parts;
         while page < end {
             self.word(page * PAGE).store(0, Ordering::Relaxed);
             page += 1;
         }
-        let pages = (self.rows + PAGE - 1) / PAGE;
-        page = pages * part / parts;
-        let end = pages * (part + 1) / parts;
-        while page < end {
-            self.after(page * PAGE).store(0, Ordering::Relaxed);
-            page += 1;
-        }
     }
 
-    /// Whether there is a table.
-    pub fn is_on(&self) -> bool {
-        self.on
-    }
-
-    /// The same table, for where the compiler should know that there is one.
-    #[inline(always)]
-    pub fn known_on(self) -> Copies {
-        Copies { on: true, ..self }
-    }
-
-    /// `k` is below the count of the table's words.
-    #[inline(always)]
-    fn word(&self, k: usize) -> &AtomicU64 {
-        // SAFETY: the words are the table's, which outlives the threads, and nobody looks at one
-        // but by this.
-        unsafe { &*(self.at.add(k) as *const AtomicU64) }
-    }
-
-    /// The word for the row `id`, which is below `rows`: there is one for each row and one more, for
-    /// the row that would come after the last.
-    #[inline(always)]
-    fn after(&self, id: usize) -> &AtomicU64 {
-        // SAFETY: as in `word`.
-        unsafe { &*(self.after.add(id) as *const AtomicU64) }
+    pub fn are_there(&self) -> bool {
+        self.there
     }
 
     /// What stands for a variable's first copy: each is a copy of each.
     #[inline(always)]
     pub fn of_variable(&self, id: u32) -> u32 {
         // Without a table there may be so many terms that one has that id.
-        if self.on { ANY_VARIABLE } else { id }
+        if self.there { ANY_VARIABLE } else { id }
     }
 
-    /// The first copy of an application `id`, whose parts are `f` and `x`. Both masks are exact.
+    /// The same table, for where the compiler should know that there is one.
     #[inline(always)]
-    pub fn of_app(&self, id: u32, mask: u32, f: Node, x: Node) -> u32 {
-        if mask == 0 { id } else { self.look(id, mask, APP, f.copy, x.copy, f.mask, x.mask, 0) }
+    pub fn known_there(self) -> Places {
+        Places { there: true, ..self }
     }
 
-    /// The same of a binder over the type `t` and the body `b`.
+    /// `k` is below the count of the table's places.
     #[inline(always)]
-    pub fn of_binder(&self, id: u32, node: &Node, t: Node, b: Node) -> u32 {
-        if node.mask == 0 {
+    fn word(&self, k: usize) -> &AtomicU32 {
+        // SAFETY: the words are the table's, which outlives the threads, and nobody looks at one
+        // but by this.
+        unsafe { &*(self.at.add(k) as *const AtomicU32) }
+    }
+
+    /// A row of the table for which `is` holds, or else `id`, which has a place from then on if one was
+    /// free. `next` and `hash` are the same for all that `is` holds for.
+    #[inline(always)]
+    fn find<F: Fn(u32) -> bool + Drop>(&self, id: u32, next: u32, hash: u64, is: F) -> u32 {
+        let mark = (hash >> 60) as u32;
+        let first = hash as usize % LINE;
+        for line in [next as usize >> NEAR, hash as usize >> 8, hash as usize >> 32] {
+            let line = (line & self.lines) * LINE;
+            for k in 0..LINE {
+                let word = self.word(line + (first + k) % LINE);
+                let mut place = word.load(Ordering::Relaxed);
+                if place == 0 {
+                    match word.compare_exchange(0, mark << MARK | id, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => return id,
+                        Err(other) => place = other,
+                    }
+                }
+                if place >> MARK == mark && is(place & ANY_VARIABLE) {
+                    return place & ANY_VARIABLE;
+                }
+            }
+        }
+        id
+    }
+}
+
+impl Rows {
+    /// The first copy of the row `id`, which is to be the application or the binder `node`, made of
+    /// `f` and `x`. All three have exact masks.
+    #[inline(always)]
+    pub fn first_copy(&self, id: u32, node: &Node, f: Node, x: Node) -> u32 {
+        let next = after(f.copy, x.copy);
+        if node.mask == 0 || next == id || !self.places.there {
             return id;
         }
-        self.look(id, node.mask, binds(node), t.copy, b.copy, t.mask, b.mask >> 1, b.mask as u64 & 1)
+        let made = Made { kind: node.head & 15, a: node.a, b: node.b, first: f.copy, second: x.copy, x: f.mask, y: x.mask };
+        if self.is(next, &made) { next } else { self.search(id, next, &made) }
     }
 
-    /// `of_app` where a part reads a variable past the mask. The parts read `f_reads` and
-    /// `x_reads`, and the term `set`.
-    #[inline(always)]
-    pub fn of_deep_app(&self, id: u32, set: Set, f: Node, x: Node, f_reads: Set, x_reads: Set) -> u32 {
-        self.look_deep(id, set, APP, f.copy, x.copy, f_reads, x_reads, 0)
-    }
-
-    /// `of_binder` for the same.
-    pub fn of_deep_binder(&self, id: u32, node: &Node, t: Node, b: Node, t_reads: Option<Set>, b_reads: Option<Set>) -> u32 {
-        // Its mask is 0 if it reads nothing, or nobody knows what.
-        if node.mask == 0 {
-            return id;
-        }
-        let (Some(t_reads), Some(b_reads)) = (t_reads, b_reads) else { return id };
-        let outside = b_reads.outside();
-        self.look_deep(id, t_reads.with(outside), binds(node), t.copy, b.copy, t_reads, outside, b_reads.has(0) as u64)
-    }
-
-    /// The same of a projection from `e`.
     #[inline(never)]
-    pub fn of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
+    fn search(&self, id: u32, next: u32, made: &Made) -> u32 {
+        let own = made.kind != APP && made.y & 1 != 0;
+        let y = if made.kind == APP { made.y } else { made.y >> 1 };
+        let hash = mix(made, own, made.x > y, (made.x | y).count_ones());
+        self.places.find(id, next, hash, |r| self.is(r, made))
+    }
+
+    /// `first_copy` where a part reads a variable past the mask. They read `f_reads` and `x_reads`.
+    #[inline(never)]
+    pub fn first_copy_deep(&self, id: u32, node: &Node, f: Node, x: Node, f_reads: Set, x_reads: Set) -> u32 {
+        let next = after(f.copy, x.copy);
         // Its mask is 0 if it reads nothing, or nobody knows what.
-        if node.mask == 0 || node.a as u64 > ID || !self.on {
+        if node.mask == 0 || next == id || !self.places.there {
             return id;
         }
-        // It reads all variables that `e` does.
-        self.find(id, (e.copy as u64) << 36 | PROJ << 34, (node.a as u64) << 36 | (node.b as u64 + 1))
+        let made = Made { kind: node.head & 15, a: node.a, b: node.b, first: f.copy, second: x.copy, x: 0, y: 0 };
+        let is = |r: u32| self.is_deep(r, &made, f_reads, x_reads);
+        if is(next) {
+            return next;
+        }
+        let own = made.kind != APP && x_reads.has(0);
+        let (x, y) = (wide(f_reads), wide(if made.kind == APP { x_reads } else { x_reads.outside() }));
+        self.places.find(id, next, mix(&made, own, x > y, (x | y).count_ones()), is)
     }
 
-    /// The first copy of a term that reads the variables `mask`: its first part, a copy of
-    /// `first`, reads those of `x`, and its second, a copy of `second`, those of `y`, below a
-    /// binder that it reads if `bound` is 1.
-    #[inline(always)]
-    fn look(&self, id: u32, mask: u32, kind: u64, first: u32, second: u32, x: u32, y: u32, bound: u64) -> u32 {
-        if !self.on {
+    /// The same of a projection from `e`, which reads all variables that `e` does.
+    #[inline(never)]
+    pub fn first_copy_of_proj(&self, id: u32, node: &Node, e: Node) -> u32 {
+        let next = after(e.copy, ANY_VARIABLE);
+        // Its mask is 0 if it reads nothing, or nobody knows what.
+        if node.mask == 0 || next == id || !self.places.there {
             return id;
         }
-        // Strip any gap below the first variable. Each successive group
-        // starts after the variables present in the union of earlier groups.
-        let below = mask.trailing_zeros();
-        let set = mask >> below;
-        let (x, y) = (x >> below, y >> below);
-        let parts = if set < 256 {
-            self.pair(x, y)
-        } else if set < 65536 {
-            self.pair(x & 255, y & 255) | self.pair(x >> 8, y >> 8) << (set & 255).count_ones()
-        } else {
-            if set.count_ones() > VARIABLES {
-                return id;
+        let is = |r: u32| {
+            if self.kind(r) != PROJ {
+                return false;
             }
-            self.pair(x & 255, y & 255)
-                | self.pair((x >> 8) & 255, (y >> 8) & 255) << (set & 255).count_ones()
-                | self.pair((x >> 16) & 255, (y >> 16) & 255) << (set & 65535).count_ones()
-                | self.pair(x >> 24, y >> 24) << (set & 0xff_ffff).count_ones()
+            let (a, b, c) = self.parts(r);
+            a == node.a && b == node.b && self.see(c).copy == e.copy
         };
-        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | parts | bound)
+        if is(next) {
+            return next;
+        }
+        let made = Made { kind: PROJ, a: 0, b: 0, first: e.copy, second: node.a, x: 0, y: 0 };
+        self.places.find(id, next, mix(&made, false, false, node.b), is)
     }
 
-    /// The same for variables that a mask has no room for. `set` has those of both parts.
+    /// The kind of a row, or that of a variable for one that isn't there, or not yet.
     #[inline(always)]
-    fn look_deep(&self, id: u32, set: Set, kind: u64, first: u32, second: u32, x: Set, y: Set, bound: u64) -> u32 {
-        if !self.on || set.is_empty() || set.count() > VARIABLES {
-            return id;
-        }
-        let parts = self.pairs(set, x, y);
-        self.find(id, (first as u64) << 36 | kind << 34, (second as u64) << 36 | parts | bound)
+    fn kind(&self, r: u32) -> u32 {
+        if (r as usize) < self.count() { self.see(r).head & 15 } else { Kind::BVar as u32 }
     }
 
-    /// Which of the variables of `set`, by their places among them, `x` and `y` have.
+    /// The same, and that of a variable for a row of which nobody knows what it reads: no term is a copy of such a one.
+    fn known(&self, r: u32) -> u32 {
+        if (r as usize) < self.count() && self.sets.of(&self.see(r)).is_some() { self.kind(r) } else { Kind::BVar as u32 }
+    }
+
+    /// Whether the row `r` is there, and a copy of one so made. That one's parts have exact masks, and
+    /// read something from outside.
     #[inline(always)]
-    fn pairs(&self, set: Set, x: Set, y: Set) -> u64 {
-        let below = set.first();
-        let [mut left, more] = set.down(below).words();
-        if more != 0 {
-            return pairs_far(set, x, y);
+    fn is(&self, r: u32, made: &Made) -> bool {
+        if self.kind(r) != made.kind {
+            return false;
         }
-        let ([mut x, _], [mut y, _]) = (x.down(below).words(), y.down(below).words());
-        let mut parts = 0;
-        let mut n = 0;
-        loop {
-            // Eight at a time, and none before the first that is left.
-            parts |= self.pair((x & 255) as u32, (y & 255) as u32) << n;
-            n += (left & 255).count_ones();
-            left >>= 8;
-            if left == 0 {
-                return parts;
+        let (a, b, _) = self.parts(r);
+        // A part that both have reads the same in both, and needn't be looked at.
+        let (mut x, mut y) = (made.x, made.y);
+        let mut heads = 0;
+        if a != made.a {
+            let part = self.see(a);
+            if part.copy != made.first {
+                return false;
             }
-            let below = left.trailing_zeros();
-            left >>= below;
-            x = x >> 8 >> below;
-            y = y >> 8 >> below;
+            x = part.mask;
+            heads = part.head;
+        }
+        if b != made.b {
+            let part = self.see(b);
+            if part.copy != made.second {
+                return false;
+            }
+            y = part.mask;
+            heads |= part.head;
+        }
+        if heads & INEXACT != 0 {
+            // So it is for every row whose own mask isn't exact.
+            return self.is_deep(r, made, Set::of(made.x), Set::of(made.y));
+        }
+        if made.kind == APP {
+            alike(made.x, made.y, x, y)
+        } else {
+            // Bodies that are copies read as many variables. So where only one reads its own, the others can't lie alike.
+            alike(made.x, made.y >> 1, x, y >> 1)
         }
     }
 
-    /// The term that has the place of these words, with the id in the first of them. `second`
-    /// isn't 0, and there is a table.
-    #[inline(always)]
-    fn find(&self, id: u32, first: u64, second: u64) -> u32 {
-        // A file has a term soon after the newest of its parts, and in a row terms whose newest
-        // parts are in a row. So the term is looked for first near where that part's id says,
-        // in one of four places that no other part near it has, and the threads go through the
-        // table as they go through the file. A part that is a variable is none: its copy is all
-        // ones, and one more is 0.
-        let one = first.wrapping_add(1 << PART);
-        let other = second.wrapping_add(1 << PART);
-        let newest = if one < other { other } else { one };
-        if first >> 34 & 3 == APP {
-            // What the row after the newest part would have in its word: the other part's copy,
-            // which variables each part reads, and in the bit that a binder has for `bound`,
-            // whether the newest is the function. The kind of an application is 0, so `first` has
-            // nothing in the bits of `second` that go there. This is never 0: some variable is read.
-            let rest = if one < other { first | second & ((1 << PART) - 1) } else { second | 1 };
-            // An application right after its newest part can have no copy before it. Any other that
-            // is a copy of such a one finds it here, or if another thread hasn't come to that row
-            // yet, looks in the table as if there were none.
-            //
-            // The copy of a part that a thread has read is a row of the file, or `ANY_VARIABLE`. So
-            // one more is a row, or the word after the last, or 0 for two variables. Nobody writes
-            // those two: no row has the id of the second, and none that reads variables that of the
-            // first.
-            let next = (newest >> PART) as usize;
-            let there = self.after(next);
-            if next == id as usize {
-                there.store(rest, Ordering::Relaxed);
-                return id;
-            }
-            if there.load(Ordering::Relaxed) == rest {
-                return next as u32;
-            }
+    /// The same where a part of either reads a variable past the mask. Those of the one that is looked for read `x` and `y`.
+    #[inline(never)]
+    fn is_deep(&self, r: u32, made: &Made, x: Set, y: Set) -> bool {
+        if self.known(r) != made.kind {
+            return false;
         }
-        let near = ((newest >> (PART - 3)) ^ ((one ^ other) >> (PART - 1) & 6)) as usize;
-        // The first place says all for two of three, and the callers keep what they have in
-        // registers over one look.
-        // SAFETY: the table has this place, and `TRIES` more after it.
-        let slot = unsafe { self.at.add(near & self.places) };
-        let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
-        if there == 0 {
-            if take(slot, id, first, second) {
-                return id;
-            }
-            there = published(slot);
+        let (a, b, _) = self.parts(r);
+        let (a, b) = (self.see(a), self.see(b));
+        if a.copy != made.first || b.copy != made.second {
+            return false;
         }
-        if there == second {
-            let there = id_at(slot, first);
-            if there != 0 {
-                return there;
-            }
+        let (Some(p), Some(q)) = (self.sets.of(&a), self.sets.of(&b)) else { return false };
+        if made.kind == APP {
+            alike_with_gaps(wide(x), wide(y), wide(p), wide(q))
+        } else {
+            alike_with_gaps(wide(x), wide(y.outside()), wide(p), wide(q.outside()))
         }
-        search(self.at, self.places, id, first, second, slot)
-    }
-
-    /// Both arguments are bytes, so the index is below the 65,536 entries
-    /// of the table. Only called when the table is enabled.
-    #[inline(always)]
-    fn pair(&self, x: u32, y: u32) -> u64 {
-        unsafe { *self.packed.add((x as usize) << 8 | y as usize) as u64 }
     }
 }
 
-/// Takes a place that was free for a term, if no other thread has by now.
+/// The row after the newer of two parts, which are copies of these. A variable is older than all, and
+/// after two of them comes row 0, which is no term made of others.
 #[inline(always)]
-fn take(slot: *mut u64, id: u32, first: u64, second: u64) -> bool {
-    // Only atomic accesses are allowed until the last join.
-    let place = unsafe { &*(slot as *const AtomicU64) };
-    if place.compare_exchange(0, first | id as u64, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    unsafe { &*(slot.add(1) as *const AtomicU64) }.store(second, Ordering::Release);
-    true
+fn after(first: u32, second: u32) -> u32 {
+    let (first, second) = ((first + 1) & ANY_VARIABLE, (second + 1) & ANY_VARIABLE);
+    if first < second { second } else { first }
 }
 
-/// The id in a place whose second word is a term's, if its first is too, or 0.
+/// A number that is the same for all copies of a term: from its kind and the first copies of its parts,
+/// whether a binder's body reads its own variable, whether the first part has the outermost variable that
+/// only one of them reads, and how many they read together.
 #[inline(always)]
-fn id_at(slot: *mut u64, first: u64) -> u32 {
-    // Whoever published the second word had written the first. It is the same but for the id, which
-    // `first` has as 0.
-    let taken = unsafe { &*(slot as *const AtomicU64) }.load(Ordering::Relaxed);
-    if (taken ^ first) >> 28 == 0 { (taken & ID) as u32 } else { 0 }
+fn mix(made: &Made, own: bool, further: bool, count: u32) -> u64 {
+    let more = made.kind & 7 | (own as u32) << 3 | (further as u32) << 4 | count << 5;
+    let h = ((made.first as u64) << 32 | made.second as u64) ^ (more as u64) << 26;
+    let h = (h ^ h >> 30).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93)
 }
 
-/// `find` after the place `slot`, which another term has.
+fn wide(set: Set) -> u128 {
+    let [low, high] = set.words();
+    (high as u128) << 64 | low as u128
+}
+
+/// Whether the variables of `x` and `y` lie among each other as those of `p` and `q`.
+#[inline(always)]
+fn alike(x: u32, y: u32, p: u32, q: u32) -> bool {
+    let (u, v) = (x | y, p | q);
+    // Mostly all have been moved by one distance.
+    let (s, t) = (u.trailing_zeros() & 31, v.trailing_zeros() & 31);
+    if x >> s == p >> t && y >> s == q >> t {
+        return true;
+    }
+    u.count_ones() == v.count_ones() && alike_with_gaps(x as u128, y as u128, p as u128, q as u128)
+}
+
 #[inline(never)]
-fn search(at: *mut u64, places: usize, id: u32, first: u64, second: u64, slot: *mut u64) -> u32 {
-    let mut slot = slot;
-    let mut tries = TRIES;
+fn alike_with_gaps(x: u128, y: u128, p: u128, q: u128) -> bool {
+    let (mut x, mut y, mut p, mut q) = (x, y, p, q);
     loop {
-        // There are `TRIES` places more after those that a hash can say, so even the last step
-        // stays within the table.
-        slot = unsafe { slot.add(2) };
-        tries -= 1;
-        if tries == TRIES - NEAR {
-            slot = unsafe { at.add(anywhere(first, second) & places) };
-        } else if tries == 0 {
-            return id;
+        let (u, v) = (x | y, p | q);
+        if u == 0 || v == 0 {
+            return u == v;
         }
-        // The second word first: hardly ever is it the same without the first.
-        let mut there = unsafe { &*(slot.add(1) as *const AtomicU64) }.load(Ordering::Acquire);
-        if there == 0 {
-            if take(slot, id, first, second) {
-                return id;
-            }
-            there = published(slot);
+        // From the next variable of both on,
+        let (s, t) = (u.trailing_zeros(), v.trailing_zeros());
+        x >>= s;
+        y >>= s;
+        p >>= t;
+        q >>= t;
+        let differ = (x ^ p) | (y ^ q);
+        if differ == 0 {
+            return true;
         }
-        if there == second {
-            let there = id_at(slot, first);
-            if there != 0 {
-                return there;
-            }
+        // over all that follow it without a gap in either. If those were 128, the difference would be among them.
+        let run = (!((x | y) & (p | q))).trailing_zeros();
+        if differ.trailing_zeros() < run {
+            return false;
         }
+        x >>= run;
+        y >>= run;
+        p >>= run;
+        q >>= run;
     }
-}
-
-/// Where to look for a term that has no place near its newest part: anywhere in the table.
-#[cold]
-#[inline(never)]
-fn anywhere(first: u64, second: u64) -> usize {
-    // The copy of the first part goes where masks have few bits, and next to that of the second.
-    let h = (first.rotate_left(PART) ^ second).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> 32) as usize
-}
-
-/// The second word of a place that another thread has just taken. The probe supplied both
-/// words in bounds. Only the winner of the first word publishes this one.
-#[cold]
-#[inline(never)]
-fn published(slot: *mut u64) -> u64 {
-    let word = unsafe { &*(slot.add(1) as *const AtomicU64) };
-    loop {
-        let there = word.load(Ordering::Acquire);
-        if there != 0 {
-            return there;
-        }
-        hint::spin_loop();
-    }
-}
-
-/// `Copies::pairs` where the last variable is more than a word from the first.
-#[cold]
-#[inline(never)]
-fn pairs_far(set: Set, x: Set, y: Set) -> u64 {
-    let mut set = set;
-    let mut parts = 0;
-    let mut k = set.count();
-    while k > 0 {
-        k -= 1;
-        let (i, rest) = set.split();
-        parts |= (x.has(i) as u64) << (18 + k) | (y.has(i) as u64) << (1 + k);
-        set = rest;
-    }
-    parts
-}
-
-/// What the first word of a place has for a function or a function type.
-#[inline(always)]
-fn binds(node: &Node) -> u64 {
-    (node.head as u64 & 15) - ABOVE
 }
 
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{ABOVE, APP, LAM, Ordering, PI, Table, pairs_far};
-    use orleans_term::Set;
-    use orleans_term::expr::{ANY_VARIABLE, Kind};
+    use super::{Table, after, alike, alike_with_gaps};
+    use crate::rows::Rows;
+    use orleans_term::{Deep, Sets};
+    use orleans_term::expr::{self, ANY_VARIABLE, Kind, Node};
 
-    /// Walk both operands a bit at a time, without using the table.
-    fn reference(x: u32, y: u32) -> u64 {
-        let mut k = 0;
-        let mut out = 0u64;
-        let mut i = 0;
-        while i < 32 {
-            if (x | y) >> i & 1 != 0 {
-                out |= ((x >> i & 1) as u64) << (18 + k);
-                out |= ((y >> i & 1) as u64) << (1 + k);
-                k += 1;
+    /// Who reads each of the variables that somebody reads, in their order.
+    fn readers(x: u128, y: u128) -> Vec<u8> {
+        let mut all = Vec::new();
+        for i in 0..128 {
+            let who = (x >> i & 1) as u8 | ((y >> i & 1) as u8) << 1;
+            if who != 0 {
+                all.push(who);
             }
-            i += 1;
         }
-        out
+        all
     }
 
     #[test]
-    fn kinds_are_told_apart() {
-        assert!(Kind::Lam as u64 - ABOVE == LAM && Kind::Pi as u64 - ABOVE == PI);
-    }
-
-    #[test]
-    fn both_masks_at_once() {
-        let mut table = Table::new(800);
-        let t = table.copies();
-        let mut i = 0u32;
-        while i < 65536 {
-            let (x, y) = (i >> 8, i & 255);
-            assert!(t.pair(x, y) == reference(x, y));
-            i += 1;
-        }
-        // Include the top bit, empty groups, overlaps and a full 17 positions.
-        let mut id = 10u32;
-        for (x, y) in [(1u32, 1u32 << 31), (0x8080_8080, 0x80ff_0000),
-                       (0x0001_5555, 0x0000_aaaa), (0x8000_00ff, 0x00ff_0000)] {
-            let expected = reference(x, y);
-            assert!(t.look(id, x | y, APP, 1, 2, x, y, 0) == id);
-            assert!(t.find(id + 1, 1u64 << 36, (2u64 << 36) | expected) == id);
-            id += 2;
-        }
-        assert!(t.look(20, 0x3ffff, APP, 1, 2, 0x3ffff, 0, 0) == 20);
-        assert!(t.look(21, 0x3ffff, APP, 1, 2, 0x3ffff, 0, 0) == 21);
-        // A bound variable is distinct from every loose variable.
-        assert!(t.look(30, 4, LAM, 1, 2, 4, 0, 0) == 30);
-        assert!(t.look(31, 4, LAM, 1, 2, 4, 0, 1) == 31);
-        assert!(t.look(32, 8, LAM, 1, 2, 8, 0, 1) == 31);
-        // Variables past the mask are told apart as those in it are.
-        let far = |x: u32| if x == 0 { Set::of(0) } else { Set::one(40 + x.trailing_zeros()) };
-        let deep = |id: u32, kind: u64, x: Set, y: Set, bound: u64| t.look_deep(id, x.with(y), kind, 5, 6, x, y, bound);
-        for (x, y) in [(4u32, 0u32), (0, 4), (4, 4), (4, 8), (8, 4)] {
-            for bound in 0..2 {
-                let near = t.look(id, x | y, PI, 5, 6, x, y, bound);
-                assert!(near == id && deep(id + 1, PI, far(x), far(y), bound) == id);
-                id += 2;
-            }
-        }
-        // None for a term that reads nothing outside, or more than there is room for.
-        assert!(deep(id, PI, far(0), far(0), 1) == id && deep(id + 1, PI, far(0), far(0), 1) == id + 1);
-        let mut many = Set::of(0);
-        for i in 30..48 {
-            assert!(i == 30 || deep(id + i, APP, many, many, 0) == id + i);
-            many = many.with(Set::one(i));
-        }
-        assert!(many.count() == 18);
-        assert!(deep(id + 60, APP, many, many, 0) == id + 60 && deep(id + 61, APP, many, many, 0) == id + 61);
-        // Eight at a time is as one by one, whatever is between them.
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for round in 0..3000 {
-            let (mut a, mut b) = (Set::of(0), Set::of(0));
-            for _ in 0..1 + round % 17 {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let i = ((x >> 20) % [9, 33, 64, 128][(x >> 50 & 3) as usize]) as u32;
-                if x >> 40 & 3 != 0 {
-                    a = a.with(Set::one(i));
-                }
-                if x >> 42 & 3 != 0 {
-                    b = b.with(Set::one(i));
+    fn variables_lie_alike_if_the_same_read_them_in_their_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % below
+        };
+        let mut found = [0usize; 2];
+        for round in 0..40000usize {
+            // Some variables, each with its readers, and with other gaps once more. Now and then the other has one
+            // that is read by others, or not at all.
+            let most = [6u64, 32, 128][round % 3];
+            let mut pairs = [(0u128, 0u128); 2];
+            let mut at = [0u64; 2];
+            for _ in 0..1 + next(8) {
+                let who = 1 + next(3);
+                for k in 0..2 {
+                    if next(3) == 0 {
+                        at[k] += next(most / 4 + 1);
+                    }
+                    if at[k] < most {
+                        let who = if next(24) == 0 { next(4) } else { who };
+                        pairs[k].0 |= ((who & 1) as u128) << at[k];
+                        pairs[k].1 |= ((who >> 1) as u128) << at[k];
+                    }
+                    at[k] += 1;
                 }
             }
-            let all = a.with(b);
-            assert!(all.is_empty() || t.pairs(all, a, b) == pairs_far(all, a, b));
+            let [(x, y), (p, q)] = pairs;
+            let expected = readers(x, y)[..] == readers(p, q)[..];
+            assert!(alike_with_gaps(x, y, p, q) == expected);
+            if most <= 32 {
+                assert!(alike(x as u32, y as u32, p as u32, q as u32) == expected);
+            }
+            found[expected as usize] += 1;
         }
-        // An application of the row before it is found by that row alone, with either part the
-        // newest, and by nothing that differs in a part, in what they read, or in their order.
-        let row = |id: u32, f: u32, x: u32, a: u32, b: u32| t.look(id, a | b, APP, f, x, a, b, 0);
-        assert!(row(501, 500, 7, 1, 2) == 501 && row(601, 500, 7, 4, 8) == 501);
-        assert!(row(602, 500, 7, 2, 1) == 602 && row(603, 500, 8, 1, 2) == 603 && row(604, 7, 500, 1, 2) == 604);
-        assert!(row(701, 7, 700, 1, 2) == 701 && row(605, 7, 700, 2, 4) == 701 && row(606, 700, 7, 1, 2) == 606);
-        assert!(row(607, 7, 700, 1, 2) == 701 && row(608, 700, 7, 2, 4) == 606);
-        let mut disabled = Table::new(ANY_VARIABLE as usize);
-        assert!(disabled.copies().look(40, 1, APP, 1, 2, 1, 0, 0) == 40);
-        assert!(disabled.copies().of_variable(40) == 40 && t.of_variable(40) == ANY_VARIABLE);
+        assert!(found[0] > 5000 && found[1] > 5000);
+        let all = !0u128;
+        assert!(alike_with_gaps(all, 0, all, 0) && !alike_with_gaps(all, 0, 0, all) && !alike_with_gaps(all, 0, all, 1));
+        assert!(alike(1 << 31, 1, 2, 1) && !alike(1 << 31, 1, 1, 2) && alike(!0, !0, !0, !0) && !alike(0, 0, 0, 1 << 31));
     }
 
     #[test]
-    fn the_first_word_and_the_one_after_the_last() {
-        let any = ANY_VARIABLE;
-        let mut table = Table::new(8);
-        let t = table.copies();
-        assert!(t.rows == 9);
-        let row = |id: u32, f: u32, x: u32, a: u32, b: u32| t.look(id, a | b, APP, f, x, a, b, 0);
-        // Two variables have no newest part, and the last row has no row after it: the table has
-        // these, and tells them apart.
-        assert!(row(1, any, any, 1, 2) == 1 && row(2, any, any, 2, 4) == 1);
-        assert!(row(3, any, any, 2, 1) == 3 && row(4, any, any, 1, 1) == 4 && row(5, any, any, 4, 4) == 4);
-        assert!(row(1, any, 7, 1, 2) == 1 && row(2, any, 7, 2, 4) == 1 && row(3, any, 7, 2, 1) == 3);
-        assert!(row(4, 7, any, 1, 2) == 4 && row(5, 7, any, 2, 4) == 4);
-        assert!(t.after(0).load(Ordering::Relaxed) == 0 && t.after(8).load(Ordering::Relaxed) == 0);
-        // One term as both parts, which read the same variables or not.
-        assert!(row(5, 4, 4, 1, 1) == 5 && row(6, 4, 4, 2, 2) == 5);
-        assert!(row(6, 4, 4, 1, 2) == 6 && row(7, 4, 4, 2, 4) == 6 && row(7, 4, 4, 2, 1) == 7);
-        assert!(t.after(5).load(Ordering::Relaxed) != 0);
+    fn the_newest_part_is_no_variable() {
+        assert!(after(7, 9) == 10 && after(9, 7) == 10 && after(ANY_VARIABLE, 3) == 4 && after(3, ANY_VARIABLE) == 4);
+        assert!(after(ANY_VARIABLE, ANY_VARIABLE) == 0 && after(0, ANY_VARIABLE) == 1);
+    }
+
+    /// A thread may put a term whose set has got no number between another's set and its look for a first copy.
+    #[test]
+    fn a_term_that_nobody_knows_is_no_first_copy() {
+        let deep = Deep::with_room(16);
+        let mut nodes: Vec<Node> = Vec::zeroed(6);
+        let mut table = Table::new(0);
+        for known in [true, false] {
+            let rows = Rows::new(nodes.as_mut_ptr(), 6, deep.sets(), table.places());
+            for (id, index) in [(0u32, 40), (1, 50), (2, 60)] {
+                rows.put(id as usize, deep.sets().variable(index), ANY_VARIABLE);
+            }
+            let app = |f: u32, x: u32| deep.sets().app(f, x, rows.see(f), rows.see(x));
+            rows.put(3, app(0, 0), 3);
+            let first = app(3, 1);
+            rows.put(4, if known { first } else { Node { mask: 0, ..first } }, 4);
+            let (node, f, x) = (app(3, 2), rows.see(3), rows.see(2));
+            let (Some(p), Some(q)) = (deep.sets().of(&f), deep.sets().of(&x)) else { panic!() };
+            assert!(rows.first_copy_deep(5, &node, f, x, p, q) == if known { 4 } else { 5 });
+        }
+    }
+
+    /// 2,048 constants, each applied to two variables, with a table for half of them.
+    #[test]
+    fn a_full_table_only_loses_copies() {
+        const CONSTANTS: usize = 2048;
+        let mut nodes: Vec<Node> = Vec::zeroed(3 + 3 * CONSTANTS);
+        let mut table = Table::new(0);
+        let count = nodes.len();
+        let rows = Rows::new(nodes.as_mut_ptr(), count, Sets::none(), table.places());
+        let closed = |kind: Kind| Node { head: expr::head(kind, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+        rows.put(0, closed(Kind::Sort), 0);
+        for i in 0..2u32 {
+            rows.put(1 + i as usize, Sets::none().variable(i), ANY_VARIABLE);
+        }
+        for k in 3..3 + CONSTANTS {
+            rows.put(k, closed(Kind::Const), k as u32);
+        }
+        let mut left = Vec::new();
+        let mut run: Vec<[u32; 2]> = Vec::new();
+        for i in 0..2 {
+            for k in 0..CONSTANTS {
+                run.push([3 + k as u32, 1 + i]);
+            }
+        }
+        assert!(rows.put_apps(3 + CONSTANTS, &run, &mut left) && left.len() == 0);
+        let mut found = 0;
+        for k in 0..CONSTANTS {
+            let (one, other) = (3 + CONSTANTS + k, 3 + 2 * CONSTANTS + k);
+            // The last constant comes right before the first application. No other's comes right after it.
+            assert!(rows.see(one as u32).copy as usize == one);
+            let copy = rows.see(other as u32).copy as usize;
+            assert!(copy == one || copy == other);
+            found += (copy == one) as usize;
+        }
+        // Each place has been taken but for a few, or by a second copy of one that found none.
+        assert!(found > 500 && found <= 1024, "{}", found);
+        // Nothing beyond the last row is looked at, and without a table no term is a copy.
+        let (f, x) = (rows.see(3), rows.see(1));
+        let node = expr::app(3, 1, f, x);
+        assert!(rows.first_copy(4, &node, Node { copy: count as u32 - 1, ..f }, x) == 4);
+        let mut none = Table::new(ANY_VARIABLE as usize);
+        assert!(!none.places().are_there());
+        let rows = Rows::new(nodes.as_mut_ptr(), count, Sets::none(), none.places());
+        assert!(rows.first_copy(count as u32 - 1, &node, f, x) as usize == count - 1);
     }
 }

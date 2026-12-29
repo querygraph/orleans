@@ -1,0 +1,312 @@
+//! A store's rows while the threads fill them in.
+
+use crate::copies::Places;
+use orleans_term::expr::{self, Kind, Node};
+use orleans_term::Sets;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The rows, as each thread has them. Each is written once, by the thread that has its chunk, and
+/// its head after the rest of it. Till then its head is 0, as all of them start. Whoever looks at a
+/// row looks at its head first, and an atomic write releases what was written before it to whoever
+/// reads it: another head than 0 is that of a whole row, and all that it is made of are there too.
+#[derive(Clone, Copy, Drop)]
+pub struct Rows {
+    at: *mut Node,
+    count: usize,
+    pub sets: Sets,
+    pub places: Places,
+}
+
+// SAFETY: as above, and the rows outlive the threads.
+unsafe impl Send for Rows {}
+
+unsafe impl Sync for Rows {}
+
+/// A row that waits for one below it. Its own words are in the store, and its head is still 0.
+#[derive(Clone, Copy, Drop)]
+pub struct Left {
+    pub id: u32,
+    /// Its kind, and the bits of its head that are its own.
+    pub own: u32,
+}
+
+// Every `id` here is below the count of the rows.
+impl Rows {
+    /// `count` rows from `at` on, whose heads are 0.
+    pub fn new(at: *mut Node, count: usize, sets: Sets, places: Places) -> Rows {
+        Rows { at, count, sets, places }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    #[inline(always)]
+    fn head(&self, id: usize) -> &AtomicU32 {
+        unsafe { &*(&raw const (*self.at.add(id)).head as *const AtomicU32) }
+    }
+
+    /// Makes the page of a row's head, by a write that changes nothing.
+    #[inline(always)]
+    pub fn own(&self, id: usize) {
+        let _ = self.head(id).compare_exchange(0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// What a row made of this one needs of it, or `Node::NONE` if it isn't filled in yet: its
+    /// head, its spine's summary, its mask and what it is a copy of.
+    #[inline(always)]
+    pub fn see(&self, id: u32) -> Node {
+        let head = self.head(id as usize).load(Ordering::Acquire);
+        if head == 0 {
+            return Node::NONE;
+        }
+        // The acquire above publishes the others.
+        unsafe {
+            let row = self.at.add(id as usize);
+            Node { head, a: 0, b: 0, c: (*row).c, mask: (*row).mask, copy: (*row).copy }
+        }
+    }
+
+    /// The parts of a row that is there: its `a`, `b` and `c`.
+    #[inline(always)]
+    pub fn parts(&self, id: u32) -> (u32, u32, u32) {
+        unsafe {
+            let row = self.at.add(id as usize);
+            ((*row).a, (*row).b, (*row).c)
+        }
+    }
+
+    /// Fills in a row that waited, if all below it are there by now.
+    fn try_put(&self, left: Left) -> bool {
+        let id = left.id as usize;
+        // Nobody else looks at the words of such a row.
+        let (a, b, c) = self.parts(left.id);
+        let kind = left.own & 15;
+        if kind == Kind::App as u32 {
+            let f = self.see(a);
+            let x = self.see(b);
+            if f.is_none() || x.is_none() {
+                return false;
+            }
+            self.put_app(id, a, b, f, x);
+        } else if kind == Kind::Lam as u32 || kind == Kind::Pi as u32 {
+            return self.put_binder(id, left.own, c, a, b);
+        } else if kind == Kind::Let as u32 {
+            let t = self.see(a);
+            let v = self.see(b);
+            let e = self.see(c);
+            if t.is_none() || v.is_none() || e.is_none() {
+                return false;
+            }
+            self.put(id, self.sets.let_in(left.own & expr::NONDEP != 0, a, b, c, t, v, e), left.id);
+        } else {
+            let of = if kind == Kind::Proj as u32 { c } else { a };
+            let e = self.see(of);
+            if e.is_none() {
+                return false;
+            }
+            if kind == Kind::Proj as u32 {
+                self.put_proj(id, a, b, c, e);
+            } else {
+                self.put(id, self.sets.mdata(a, e), left.id);
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub fn put(&self, id: usize, node: Node, copy: u32) {
+        self.keep(id, node.a, node.b, node.c);
+        unsafe {
+            let row = self.at.add(id);
+            (*row).mask = node.mask;
+            (*row).copy = copy;
+        }
+        self.head(id).store(node.head, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn put_app(&self, id: usize, function: u32, argument: u32, f: Node, x: Node) {
+        let node = expr::app(function, argument, f, x);
+        if !node.mask_is_exact() {
+            return self.put_deep_app(id, function, argument);
+        }
+        // The row belongs to this thread until it releases the head. Its other words are stored
+        // before the copy is looked for, so that fewer values have to be kept meanwhile.
+        self.keep(id, function, argument, node.c);
+        let copy = self.first_copy(id as u32, &node, f, x);
+        unsafe {
+            let row = self.at.add(id);
+            (*row).mask = node.mask;
+            (*row).copy = copy;
+        }
+        self.head(id).store(node.head, Ordering::Release);
+    }
+
+    /// `put_app` where a part reads a variable past the mask. Both rows are there: they are looked
+    /// at once more, for `ready` has them in registers.
+    #[cold]
+    #[inline(never)]
+    fn put_deep_app(self, id: usize, function: u32, argument: u32) {
+        let f = self.see(function);
+        let x = self.see(argument);
+        let mut node = expr::app(function, argument, f, x);
+        let mut copy = id as u32;
+        node.mask = 0;
+        if let (Some(f_reads), Some(x_reads)) = (self.sets.of(&f), self.sets.of(&x)) {
+            // One of the parts reads a variable past the mask, and so does this term.
+            let set = f_reads.with(x_reads);
+            node.mask = self.sets.number(set, &f, f_reads, &x, x_reads);
+            copy = self.first_copy_deep(copy, &node, f, x, f_reads, x_reads);
+        }
+        self.put(id, node, copy);
+    }
+
+    /// Fills in the rows of a run of applications, from `next` on. A row over one that isn't filled
+    /// in yet goes to `left`. Gives `false` for an operand that isn't before its row.
+    #[inline(never)]
+    pub fn put_apps(self, next: usize, run: &[[u32; 2]], left: &mut Vec<Left>) -> bool {
+        let mut id = next;
+        let mut run = run;
+        loop {
+            // Without a table all rows wait for the sweep.
+            let count = if self.places.are_there() { self.ready(id, run) } else { 0 };
+            if count == run.len() {
+                return true;
+            }
+            id += count;
+            let [a, b] = run[count];
+            if a as usize >= id || b as usize >= id {
+                return false;
+            }
+            self.keep(id, a, b, 0);
+            left.push(Left { id: id as u32, own: Kind::App as u32 });
+            id += 1;
+            run = &run[count + 1..];
+        }
+    }
+
+    /// Fills in the rows of a run as long as both operands are there: how many it filled in. The
+    /// table of copies is there.
+    #[inline(never)]
+    fn ready(self, next: usize, run: &[[u32; 2]]) -> usize {
+        // These addresses stay in registers throughout the run: nothing is allocated here, and
+        // the list of those that wait isn't needed.
+        let rows = Rows { places: self.places.known_there(), ..self };
+        let mut pair = run.as_ptr();
+        let end = unsafe { pair.add(run.len()) };
+        let mut id = next;
+        while pair != end {
+            // Before the run's end.
+            let [a, b] = unsafe { *pair };
+            if a as usize >= id || b as usize >= id {
+                break;
+            }
+            let f = rows.see(a);
+            if f.is_none() {
+                break;
+            }
+            let x = rows.see(b);
+            if x.is_none() {
+                break;
+            }
+            rows.put_app(id, a, b, f, x);
+            id += 1;
+            pair = unsafe { pair.add(1) };
+        }
+        id - next
+    }
+
+    /// Fills in the row of a function or a function type, if both parts are there. `own` is what
+    /// its head has of its own.
+    #[inline(never)]
+    pub fn put_binder(&self, id: usize, own: u32, name: u32, ty: u32, body: u32) -> bool {
+        let t = self.see(ty);
+        let b = self.see(body);
+        if t.is_none() || b.is_none() {
+            return false;
+        }
+        let node = expr::binder(own, name, ty, body, t, b);
+        if !node.mask_is_exact() {
+            self.put_deep_binder(id, own, name, ty, body);
+            return true;
+        }
+        self.put(id, node, self.first_copy(id as u32, &node, t, b));
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_deep_binder(self, id: usize, own: u32, name: u32, ty: u32, body: u32) {
+        let t = self.see(ty);
+        let b = self.see(body);
+        let node = self.sets.binder(own, name, ty, body, t, b);
+        let mut copy = id as u32;
+        if let (Some(t_reads), Some(b_reads)) = (self.sets.of(&t), self.sets.of(&b)) {
+            copy = self.first_copy_deep(copy, &node, t, b, t_reads, b_reads);
+        }
+        self.put(id, node, copy);
+    }
+
+    pub fn put_proj(&self, id: usize, structure: u32, index: u32, of: u32, e: Node) {
+        let node = self.sets.proj(structure, index, of, e);
+        self.put(id, node, self.first_copy_of_proj(id as u32, &node, e));
+    }
+
+    /// Writes the words of a row that isn't there yet, which nobody else looks at.
+    #[inline(always)]
+    pub fn keep(&self, id: usize, a: u32, b: u32, c: u32) {
+        unsafe {
+            let row = self.at.add(id);
+            (*row).a = a;
+            (*row).b = b;
+            (*row).c = c;
+        }
+    }
+}
+
+/// Fills in those of the waiting rows that can be, in order, and keeps the others.
+pub fn sweep(rows: Rows, left: &mut Vec<Left>) {
+    let mut kept = 0;
+    let mut k = 0;
+    while k < left.len() {
+        let row = left[k];
+        k += 1;
+        if !rows.try_put(row) {
+            left[kept] = row;
+            kept += 1;
+        }
+    }
+    left.truncate(kept);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert;
+    use super::Rows;
+    use crate::copies::Table;
+    use orleans_term::expr::{self, Kind, Node};
+    use orleans_term::Sets;
+
+    #[test]
+    fn deferred_applications_resume_at_the_right_row() {
+        let mut nodes: Vec<Node> = Vec::zeroed(9);
+        let mut table = Table::new(nodes.len());
+        let rows = Rows::new(nodes.as_mut_ptr(), nodes.len(), Sets::none(), table.places());
+        let mut left = Vec::new();
+        let atom = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+        rows.put(0, atom, 0);
+        // Rows 2, 4 and 6 wait for 1 or its dependents. The others can proceed.
+        assert!(rows.put_apps(2, &[[0, 1], [0, 0], [2, 0], [3, 3], [4, 1]], &mut left));
+        assert!(rows.places.are_there());
+        assert!(left.len() == 3 && left[0].id == 2 && left[1].id == 4 && left[2].id == 6);
+        assert!(rows.see(2).is_none() && !rows.see(3).is_none());
+        assert!(rows.see(4).is_none() && !rows.see(5).is_none());
+        assert!(!rows.try_put(left[0]));
+        rows.put(1, atom, 1);
+        assert!(rows.try_put(left[0]) && rows.try_put(left[1]) && rows.try_put(left[2]));
+        assert!(!rows.put_apps(7, &[[6, 0], [8, 0]], &mut left));
+        assert!(!rows.see(7).is_none() && rows.see(8).is_none());
+        assert!(!rows.put_apps(8, &[[0, 9]], &mut left));
+    }
+}

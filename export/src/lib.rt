@@ -6,13 +6,14 @@
 //! `read` resolves records in the file's order, where the store checks every id. Only `record`
 //! and `usual`, which reads the lines that nearly all of a file is, know the format's keys, and
 //! only `read` knows which versions of it are accepted. `ahead` does the same work for a file of
-//! some size on many threads, and leaves every refusal to `read`. `copies` finds the terms that
-//! are one but for the depth at which they stand.
+//! some size on many threads, and leaves every refusal to `read`. Those fill in the store's `rows`,
+//! and find the terms that are `copies`: one but for the depth at which they stand.
 
 mod ahead;
 mod copies;
 pub mod read;
 pub mod record;
+mod rows;
 pub mod scan;
 mod usual;
 
@@ -894,11 +895,10 @@ mod tests {
         assert!(fs::remove_file(path).is_ok());
     }
 
-    /// Whether the threads look for copies of a term that reads the variables `set`.
-    fn has_copies(node: &Node, set: Set) -> bool {
+    /// Whether the threads look for copies of a term that reads variables.
+    fn has_copies(node: &Node) -> bool {
         match node.kind() {
-            Kind::BVar | Kind::Proj => true,
-            Kind::App | Kind::Lam | Kind::Pi => set.count() <= 17,
+            Kind::BVar | Kind::App | Kind::Lam | Kind::Pi | Kind::Proj => true,
             _ => false,
         }
     }
@@ -926,7 +926,7 @@ mod tests {
             return;
         }
         let Some(set) = s.deep.sets().of(&node) else { panic!() };
-        if !has_copies(&node, set) {
+        if !has_copies(&node) {
             // The term itself, and its variables.
             out.extend_from_slice(format!("#{}[", e).as_bytes());
             let mut i = 0;
@@ -978,7 +978,7 @@ mod tests {
         };
         let mut all: Vec<u8> = Vec::new();
         all.extend_from_slice(META_3_2);
-        all.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n");
+        all.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"y\"}}\n{\"ie\":0,\"sort\":0}\n");
         let mut i = 1u32;
         if full {
             for variable in 0..128 {
@@ -998,6 +998,19 @@ mod tests {
         }
         let end = i - 1 + rows;
         while i < end {
+            // The same function at many variables, over others each time.
+            if next(60) == 0 {
+                let (first, many, lowest) = (i, 16 + next(5), next(60));
+                for k in 0..many {
+                    all.extend_from_slice(format!("{{\"bvar\":{},\"ie\":{}}}\n", lowest + k, i).as_bytes());
+                    i += 1;
+                }
+                for k in 1..many {
+                    let f = if k == 1 { first } else { i - 1 };
+                    all.extend_from_slice(format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", first + k, f, i).as_bytes());
+                    i += 1;
+                }
+            }
             // Terms near by most of the time, so that they nest.
             let mut near = || {
                 let back = if next(3) == 0 { i } else if i < 12 { i } else { 12 };
@@ -1011,7 +1024,7 @@ mod tests {
                 }
                 2 | 3 => format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", i, a, b),
                 4 | 5 => format!("{{\"forallE\":{{\"binderInfo\":\"implicit\",\"body\":{},\"name\":0,\"type\":{}}},\"ie\":{}}}\n", a, b, i),
-                6 => format!("{{\"ie\":{},\"proj\":{{\"idx\":{},\"struct\":{},\"typeName\":1}}}}\n", i, next(2), a),
+                6 => format!("{{\"ie\":{},\"proj\":{{\"idx\":{},\"struct\":{},\"typeName\":{}}}}}\n", i, next(2), a, 1 + next(2)),
                 7 if next(3) == 0 => format!("{{\"ie\":{},\"mdata\":{{\"data\":{{}},\"expr\":{}}}}}\n", i, a),
                 8 if next(3) == 0 => format!("{{\"ie\":{},\"letE\":{{\"body\":{},\"name\":1,\"nondep\":false,\"type\":{},\"value\":{}}}}}\n", i, a, b, c),
                 _ => format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", a, b, i),
@@ -1022,15 +1035,19 @@ mod tests {
         all
     }
 
-    /// Two terms have one first copy just when they are the same but for the numbers of their
-    /// loose variables, and those come in the same order. The last files have more sets of variables than numbers, and a term
-    /// whose set has none is a copy of none.
+    /// Two terms have one first copy only if they are the same but for the numbers of their
+    /// loose variables, and those come in the same order. One thread finds nearly all of them in a small
+    /// file, whose table is small too. Of several, two may come to two copies at once. The last files have more
+    /// sets of variables than numbers, and a term whose set has none is a copy of none.
     #[test]
     fn copies_are_the_same_but_for_numbers() {
         let path = "orleans-copies.ndjson";
         let mut found = 0;
-        // Of those, pairs of a term that reads past the mask and one that doesn't.
+        // Of those, pairs of a term that reads past the mask and one that doesn't, and of terms with many variables.
         let mut mixed = 0;
+        let mut large = 0;
+        let mut missed = 0;
+        let mut alone = 0;
         let mut unknown = 0;
         let mut seed = 1u64;
         while seed <= 28 {
@@ -1048,7 +1065,7 @@ mod tests {
                     let mut text: Vec<u8> = Vec::new();
                     match s.deep.sets().of(&node) {
                         _ if node.kind() == Kind::BVar => assert!(node.copy == orleans_term::expr::ANY_VARIABLE),
-                        Some(set) if !set.is_empty() && has_copies(&node, set) => {
+                        Some(set) if !set.is_empty() && has_copies(&node) => {
                             assert!(s.deep.sets().of(&s.nodes[node.copy as usize]).is_some());
                             shape(&s, k as u32, 0, set, &mut text)
                         }
@@ -1067,8 +1084,10 @@ mod tests {
                         if shapes[k].len() > 0 && shapes[j].len() > 0 {
                             let one = s.nodes[first + k].copy == s.nodes[first + j].copy;
                             let same = shapes[k] == shapes[j];
-                            // In the large files two threads may come to two copies at once.
-                            assert!(one == same || full && same);
+                            assert!(!one || same);
+                            missed += (same && !one) as usize;
+                            alone += (same && !one && threads == 1) as usize;
+                            large += (one && s.deep.sets().of(&s.nodes[first + k]).is_some_and(|set| set.count() > 17)) as usize;
                             found += one as usize;
                             mixed += (one && s.nodes[first + k].mask_is_exact() != s.nodes[first + j].mask_is_exact()) as usize;
                         }
@@ -1079,7 +1098,8 @@ mod tests {
             }
             seed += 1;
         }
-        assert!(found > 1000 && mixed > 20 && unknown > 400, "{} {} {}", found, mixed, unknown);
+        assert!(found > 1000 && mixed > 20 && large > 0 && unknown > 400, "{} {} {} {}", found, mixed, large, unknown);
+        assert!(missed < found / 10 && alone < found / 200, "{} {} {}", found, missed, alone);
         assert!(fs::remove_file(path).is_ok());
     }
 

@@ -1303,3 +1303,48 @@ K0's later steps for the block rest on the types being right and on nothing that
   accepts 129 of them. This form refuses all, as Lean does, and accepts the 100 right files beside them.
 - The review read the change line by line, by the claims above, and a second reader attacked it again before it went to the Arena. Neither has found a way to a false statement. Astra has not seen it yet: the user decided on 28 December that it needn't wait for that.
 - *Not done:* a time of its own. Together with the new way of reading (18.5) and the order of 17.9 Mathlib takes 9.06 s where it took 10.05. Nothing is proved.
+
+## 22. A term's first copy is found by its row (2026-12-28): a trial, for review
+
+On the branch `copies-by-rows-2`. Nothing of it is on `main`.
+
+### 22.1 Why
+
+`Node::copy` names the first of the terms that are one but for the numbers of their loose variables, and K2 keeps an evaluation under that name (17.3). Until now the reader found it by a table whose places hold all that makes a term a copy, 16 bytes each, 2^26 of them for Mathlib, and by
+one word of 8 bytes for each row. That takes 2.0 of the 4.9 GB that reading Mathlib needs, and a third of the reader's time, nearly all of it waiting for memory. In the Arena the memory costs time once more, for Linux has to find it on a machine that is full.
+PluPlu does without: it keeps, in the rows themselves, links from a row to the first that is made of it, and compares the rows. The idea here is from that; the code isn't.
+
+### 22.2 What it does
+
+`export/src/rows.rt` has the store's rows while the threads fill them in, and `export/src/copies.rt` finds the first copy of each. For a row `id` that is made of two parts, whose first copies are known, let `next` be the row after the newer of those two first copies.
+
+1. If `next` is `id`, the row is a first copy. Nothing is looked at.
+2. Otherwise the row `next` is compared with this one (`Rows::is`).
+3. If that isn't a copy, the row is looked for in a table of 4 bytes for a place: the id of a row, and 4 bits of a hash. There is one place for four rows, in lines of 16. A row is looked for in three lines, the first of which it shares with the rows whose newest parts are near its own. Each row there with the same
+   4 bits is compared as in 2. If none is a copy, the row takes the first free place on its way, and is a first copy in any case.
+
+Two rows are compared by what they are made of. Both have to be of one kind, their first parts copies of one term, and so their second parts. And what the parts read has to lie among each other alike: for the variables that either part reads, from the innermost on, the sequence of who reads it, the first part, the second or both,
+has to be the same in both rows (`alike`). The variable that a binder binds isn't among them. Nobody asks whether both bodies read it: bodies that are copies read as many variables, so if one read its own and the other didn't, the rest couldn't lie alike. For a projection the structure's name, the index and the first copy of what it is taken from have to be the same.
+
+A term with a variable past the mask is compared in the same way by its set (`term/src/deep.rt`). One of which nobody knows what it reads is a copy of none, and none is a copy of it.
+
+### 22.3 What is claimed
+
+28. **If two rows have the same `copy`, they are one term but for the numbers of their loose variables, which come in the same order in both, and for the names and kinds of their binders, which mean nothing to K2.** By induction over what a row is made of. It is so of two variables. A row that is no copy has its own id there, which is the first claim for that row alone.
+    Let a row `t` have the id of `r` there, found by a comparison. Both are made of two parts, `f` and `x`, `g` and `y`. By the claim for the parts there is one way to renumber the variables of `f` that keeps their order and gives `g`, and one for `x` and `y`. As the sequences of readers are the same, the way to renumber all variables
+    of `t` in their order, so that they become those of `r`, takes those that `f` reads to those that `g` reads, and those of `x` to those of `y`. Both orders are kept, and there is only one such way between two finite sets. So on `f` it is the way that gives `g`, on `x` the way that gives `y`, and on `t` it gives `r`.
+    Under a binder it takes the bound variable to the bound variable, which is the innermost of both or of neither.
+29. **The row that `copy` names has its own id there.** One from the table was put there because it is a first copy. The row `next` in step 2 is made of copies of the same two terms as `t`, so when it was filled in, its own `next` was itself.
+30. **What a thread compares is there.** A row's head is written last, with release, and read first, with acquire; a row whose head is still 0 is a copy of none for now. A row's parts were there before it.
+31. **Whatever is missed costs time and no more.** The table can be full, two threads can come to two copies at once, and the first copy may have a higher number than the row. K2 uses `copy` as a name for what it keeps, and reads the row only if the view that it has goes so far (`Heap::of_copies`).
+
+### 22.4 What has been shown
+
+- **Every first copy against the definition.** A C program that shares nothing with Orleans reads an export, gives each term a hash of 128 bits of its form with each loose variable known only by its place among those that the term reads, and holds that against the `copy` of each row. With four threads: of Lean 4.38's
+  own library 4,852,406 copies and of Mathlib 49,043,091, none wrong, and each names a first copy. 0.9% and 0.7% of the copies are missed, of Lean's library on one thread 0.13%.
+- **The unit tests** build random terms in files of their own and say from the text which are the same. Ten versions that are wrong on purpose each fail them: a part's copy, a set, a projection's name or index not compared, only the number of variables compared, or a term taken for a copy, or for a first copy, of which nobody knows what it reads.
+- **A second reader** attacked it without knowing what I looked for: 3.8 million random rows, none wrong, no race. It found what `main` had wrong as well: a term whose set has no number any more was still taken for a copy (17.3).
+- **Right declarations** (`tools/right-copies.sh`): in Mathlib, in Lean's library and in 164,674 copies from it, with numbers for only 2,000 sets, K2 finds none wrong. That ran on the sources translated to Rust, with checks for overflow and for every index, and none of these failed.
+- **What it saves**, by the first form of it, with two threads: reading Mathlib takes 3.44 GB, not 4.87, and as long as before; checking Lean's library takes 8.7 s of processor time, not 9.7, and 591 MB, not 680. It finds 0.7% more copies, for it also looks for those of terms with more than 17 variables.
+
+What is left before it can go to `main`: the whole set of checks, the profile made again, and a reader's word on 22.3.

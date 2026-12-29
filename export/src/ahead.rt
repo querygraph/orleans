@@ -35,18 +35,19 @@
 //! not a thread gets a processor in time to make them. What has been read goes back to the system
 //! (`Course::give_back`).
 
-use crate::copies::{Copies, Table};
+use crate::copies::Table;
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
 use crate::record::{Batch, Record, Tag, decode_runs};
+use crate::rows::{Left, Rows, sweep};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
-use orleans_term::{Beside, Deep, Growing, Pages, Sets, Sizes, Store, When};
+use orleans_term::{Beside, Deep, Growing, Pages, Sizes, Store, When};
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::linux;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,14 +87,6 @@ const PROBES: u64 = 4;
 const PROBE: usize = 1 << 18;
 const SOON: u64 = 500_000;
 
-/// A row that waits for one below it. Its own words are in the store, and its head is still 0.
-#[derive(Clone, Copy, Drop)]
-struct Left {
-    id: u32,
-    /// Its kind, and the bits of its head that are its own.
-    own: u32,
-}
-
 /// A record that isn't a row made of other rows, and its place among the chunk's. They are kept
 /// apart, one after another, for the one thread that goes through them: the records themselves
 /// are in another processor's cache.
@@ -121,247 +114,6 @@ struct Chunk {
     first_name: usize,
     /// How many bytes its lines have.
     bytes: usize,
-}
-
-/// The store's rows while the threads fill them in. Each row is written once, by the thread that
-/// has its chunk, and its head after the rest of it. Till then its head is 0, as all of them
-/// start. Whoever looks at a row looks at its head first, and an atomic write releases what was
-/// written before it to whoever reads it: another head than 0 is that of a whole row.
-#[derive(Clone, Copy, Drop)]
-struct Rows {
-    at: *mut Node,
-    copies: Copies,
-    sets: Sets,
-}
-
-unsafe impl Send for Rows {}
-
-unsafe impl Sync for Rows {}
-
-// Every `id` here is below the count of the store's rows.
-impl Rows {
-    #[inline(always)]
-    fn head(&self, id: usize) -> &AtomicU32 {
-        unsafe { &*(&raw const (*self.at.add(id)).head as *const AtomicU32) }
-    }
-
-    /// Makes the page of a row's head, by a write that changes nothing.
-    #[inline(always)]
-    fn own(&self, id: usize) {
-        let _ = self.head(id).compare_exchange(0, 0, Ordering::Relaxed, Ordering::Relaxed);
-    }
-
-    /// What a row made of this one needs of it, or `Node::NONE` if it isn't filled in yet: its
-    /// head, its spine's summary, its mask and what it is a copy of.
-    #[inline(always)]
-    fn see(&self, id: u32) -> Node {
-        let head = self.head(id as usize).load(Ordering::Acquire);
-        if head == 0 {
-            return Node::NONE;
-        }
-        // The acquire above publishes the others.
-        unsafe {
-            let row = self.at.add(id as usize);
-            Node { head, a: 0, b: 0, c: (*row).c, mask: (*row).mask, copy: (*row).copy }
-        }
-    }
-
-    /// Fills in a row that waited, if all below it are there by now.
-    fn try_put(&self, left: Left) -> bool {
-        let id = left.id as usize;
-        let (a, b, c) = self.kept(id);
-        let kind = left.own & 15;
-        if kind == Kind::App as u32 {
-            let f = self.see(a);
-            let x = self.see(b);
-            if f.is_none() || x.is_none() {
-                return false;
-            }
-            self.put_app(id, a, b, f, x);
-        } else if kind == Kind::Lam as u32 || kind == Kind::Pi as u32 {
-            return self.put_binder(id, left.own, c, a, b);
-        } else if kind == Kind::Let as u32 {
-            let t = self.see(a);
-            let v = self.see(b);
-            let e = self.see(c);
-            if t.is_none() || v.is_none() || e.is_none() {
-                return false;
-            }
-            self.put(id, self.sets.let_in(left.own & expr::NONDEP != 0, a, b, c, t, v, e), left.id);
-        } else {
-            let of = if kind == Kind::Proj as u32 { c } else { a };
-            let e = self.see(of);
-            if e.is_none() {
-                return false;
-            }
-            if kind == Kind::Proj as u32 {
-                self.put_proj(id, a, b, c, e);
-            } else {
-                self.put(id, self.sets.mdata(a, e), left.id);
-            }
-        }
-        true
-    }
-
-    #[inline(always)]
-    fn put(&self, id: usize, node: Node, copy: u32) {
-        unsafe {
-            let row = self.at.add(id);
-            (*row).a = node.a;
-            (*row).b = node.b;
-            (*row).c = node.c;
-            (*row).mask = node.mask;
-            (*row).copy = copy;
-        }
-        self.head(id).store(node.head, Ordering::Release);
-    }
-
-    #[inline(always)]
-    fn put_app(&self, id: usize, function: u32, argument: u32, f: Node, x: Node) {
-        let node = expr::app(function, argument, f, x);
-        if !node.mask_is_exact() {
-            return self.put_deep_app(id, function, argument);
-        }
-        // The row belongs to this thread until it releases the head. Store
-        // its known fields before the table probe to keep fewer live values.
-        let row = unsafe { self.at.add(id) };
-        unsafe {
-            (*row).a = function;
-            (*row).b = argument;
-            (*row).c = node.c;
-            (*row).mask = node.mask;
-        }
-        let copy = self.copies.of_app(id as u32, node.mask, f, x);
-        unsafe { (*row).copy = copy; }
-        self.head(id).store(node.head, Ordering::Release);
-    }
-
-    /// `put_app` where a part reads a variable past the mask. Both rows are there: they are looked
-    /// at once more, for `ready` has them in registers.
-    #[cold]
-    #[inline(never)]
-    fn put_deep_app(self, id: usize, function: u32, argument: u32) {
-        let f = self.see(function);
-        let x = self.see(argument);
-        let mut node = expr::app(function, argument, f, x);
-        let mut copy = id as u32;
-        node.mask = 0;
-        if let (Some(f_reads), Some(x_reads)) = (self.sets.of(&f), self.sets.of(&x)) {
-            // One of the parts reads a variable past the mask, and so does this term.
-            let set = f_reads.with(x_reads);
-            node.mask = self.sets.number(set, &f, f_reads, &x, x_reads);
-            // Without room for its set nobody knows what it reads.
-            if node.mask != 0 {
-                copy = self.copies.of_deep_app(copy, set, f, x, f_reads, x_reads);
-            }
-        }
-        self.put(id, node, copy);
-    }
-
-    /// Fills in the rows of a run of applications, from `next` on. A row over one that isn't filled
-    /// in yet goes to `left`. Gives `false` for an operand that isn't before its row.
-    #[inline(never)]
-    fn put_apps(self, next: usize, run: &[[u32; 2]], left: &mut Vec<Left>) -> bool {
-        let mut id = next;
-        let mut run = run;
-        loop {
-            // Without a table all rows wait for the sweep.
-            let count = if self.copies.is_on() { self.ready(id, run) } else { 0 };
-            if count == run.len() {
-                return true;
-            }
-            id += count;
-            let [a, b] = run[count];
-            if a as usize >= id || b as usize >= id {
-                return false;
-            }
-            self.keep(id, a, b, 0);
-            left.push(Left { id: id as u32, own: Kind::App as u32 });
-            id += 1;
-            run = &run[count + 1..];
-        }
-    }
-
-    /// Fills in the rows of a run as long as both operands are there: how many it filled in. The
-    /// table of copies is on.
-    #[inline(never)]
-    fn ready(self, next: usize, run: &[[u32; 2]]) -> usize {
-        // These addresses stay in registers throughout the run: nothing is allocated here, and
-        // the list of those that wait isn't needed.
-        let rows = Rows { copies: self.copies.known_on(), ..self };
-        let mut pair = run.as_ptr();
-        let end = unsafe { pair.add(run.len()) };
-        let mut id = next;
-        while pair != end {
-            // Before the run's end.
-            let [a, b] = unsafe { *pair };
-            if a as usize >= id || b as usize >= id {
-                break;
-            }
-            let f = rows.see(a);
-            if f.is_none() {
-                break;
-            }
-            let x = rows.see(b);
-            if x.is_none() {
-                break;
-            }
-            rows.put_app(id, a, b, f, x);
-            id += 1;
-            pair = unsafe { pair.add(1) };
-        }
-        id - next
-    }
-
-    /// Fills in the row of a function or a function type, if both parts are there. `own` is what
-    /// its head has of its own.
-    #[inline(never)]
-    fn put_binder(&self, id: usize, own: u32, name: u32, ty: u32, body: u32) -> bool {
-        let t = self.see(ty);
-        let b = self.see(body);
-        if t.is_none() || b.is_none() {
-            return false;
-        }
-        let node = expr::binder(own, name, ty, body, t, b);
-        if !node.mask_is_exact() {
-            self.put_deep_binder(id, own, name, ty, body);
-            return true;
-        }
-        self.put(id, node, self.copies.of_binder(id as u32, &node, t, b));
-        true
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn put_deep_binder(self, id: usize, own: u32, name: u32, ty: u32, body: u32) {
-        let t = self.see(ty);
-        let b = self.see(body);
-        let node = self.sets.binder(own, name, ty, body, t, b);
-        let copy = self.copies.of_deep_binder(id as u32, &node, t, b, self.sets.of(&t), self.sets.of(&b));
-        self.put(id, node, copy);
-    }
-
-    fn put_proj(&self, id: usize, structure: u32, index: u32, of: u32, e: Node) {
-        let node = self.sets.proj(structure, index, of, e);
-        self.put(id, node, self.copies.of_proj(id as u32, &node, e));
-    }
-
-    /// Keeps the words of a row that waits, which nobody else looks at.
-    fn keep(&self, id: usize, a: u32, b: u32, c: u32) {
-        unsafe {
-            let row = self.at.add(id);
-            (*row).a = a;
-            (*row).b = b;
-            (*row).c = c;
-        }
-    }
-
-    fn kept(&self, id: usize) -> (u32, u32, u32) {
-        unsafe {
-            let row = self.at.add(id);
-            ((*row).a, (*row).b, (*row).c)
-        }
-    }
 }
 
 /// The lines that start in a chunk, as the file has them.
@@ -451,8 +203,8 @@ impl Chunk {
         }
     }
 
-    /// Decodes the lines of a chunk. `rows` are the store's, `room` of them.
-    fn decode(&mut self, lines: &[u8], rows: Rows, room: usize) -> bool {
+    /// Decodes the lines of a chunk. `rows` are the store's.
+    fn decode(&mut self, lines: &[u8], rows: Rows) -> bool {
         self.batch.clear();
         self.alone.clear();
         self.made.clear();
@@ -504,7 +256,7 @@ impl Chunk {
         // back from every processor at the first write, which is a hundred times as slow. The
         // rows are 0 already, and stay as they are if a chunk's first id isn't its place: they may
         // be another chunk's then, and somebody may look at them before the file is refused.
-        if first_id < room && self.rows <= room - first_id {
+        if first_id < rows.count() && self.rows <= rows.count() - first_id {
             let since = Instant::now();
             let end = first_id + self.rows;
             let mut id = first_id;
@@ -600,7 +352,7 @@ impl Chunk {
                 // Made by `Shelf::take`, which looked at its id.
                 Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
                     let node = Node { c: expr::alone(r.id), ..self.made[made] };
-                    rows.put(next, node, if r.tag == Tag::BVar { rows.copies.of_variable(r.id) } else { r.id });
+                    rows.put(next, node, if r.tag == Tag::BVar { rows.places.of_variable(r.id) } else { r.id });
                     made += 1;
                     next += 1;
                 }
@@ -615,20 +367,6 @@ impl Chunk {
     }
 }
 
-/// Fills in those of the waiting rows that can be, in order, and keeps the others.
-fn sweep(rows: Rows, left: &mut Vec<Left>) {
-    let mut kept = 0;
-    let mut k = 0;
-    while k < left.len() {
-        let row = left[k];
-        k += 1;
-        if !rows.try_put(row) {
-            left[kept] = row;
-            kept += 1;
-        }
-    }
-    left.truncate(kept);
-}
 
 /// What is made in the file's order, by one thread after another.
 #[derive(Drop)]
@@ -738,10 +476,10 @@ struct Desk {
 }
 
 impl Desk {
-    fn decode(&mut self, at: usize, lines: &[u8], rows: Rows, room: usize) -> bool {
+    fn decode(&mut self, at: usize, lines: &[u8], rows: Rows) -> bool {
         self.at = at;
         self.step = Step::Take;
-        self.chunk.decode(lines, rows, room)
+        self.chunk.decode(lines, rows)
     }
 }
 
@@ -754,8 +492,6 @@ struct Course<'a> {
     bytes: u64,
     strict: bool,
     rows: Rows,
-    /// How many rows there are places for.
-    room: usize,
     threads: usize,
     /// How many threads have made the pages of their part of the table of copies.
     touched: AtomicUsize,
@@ -854,7 +590,7 @@ impl Course<'_> {
     /// Makes the pages of this thread's part of the table of copies.
     fn touch(&self, part: usize) {
         let since = Instant::now();
-        self.rows.copies.touch(part, self.threads);
+        self.rows.places.touch(part, self.threads);
         self.paging.fetch_add(nanos(since), Ordering::Relaxed);
         self.touched.fetch_add(1, Ordering::Release);
     }
@@ -1056,7 +792,7 @@ impl Course<'_> {
         let since = Instant::now();
         let is_there = piece.read(self.file, self.size, from, to);
         self.reading.fetch_add(nanos(since), Ordering::Relaxed);
-        if !is_there || !desk.decode(at, piece.lines(), self.rows, self.room) {
+        if !is_there || !desk.decode(at, piece.lines(), self.rows) {
             return false;
         }
         self.paging.fetch_add(desk.chunk.paging, Ordering::Relaxed);
@@ -1206,9 +942,9 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     };
     let room = shelf.nodes.len();
     let mut table = Table::new(room);
-    let copies = table.copies();
+    // A small file may have a set for each row. Of Mathlib's hardly one in a hundred needs one.
     shelf.store.deep = Deep::with_room(if room < MANY { room + 1 } else { room / SHARE });
-    let rows = Rows { at: shelf.nodes.as_mut_ptr(), copies, sets: shelf.store.deep.sets() };
+    let rows = Rows::new(shelf.nodes.as_mut_ptr(), room, shelf.store.deep.sets(), table.places());
     let mut done = Vec::new();
     while (done.len() * bytes) < size as usize {
         done.push(AtomicBool::new(false));
@@ -1222,7 +958,6 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         bytes: bytes as u64,
         strict,
         rows,
-        room,
         threads,
         touched: AtomicUsize::new(0),
         next: AtomicUsize::new(0),
@@ -1288,8 +1023,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
 mod tests {
     use std::fs::{self, File};
     use std::{assert, panic};
-    use super::{BEHIND, Deep, LAG, Piece, Rows, TAIL, Table, behind};
-    use orleans_term::expr::{self, Kind, Node};
+    use super::{BEHIND, LAG, Piece, TAIL, behind};
 
     #[test]
     fn a_piece_has_the_lines_that_start_in_it_and_no_more_is_read_if_none_does() {
@@ -1327,28 +1061,5 @@ mod tests {
             }
         }
         assert!(next + LAG + BEHIND > 1000);
-    }
-
-    #[test]
-    fn deferred_applications_resume_at_the_right_row() {
-        let mut nodes: Vec<Node> = Vec::zeroed(9);
-        let mut table = Table::new(nodes.len());
-        let deep = Deep::with_room(0);
-        let rows = Rows { at: nodes.as_mut_ptr(), copies: table.copies(), sets: deep.sets() };
-        let mut left = Vec::new();
-        let atom = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
-        rows.put(0, atom, 0);
-        // Rows 2, 4 and 6 wait for 1 or its dependents. The others can proceed.
-        assert!(rows.put_apps(2, &[[0, 1], [0, 0], [2, 0], [3, 3], [4, 1]], &mut left));
-        assert!(rows.copies.is_on());
-        assert!(left.len() == 3 && left[0].id == 2 && left[1].id == 4 && left[2].id == 6);
-        assert!(rows.see(2).is_none() && !rows.see(3).is_none());
-        assert!(rows.see(4).is_none() && !rows.see(5).is_none());
-        assert!(!rows.try_put(left[0]));
-        rows.put(1, atom, 1);
-        assert!(rows.try_put(left[0]) && rows.try_put(left[1]) && rows.try_put(left[2]));
-        assert!(!rows.put_apps(7, &[[6, 0], [8, 0]], &mut left));
-        assert!(!rows.see(7).is_none() && rows.see(8).is_none());
-        assert!(!rows.put_apps(8, &[[0, 9]], &mut left));
     }
 }
