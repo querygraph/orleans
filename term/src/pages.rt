@@ -203,11 +203,13 @@ fn ready() -> usize {
 /// What `/proc/buddyinfo` says: a line for each zone of the memory, which ends with the zone's name and the numbers of its
 /// free blocks of 1, 2, 4 pages and so on. A huge page is the tenth size, and larger blocks have several.
 fn count_ready(text: &[u8]) -> usize {
-    let (mut total, mut size, mut number, mut in_number) = (0usize, 0u32, 0usize, false);
+    let (mut total, mut size, mut number) = (0usize, 0u32, 0usize);
+    // Whether the word so far is a number: the zone `DMA32` isn't one.
+    let (mut in_word, mut in_number) = (false, false);
     let mut k = 0;
     while k <= text.len() {
         let c = if k < text.len() { text[k] } else { b'\n' };
-        if c >= b'0' && c <= b'9' {
+        if c >= b'0' && c <= b'9' && (in_number || !in_word) {
             in_number = true;
             number = (number * 10 + (c - b'0') as usize) & 0xffff_ffff;
         } else {
@@ -224,6 +226,7 @@ fn count_ready(text: &[u8]) -> usize {
             in_number = false;
             number = 0;
         }
+        in_word = c > b' ';
         k += 1;
     }
     total
