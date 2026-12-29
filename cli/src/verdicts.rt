@@ -214,19 +214,32 @@ fn the_full_plan_forgets_what_the_short_one_accepted() {
     }
 }
 
-/// The patience may end at any step: on the way to a number, or with the last step before a record is found wrong. Neither
-/// file needs more than 1,600.
-#[test]
-fn patience_may_end_at_any_step() {
+/// Asks K0 about one of the cases with every patience up to 1,700 steps; none of those asked needs more than 1,600.
+#[unconfined]
+fn ends_anywhere(case: &str) {
     for (name, text) in CASES {
-        if name == "good_slow_last" || name == "bad_endless_behind_quick" {
+        if name == case {
             for patience in 1..1700 {
                 let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
                 let answer = verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience);
                 assert!(answer == Some(name.starts_with("good_")), "{}, {} steps", name, patience);
             }
+            return;
         }
     }
+    panic!("no such case");
+}
+
+/// The patience may end at any step: here on the way to a number.
+#[test]
+fn patience_may_end_at_any_step() {
+    ends_anywhere("good_slow_last");
+}
+
+/// And here with the last step before a record is found wrong.
+#[test]
+fn patience_may_end_before_something_endless() {
+    ends_anywhere("bad_endless_behind_quick");
 }
 
 /// K0 leaves a record that takes long for later, or goes on with it if none waits. Its answer is the same wherever that is.
