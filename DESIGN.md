@@ -769,7 +769,7 @@ its one-step unfolding (`unfold`), and bits: checked (`OK`), known to be a proof
 | Value | Content |
 | --- | --- |
 | application | a head that is no application, and a run of values |
-| function, function type, `let` | the first copy of the term, the levels, and the values of just the variables that the term reads |
+| function, function type, `let` | the first copy of the term, the levels, and the values of just the variables that the term reads; if nobody knows which these are, the term itself and all that it may read |
 | the type of a function | the function: its domain, and the type of its body, are asked for when needed |
 | variable | its type and a number |
 | constant | its declaration and its levels |
@@ -802,6 +802,10 @@ evaluated **as it stands**, without that β, so that the check sees each applica
 What a closed term, a head, or an application evaluated to is kept by the term's first copy, its levels
 and the values of the variables it reads, in small tables that forget (4, 8 or 12 variables).
 *Claim 4:* such a key determines the value, whatever the frame and the declaration.
+
+So whoever looks at a function finds its values by the variables that the *first copy* reads. That is right only if it is known of a term and of its first copy which variables they read, and the reader has to see to it: a term of which nobody knows that is
+a copy of none, and none is one of it. Nobody knows it of a term that reads a variable past `Set::MOST`, nor of one that reads a variable past the mask when no number is left for its set: a file of 65,536 rows or more has numbers for a quarter of them (`deep.rt`).
+Until 28 December 2026 the reader looked for copies of the latter too, and K2 accepted `False` for it (`a_term_whose_variables_nobody_knows_is_no_copy`).
 
 ### 17.4 The claim that the shortcuts rest on
 

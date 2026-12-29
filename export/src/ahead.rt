@@ -60,6 +60,11 @@ const FOOT: usize = 1 << 20;
 /// No row is written in fewer bytes: `{"bvar":0,"ie":0}` and a newline.
 const SHORTEST: u64 = 18;
 
+/// A file of `MANY` rows has numbers for the sets of variables (`Sets`) of one row in `SHARE`. Of Mathlib's hardly one in a hundred needs
+/// one. A smaller file has one for each row. `tools/small-limits.sh` makes far fewer do.
+const MANY: usize = 1 << 16;
+const SHARE: usize = 4;
+
 /// No more rows than a page of memory holds.
 const PAGE: usize = 4096 / 24;
 /// How long a thread sleeps that has nothing to do before it looks again.
@@ -245,7 +250,10 @@ impl Rows {
             // One of the parts reads a variable past the mask, and so does this term.
             let set = f_reads.with(x_reads);
             node.mask = self.sets.number(set, &f, f_reads, &x, x_reads);
-            copy = self.copies.of_deep_app(copy, set, f, x, f_reads, x_reads);
+            // Without room for its set nobody knows what it reads.
+            if node.mask != 0 {
+                copy = self.copies.of_deep_app(copy, set, f, x, f_reads, x_reads);
+            }
         }
         self.put(id, node, copy);
     }
@@ -592,7 +600,7 @@ impl Chunk {
                 // Made by `Shelf::take`, which looked at its id.
                 Tag::Const | Tag::BVar | Tag::Sort | Tag::Nat | Tag::Str | Tag::Bytes => {
                     let node = Node { c: expr::alone(r.id), ..self.made[made] };
-                    rows.put(next, node, if r.tag == Tag::BVar { expr::ANY_VARIABLE } else { r.id });
+                    rows.put(next, node, if r.tag == Tag::BVar { rows.copies.of_variable(r.id) } else { r.id });
                     made += 1;
                     next += 1;
                 }
@@ -1199,8 +1207,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let room = shelf.nodes.len();
     let mut table = Table::new(room);
     let copies = table.copies();
-    // A small file may have a set for each row. Of Mathlib's hardly one in a hundred needs one.
-    shelf.store.deep = Deep::with_room(if room < 1 << 16 { room + 1 } else { room / 4 });
+    shelf.store.deep = Deep::with_room(if room < MANY { room + 1 } else { room / SHARE });
     let rows = Rows { at: shelf.nodes.as_mut_ptr(), copies, sets: shelf.store.deep.sets() };
     let mut done = Vec::new();
     while (done.len() * bytes) < size as usize {
