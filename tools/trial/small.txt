@@ -1,2 +1,2 @@
-# The two trials about memory against the version that they come from, where Linux refuses some huge pages.
-12 small now back ahead
+# Who gets huge pages, and the small table of copies, against the version in the Arena, where Linux refuses some huge pages.
+8 small now ready rows table

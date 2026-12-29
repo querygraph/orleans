@@ -1,2 +1,2 @@
 # The same where free memory lies scattered, so that Linux has to move other pages for each huge page.
-8 scattered now back ahead old
+8 scattered now ready rows table
