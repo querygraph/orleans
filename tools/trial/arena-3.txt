@@ -1,2 +1,2 @@
 # As in the Arena: some 445 huge pages ready, then more than 2,000 refused and 9,000 waited for. On three machines at once.
-4 scattered:1100:12000 now ready rows table
+4 scattered:1100:12000 now ready
