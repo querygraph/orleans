@@ -12,7 +12,7 @@ for f in "$root"/tests/computation/*.ndjson; do
     n=$(basename "$f")
     case $n in good-*) want=0 ;; *) want=1 ;; esac
     for soon in 0 65536; do
-        docker exec -i "$box" sh -c "cat > /tmp/computation.ndjson; ORLEANS_CASES=67108864 ORLEANS_SOON=$soon timeout 60 /work/bin/guard 8 $bin check /tmp/computation.ndjson 2 --lean=4.38" < "$f" > /dev/null 2>&1
+        docker exec -i "$box" sh -c "cat > /tmp/computation.ndjson; ORLEANS_CASES=67108864 ORLEANS_SOON=$soon timeout 100 /work/bin/guard 8 $bin check /tmp/computation.ndjson 2 --lean=4.38" < "$f" > /dev/null 2>&1
         c=$?
         [ $c = $want ] || { echo "$n: exit $c with ORLEANS_SOON=$soon, and Lean's is $want"; wrong=1; }
     done

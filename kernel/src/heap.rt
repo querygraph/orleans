@@ -133,6 +133,8 @@ pub const COPIED: u32 = 2;
 /// where its own begin. One declaration adds as many arguments at most: 16 million evaluations pay for four each, and six
 /// million values may have eight that nobody pays for. Numbers can be made without a step, so `number` itself sees to it that there are no more.
 const WORDS: usize = 1 << 27 >> SMALL;
+/// No declaration of K2's own comes near this: `run_of` alone asks for words that nobody pays for, and a value says in 32 bits where its own begin.
+const ARGUMENTS: usize = 1 << 30 >> SMALL;
 /// The arrays of a session that grew them past so many values are given back: one large
 /// declaration made them, and one of sixteen threads'.
 const KEPT: usize = 1 << 19 >> SMALL;
@@ -382,6 +384,8 @@ pub struct Heap {
     pub left: i64,
     /// So many limbs of large numbers have room (`allow_numbers`).
     words: usize,
+    /// So many words of arguments the session may come to (`allow_arguments`).
+    most_args: usize,
     given: i64,
     most: usize,
     began: usize,
@@ -582,6 +586,7 @@ impl Heap {
             form_first: Vec::new(),
             left: 0,
             words: WORDS,
+            most_args: ARGUMENTS,
             given: 0,
             most: MOST,
             began: 0,
@@ -719,9 +724,17 @@ impl Heap {
         };
     }
 
-    /// Whether this declaration has made too many values, or done more than it may beside its steps.
+    /// Lets the declaration in hand keep so many more words of arguments, or without a number as many as a session may have.
+    pub fn allow_arguments(&mut self, more: Option<usize>) {
+        self.most_args = match more {
+            Some(more) if self.args.len() + more < ARGUMENTS => self.args.len() + more,
+            _ => ARGUMENTS,
+        };
+    }
+
+    /// Whether this declaration has made too many values or arguments, or done more than it may beside its steps.
     pub fn is_full(&self) -> bool {
-        self.vals.len() > self.most || self.left < 0
+        self.vals.len() > self.most || self.args.len() > self.most_args || self.left < 0
     }
 
     /// Whether the session holds so much that the next declaration needs another. For large numbers it has half of the room at least.

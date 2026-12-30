@@ -398,8 +398,10 @@ impl Cases {
         if decl.kind == DeclKind::Induct && depth < 5 {
             let more = decl.more as usize;
             let ctors = more + 4 + s.lists[more + 3] as usize;
-            if s.lists[ctors] == 1 && s.decl_of[s.lists[ctors + 1] as usize] != 0 {
-                let ctor = s.decls[s.decl_of[s.lists[ctors + 1] as usize] as usize - 1];
+            let first = if s.lists[ctors] == 1 { s.decl_of[s.lists[ctors + 1] as usize] } else { 0 };
+            // The block may not be checked yet, and then this may be anything.
+            if first != 0 && s.decls[first as usize - 1].kind == DeclKind::Ctor {
+                let ctor = s.decls[first as usize - 1];
                 let params = s.lists[ctor.more as usize + 2];
                 let mut t = past_mdata(s, ctor.ty);
                 let mut i = 0;
@@ -1034,8 +1036,9 @@ impl Cases {
         }
         let mut made = k.heap.apply_one(c, first)?;
         if is_string {
-            let proof = self.proved(k, s)?;
-            made = k.heap.apply_one(made, proof)?;
+            // Of this literal, and not any proof: a file's own `String` may have data here.
+            let second = k.heap.projection(name, 1, v);
+            made = k.heap.apply_one(made, second)?;
         }
         Ok(made)
     }
@@ -1467,7 +1470,11 @@ impl Cases {
         self.fixed_at(k, v)?;
         let mut i = 0;
         while i < 2 {
-            let d = k.heap.look(self.fixed[i].value).a;
+            let val = k.heap.look(self.fixed[i].value);
+            if val.tag() != T_CONST || val.core & CLASS != C_CTOR {
+                return self.give_up(33);
+            }
+            let d = val.a;
             let w = self.cell(C_MADE, d, 1);
             self.cells.push(0);
             self.fixed[i].word = w;
@@ -1509,9 +1516,10 @@ impl Cases {
         w
     }
 
-    /// Makes `n` words by the plans from `at` on: `built` has them. What follows them is where the plans go on.
+    /// Makes `n` words by the plans from `at` on: `built` has them. Four words of a plan count as a step.
     fn build(&mut self, at: u32, n: usize) {
-        let mut at = at as usize;
+        let from = at as usize;
+        let mut at = from;
         let mut i = 0;
         while i < n {
             let (w, next) = self.word(at);
@@ -1519,6 +1527,7 @@ impl Cases {
             at = next;
             i += 1;
         }
+        self.steps += (at - from) as u64 / 4;
     }
 
     /// The word that is planned at `at`, and where the next plan is.
@@ -1619,6 +1628,7 @@ impl Cases {
                     of = self.after_plan(of);
                     j -= 1;
                 }
+                self.steps += (of - at) as u64 / 4;
                 if self.plans[of] & 7 > FIXED {
                     // It is an operation itself, perhaps.
                     let its = self.plans[of];
@@ -1673,6 +1683,12 @@ impl Cases {
         let y = if op == OP_SUCC { number_word(1) } else { y };
         if !self.is_numeral(x) || !self.is_numeral(y) {
             return self.give_up(13);
+        }
+        // One operation on large numbers takes as long as many steps: a product goes through each limb of one for each of the other.
+        let (n, m) = (self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
+        self.steps += (n + m + n * m / 16) / 4;
+        if self.steps > self.most {
+            return self.give_up(16);
         }
         let (a, b) = (self.limbs(x, &mut p), self.limbs(y, &mut q));
         if op == OP_BEQ || op == OP_BLE {

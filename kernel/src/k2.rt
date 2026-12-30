@@ -150,6 +150,8 @@ pub struct K2 {
     has_data: bool,
     /// How many steps a computation may take by cases, after so many of K2's own.
     by_cases: u64,
+    /// What is left of them for the declaration in hand, in all its tries together.
+    cases_left: u64,
     soon: u64,
     told: bool,
     /// A test: every such question goes both ways, and the answers are compared. And what the last computation by cases was like.
@@ -242,8 +244,10 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
     base
 }
 
-/// So many steps of `cases` at most for one question, some six seconds. After that K0 decides, as it does without them.
+/// So many steps of `cases` at most for one declaration, some six seconds. After that K0 decides, as it does without them.
 const CASES: u64 = 1 << 26;
+/// And so many words of arguments.
+const ARGUMENTS: usize = 1 << 26 >> SMALL;
 /// A computation may make numbers of so many limbs in all before it goes to `cases`, which keeps none that nobody needs.
 const NUMBERS: usize = 1 << 20;
 
@@ -326,6 +330,7 @@ impl K2 {
             data_base: 0,
             has_data: false,
             by_cases: match vars::var("ORLEANS_CASES") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => CASES },
+            cases_left: 0,
             soon: match vars::var("ORLEANS_SOON") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => 1 << 16 >> SMALL },
             told: vars::var("ORLEANS_TOLD").is_ok(),
             every: vars::var("ORLEANS_CASES_ALL").is_ok(),
@@ -361,6 +366,7 @@ impl K2 {
     /// what is reached through that constant.
     pub fn decl(&mut self, s: &Store, env: &Env, d: usize, place: u32, budget: u64) -> bool {
         self.reason = 0;
+        self.cases_left = self.by_cases;
         if self.base == 0 {
             let known = [self.known.nat, self.known.nat_zero, self.known.nat_succ, self.known.string, self.known.byte_array, self.known.bool_true, self.known.bool_false];
             self.base = after_all(s, env, &known, if env.quot != NEVER { env.quot + 1 } else { 1 });
@@ -2565,10 +2571,13 @@ impl K2 {
         self.fuel = 1 << 22;
         self.heap.left = 1 << 28;
         // What a state compares may be such a question too. That one goes K2's own way.
-        let most = mem::replace(&mut self.by_cases, 0);
+        let all = mem::replace(&mut self.by_cases, 0);
+        self.heap.allow_arguments(Some(ARGUMENTS));
         let mut cases = Cases::new();
-        let came = cases.compute(self, s, env, v, most);
-        self.by_cases = most;
+        let came = cases.compute(self, s, env, v, self.cases_left);
+        self.by_cases = all;
+        self.cases_left = self.cases_left.saturating_sub(cases.steps);
+        self.heap.allow_arguments(None);
         if self.told {
             cases.tell(self, s);
         }
