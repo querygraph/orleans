@@ -194,7 +194,7 @@ A rat workspace. Dependencies point downwards only.
 
 ## Status
 
-Checkpoint of 2026-12-28. Measured facts first, then what is next.
+Checkpoint of 2026-12-30. Measured facts first, then what is next.
 
 ### Done
 
@@ -1930,14 +1930,18 @@ The newest, #17621, takes the type of a term that was checked already where only
 - *Right proofs refused* for too many steps, because a normal form wasn't kept for the terms that led to it (`6ba65cb710`). Nothing in Orleans refuses for the number of steps: K2 gives up after so many, and K0 puts a record off until no other waits, but then goes on to its end.
 - *Two lists of levels with one name* past 2^30 words (Gruszka). Ours have their limit where they are made, in the reader, the store and K0.
 
+**What the Arena measured of huge pages only if they are ready, 2026-12-30, 00:29** (`51edb40`, version 2026-12-29.1, pull request 667, merged at 00:23). No verdict changed. `mathlib`: 6.00 s where it was 6.35, 43.9 s of processor time
+where it was 47.4, 165.0 G instructions, 5.37 GB. Until the file was read Linux worked 5.9 s, not 10.2, though all pages are small now: 57 huge ones were given and 6 refused, where 2,719 had been refused. The two runs were on different machines, this one with
+a last cache of 32 MB and the one before with 96, so the difference isn't the change's alone. Orleans is 3rd by time, after PluPlu (5.10) and Corn (5.74), and 7th by the Arena's ranking, for PluPlu now needs 155.7 G.
+
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena with 6.35 s, where Corn takes 5.74 and PluPlu 3.94. What decides is processor time, 47 s to Corn's 36 and PluPlu's 30. 10 of ours are Linux's, on a machine
+1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena with 6.00 s, where Corn takes 5.74 and PluPlu 5.10. What decides is processor time, 44 s to Corn's 36 and PluPlu's 39. 6 of ours are Linux's, on a machine
    with hardly any free memory (above). Since `ad8dbb4` the threads read the file themselves, and in the version after it what has been read goes back to Linux. The rest goes to memory that isn't in a cache, a quarter to the reader.
    Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576 values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
-   The Arena ranks by instructions: at 165.0 G Orleans is 6th, before PluPlu (169.9). The next place needs less than doppio's 99.1 G. With the file in memory and two threads 156 G: 29 G are the
+   The Arena ranks by instructions: at 165.0 G Orleans is 7th, after PluPlu (155.7), and the place after that needs less than doppio's 99.1 G. With the file in memory and two threads 156 G: 29 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
-   Next: huge pages only as far as Linux has them ready (above), first copies found with 0.13 GB of tables on Mathlib and not 2 (section 22 of DESIGN.md on branch `copies-by-rows-2`; a trial, for review), a file read without filling Linux's cache (UPSTREAM.md), and a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
+   Next: 10 G instructions fewer, which gives 6th place back, and less waiting for memory in the reader and K2. First copies with 0.13 GB of tables and not 2 (section 22 of DESIGN.md on branch `copies-by-rows-2`) save only 3 to 4% beside the change above and cost 3.7% more instructions, so not as they are. Then a file read without filling Linux's cache (UPSTREAM.md), and a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
    An application's text and row in one step is lojok's way and takes 63 instructions, where ours are 171. It fits one thread. With chunks decoded side by side a third of a chunk's operands are in the chunk before it, so the rows would have to be made one chunk after another.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
