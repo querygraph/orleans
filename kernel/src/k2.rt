@@ -899,10 +899,11 @@ impl K2 {
         let mut ty = ty;
         let mut i = 0;
         while i < run.n {
-            if self.is_claim(ty) {
-                return Ok(ty);
-            }
-            let w = self.pi_of(s, env, ty, depth)?;
+            // No function type: nearly always an error, and of a proof in `cases` what is taken from it is one again.
+            let w = match self.pi_of(s, env, ty, depth) {
+                Ok(w) => w,
+                Err(stop) => return if self.is_claim(ty) { Ok(ty) } else { Err(stop) },
+            };
             let mut val = self.heap.look(w);
             let of_function = val.tag() == T_TLAM;
             if of_function {
@@ -979,11 +980,8 @@ impl K2 {
         let wv = self.heap.look(w);
         let (h, run) = if wv.tag() == T_APP { (wv.a, Run { at: wv.b, n: wv.c }) } else { (w, Run { at: 0, n: 0 }) };
         let hv = self.heap.look(h);
-        if self.is_claim(w) {
-            return Ok(w);
-        }
         if hv.tag() != T_CONST {
-            return Err(self.fail(11));
+            return if self.is_claim(w) { Ok(w) } else { Err(self.fail(11)) };
         }
         let decl = s.decls[hv.a as usize];
         let more = decl.more as usize;
@@ -2087,12 +2085,7 @@ impl K2 {
         }
         self.counts[SAME] += 1;
         self.step(depth)?;
-        let before = self.fuel;
-        let r = self.same_new(s, env, a, b, depth);
-        if self.told && before - self.fuel > 20_000 {
-            eprintln!("  same at depth {}: {} steps, {}: {} ==== {}", depth, before - self.fuel, if r.is_ok() { "ended" } else { "gave up" }, cases::text(self, s, a, 5), cases::text(self, s, b, 5));
-        }
-        let r = r?;
+        let r = self.same_new(s, env, a, b, depth)?;
         if r || !self.eager {
             let found = if !r { NOT_EQUAL } else if self.eager { EQUAL_EAGERLY } else { EQUAL };
             self.pairs.put(key(a, b), found, self.fuel);
