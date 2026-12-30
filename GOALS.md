@@ -1934,6 +1934,10 @@ The newest, #17621, takes the type of a term that was checked already where only
 where it was 47.4, 165.0 G instructions, 5.37 GB. Until the file was read Linux worked 5.9 s, not 10.2, though all pages are small now: 57 huge ones were given and 6 refused, where 2,719 had been refused. The two runs were on different machines, this one with
 a last cache of 32 MB and the one before with 96, so the difference isn't the change's alone. Orleans is 3rd by time, after PluPlu (5.10) and Corn (5.74), and 7th by the Arena's ranking, for PluPlu now needs 155.7 G.
 
+**slean up to `405d645945`, Gruszka up to `ab10c2b`, Lean's kernel up to `67213c7801`**, read on 30 December: nothing changes a verdict on an export. Lean's four commits are for speed: #17629 takes a projection's type from the constructor's text at once, without a normal form for each parameter
+and field, which K0 could follow. slean now runs a closed `Bool` as a program (`rules/`, with a proof that its `true` is right), after its kernel has spent as much on the question as on all of the check before it. That is what branch `cases-3` is for here (section 20 of DESIGN.md there).
+Its reader takes a file with N threads and not 2 N + 4: 15.4 s of processor time became 11.3 with eight threads, on its authors' machine.
+
 ### Next
 
 1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena with 6.00 s, where Corn takes 5.74 and PluPlu 5.10. What decides is processor time, 44 s to Corn's 36 and PluPlu's 39. 6 of ours are Linux's, on a machine
@@ -1956,8 +1960,8 @@ a last cache of 32 MB and the one before with 96, so the difference isn't the ch
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
 6. **Proofs by computation**: of the 63 s that all of the Arena's tests take there, 23 s are eleven small files in which one proof runs a program (`reachability`, `perf/magma-…`, `perf/gf3-matrix-product`,
    and six wrong ones). K2 makes a value for every step of it, and gives most of them to K0. A trial machine that evaluates closed terms in a heap of its own takes `perf/magma-list-deep-n36` from 40 s to 9, and
-   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). It waits for
-   Astra's review.
+   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). Astra's
+   review is suspended since 29 December, so it can land once all checks and a reader who didn't write it find nothing.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: both Leans' exports are in the container and accepted, by K0 alone too. K0's memory on it is 11.6 GB with four threads, too much for the Arena's machine if it ever had to do all.
 9. `rat run --with FILE` is in rat's `main`: try it on Mathlib's file, and see what `tools/bench.sh` can
