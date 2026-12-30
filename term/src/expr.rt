@@ -52,7 +52,8 @@ pub const CARRIED: u32 = HAS_PARAM | INEXACT;
 /// The bits above hold the loose bound: one more than the largest loose de Bruijn index, or 0.
 pub const LOOSE_SHIFT: u32 = 8;
 const LOOSE: u32 = 0xffff_ffff << LOOSE_SHIFT;
-pub const MAX_LOOSE: u32 = (1 << 24) - 1;
+/// Lean's limit: its terms have 20 bits for it, and it ends with "too many bound variables" on a term that would need more.
+pub const MAX_LOOSE: u32 = (1 << 20) - 1;
 
 /// `head` and `a` lie together, and the evaluator reads both at once.
 #[derive(Clone, Copy, Drop)]
@@ -68,7 +69,7 @@ pub struct Node {
     /// A term that this one is a copy of: the two are one term, once each loose variable is known
     /// by its place among those that the term reads. Such a term reads as many variables as this
     /// one, and which they are is known of both. The term itself, if nobody looked for another or
-    /// there is none; and `ANY_VARIABLE` of a variable, for each is a copy of each.
+    /// there is none; and of a variable `ANY_VARIABLE`, for each is a copy of each, where copies are looked for.
     pub copy: u32,
 }
 

@@ -101,8 +101,6 @@ struct Block {
     norig: usize,
     /// Each type's recursor's name: the file's, or one made here if the file has no such name.
     rec_names: Vec<u32>,
-    /// Lean 4.38: the file lacks a recursor that the kernel makes.
-    missing: bool,
     /// The file's declarations of the block's own types and of their constructors, and of each
     /// type's recursor, the auxiliary ones too.
     ftypes: Vec<usize>,
@@ -157,7 +155,6 @@ fn empty_block(from: usize, to: usize, params_at: u32, nparams: usize, count: us
         types: Vec::new(),
         norig: count,
         rec_names: Vec::new(),
-        missing: false,
         ftypes: Vec::new(),
         fctors: Vec::new(),
         frecs: Vec::new(),
@@ -1121,7 +1118,6 @@ impl Checker {
                 }
                 b.frecs.push(NO_DECL);
                 b.rec_names.push(name);
-                b.missing = true;
             } else {
                 let d = (found - 1) as usize;
                 if s.decls[d].kind != DeclKind::Rec {
@@ -1211,9 +1207,6 @@ impl Checker {
         self.begin(SAFE_MODE);
         let r = self.add_inductive(s, env, &mut b);
         self.begin(SAFE_MODE);
-        if b.missing {
-            self.missing = true;
-        }
         r
     }
 
@@ -2545,7 +2538,6 @@ impl Checker {
             if names[h] == NONE || s.decl_of[names[h] as usize] == 0 {
                 // The kernel has the four, and here a later declaration can't find this one.
                 if self.v438 {
-                    self.missing = true;
                     decls.push(NO_DECL);
                     h += 1;
                     continue;
@@ -2559,7 +2551,6 @@ impl Checker {
             }
             if !is_replayed(&decl) {
                 if self.v438 {
-                    self.missing = true;
                     decls.push(NO_DECL);
                     h += 1;
                     continue;

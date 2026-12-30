@@ -120,7 +120,7 @@ mod tests {
         let (mut deep, mut back, mut lost) = (0, 0, 0);
         let mut seed = 1u64;
         while seed <= 16 {
-            let all = random_terms(seed.wrapping_mul(0xd6e8_feb8_6659_fd93), 600);
+            let all = random_terms(seed.wrapping_mul(0xd6e8_feb8_6659_fd93), 600, false);
             assert!(fs::write(path, &all).is_ok());
             for ahead in [false, true] {
                 let store = if ahead {
@@ -557,7 +557,7 @@ mod tests {
         }
     }
 
-    /// Lean 4.37's reader takes what isn't UTF-8, and no control byte.
+    /// Both of Lean's readers refuse a control byte, and what isn't UTF-8 is something else for 4.37's.
     #[test]
     fn a_strings_bytes_have_to_be_what_leans_reader_takes() {
         let name = |bytes: &[u8]| {
@@ -573,11 +573,89 @@ mod tests {
             assert!(malformed(&name(bytes)) == Some((2, What::Syntax)) && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
         }
         for bytes in other {
-            assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
+            assert!(refusal(&name(bytes), 1) == Some((2, What::Syntax)) && malformed_3_2(&name(bytes)) == Some((2, What::Syntax)), "{:?}", bytes);
         }
         for bytes in fine {
             assert!(read_bytes(&with_meta(&name(bytes)), 1).is_ok() && malformed_3_2(&name(bytes)).is_none(), "{:?}", bytes);
         }
+    }
+
+    /// Lean 4.37's reader passes over a key that it doesn't know, but it has to be one, and no second of its name.
+    #[test]
+    fn keys_that_nobody_asks_for_have_to_be_keys() {
+        let name = |keys: &[u8]| {
+            let mut line: Vec<u8> = Vec::new();
+            line.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\"");
+            line.extend_from_slice(keys);
+            line.extend_from_slice(b"}}\n");
+            with_meta(&line)
+        };
+        // Some of these mean something in other records, where their values would be wrong.
+        let fine: [&[u8]; 6] = [
+            b",\"x\":0",
+            b",\"x\":0,\"y\":{\"x\":[1.5]}",
+            b",\"\xc3\xa4\":0",
+            b",\"rules\":[{}]",
+            b",\"k\":\"x\",\"hints\":{},\"levelParams\":0",
+            b",\"i\":-1.5,\"data\":[]",
+        ];
+        for keys in fine {
+            assert!(read_bytes(&name(keys), 1).is_ok(), "{:?}", keys);
+        }
+        let control: [&[u8]; 2] = [b",\"x\ty\":0", b",\"\x00\":0"];
+        for keys in control {
+            assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Malformed(2, What::Syntax))), "{:?}", keys);
+        }
+        let other: [&[u8]; 4] = [b",\"\xff\":0", b",\"x\":0,\"x\":1", b",\"x\":0,\"y\":0,\"x\":0", b",\"rules\":0,\"rules\":0"];
+        for keys in other {
+            assert!(matches!(read_bytes(&name(keys), 1), Err(Failure::Refused(2, What::Syntax))), "{:?}", keys);
+        }
+        // It doesn't look at the first line at all.
+        let mut header: Vec<u8> = Vec::new();
+        header.extend_from_slice(&META[..META.len() - 2]);
+        header.extend_from_slice(b",\"x\":0}\n");
+        assert!(matches!(read_bytes(&header, 1), Err(Failure::Refused(1, _))));
+    }
+
+    /// Lean ends on a variable that needs more than 20 bits.
+    #[test]
+    fn a_variable_can_be_too_large_for_lean() {
+        let ends = |lines: &[u8]| match read_bytes(&with_meta(lines), 1) {
+            Ok(_) => 0,
+            Err(Failure::Refused(line, What::Store(Fault::TooLarge))) => line,
+            Err(_) => panic!("refused"),
+        };
+        assert!(ends(b"{\"bvar\":1048574,\"ie\":0}\n") == 0 && ends(b"{\"bvar\":1048575,\"ie\":0}\n") == 2);
+    }
+
+    /// Lean 4.37's JSON parser has a limit for exponents, and one for the depth.
+    #[test]
+    fn what_nobody_asks_for_has_limits() {
+        let takes = |value: &[u8]| {
+            let mut line: Vec<u8> = Vec::new();
+            line.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"a\",\"x\":");
+            line.extend_from_slice(value);
+            line.extend_from_slice(b"}}\n");
+            match read_bytes(&with_meta(&line), 1) {
+                Ok(_) => true,
+                Err(Failure::Refused(2, What::Syntax)) => false,
+                Err(_) => panic!("refused"),
+            }
+        };
+        let fine: [&[u8]; 4] = [b"1e100000", b"-0.5E+0000100000", b"1e-100001", b"1e-99999999999999999999"];
+        for value in fine {
+            assert!(takes(value), "{:?}", value);
+        }
+        let high: [&[u8]; 4] = [b"1e100001", b"0e+100001", b"1E4294967296", b"1e18446744073709551616"];
+        for value in high {
+            assert!(!takes(value), "{:?}", value);
+        }
+        let nested = |levels: usize| {
+            let mut value = vec![b'['; levels];
+            value.resize(2 * levels, b']');
+            value
+        };
+        assert!(takes(&nested(9_994)) && !takes(&nested(9_995)) && !takes(&nested(200_000)));
     }
 
     /// A recursor's rule that has rules, whose rule has rules, and so on: with a call for each of them the stack would run out.
@@ -884,9 +962,13 @@ mod tests {
         }
     }
 
+    /// More rows than a small file has, most of them with a set of variables of their own: four times as many as there are numbers for.
+    const FULL: u32 = 128 + 96 * 32 * 23;
+
     /// A file of terms over variables, some closed, some with a variable that no mask has, and a
-    /// few with one that no set has.
-    fn random_terms(seed: u64, rows: u32) -> Vec<u8> {
+    /// few with one that no set has. If `full`, `FULL` more come first, and a third of the variables
+    /// lie past the mask: some of their sets have a number by then, and most will never.
+    fn random_terms(seed: u64, rows: u32, full: bool) -> Vec<u8> {
         let mut x = seed;
         let mut next = |below: u32| -> u32 {
             x ^= x << 13;
@@ -898,7 +980,24 @@ mod tests {
         all.extend_from_slice(META_3_2);
         all.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n");
         let mut i = 1u32;
-        while i < rows {
+        if full {
+            for variable in 0..128 {
+                all.extend_from_slice(format!("{{\"bvar\":{},\"ie\":{}}}\n", variable, i).as_bytes());
+                i += 1;
+            }
+            for far in 32..128 {
+                for near in 0..32 {
+                    let two = i;
+                    for k in 0..23 {
+                        let (f, x) = if k == 0 { (1 + far, 1 + near) } else { (two, k) };
+                        all.extend_from_slice(format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", x, f, i).as_bytes());
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let end = i - 1 + rows;
+        while i < end {
             // Terms near by most of the time, so that they nest.
             let mut near = || {
                 let back = if next(3) == 0 { i } else if i < 12 { i } else { 12 };
@@ -907,7 +1006,7 @@ mod tests {
             let (a, b, c) = (near(), near(), near());
             let line = match if i < 8 { 0 } else { next(12) } {
                 0 | 1 => {
-                    let variable = if next(12) == 0 { 28 + next(8) } else if next(100) == 0 { 120 + next(20) } else { next(7) };
+                    let variable = if full && next(3) == 0 { 32 + next(96) } else if next(12) == 0 { 28 + next(8) } else if next(100) == 0 { 120 + next(20) } else { next(7) };
                     format!("{{\"bvar\":{},\"ie\":{}}}\n", variable, i)
                 }
                 2 | 3 => format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", i, a, b),
@@ -924,29 +1023,39 @@ mod tests {
     }
 
     /// Two terms have one first copy just when they are the same but for the numbers of their
-    /// loose variables, and those come in the same order.
+    /// loose variables, and those come in the same order. The last files have more sets of variables than numbers, and a term
+    /// whose set has none is a copy of none.
     #[test]
     fn copies_are_the_same_but_for_numbers() {
         let path = "orleans-copies.ndjson";
         let mut found = 0;
         // Of those, pairs of a term that reads past the mask and one that doesn't.
         let mut mixed = 0;
+        let mut unknown = 0;
         let mut seed = 1u64;
-        while seed <= 24 {
-            let all = random_terms(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 400);
+        while seed <= 28 {
+            let full = seed > 24;
+            let first = if full { FULL as usize } else { 0 };
+            let all = random_terms(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), if full { 800 } else { 400 }, full);
             assert!(fs::write(path, &all).is_ok());
             for threads in [1usize, 4] {
                 let Ok(file) = File::open(path) else { panic!() };
                 let Some((s, _)) = read_ahead(&file, all.len() as u64, threads, 0, 700, &Nobody) else { panic!() };
                 let mut shapes: Vec<Vec<u8>> = Vec::new();
-                let mut k = 0;
+                let mut k = first;
                 while k < s.nodes.len() {
                     let node = s.nodes[k];
                     let mut text: Vec<u8> = Vec::new();
                     match s.deep.sets().of(&node) {
                         _ if node.kind() == Kind::BVar => assert!(node.copy == orleans_term::expr::ANY_VARIABLE),
-                        Some(set) if !set.is_empty() && has_copies(&node, set) => shape(&s, k as u32, 0, set, &mut text),
-                        _ => assert!(node.copy == k as u32),
+                        Some(set) if !set.is_empty() && has_copies(&node, set) => {
+                            assert!(s.deep.sets().of(&s.nodes[node.copy as usize]).is_some());
+                            shape(&s, k as u32, 0, set, &mut text)
+                        }
+                        set => {
+                            assert!(node.copy == k as u32);
+                            unknown += set.is_none() as usize;
+                        }
                     }
                     shapes.push(text);
                     k += 1;
@@ -956,10 +1065,12 @@ mod tests {
                     let mut j = 0;
                     while j < k {
                         if shapes[k].len() > 0 && shapes[j].len() > 0 {
-                            let one = s.nodes[k].copy == s.nodes[j].copy;
-                            assert!(one == (shapes[k] == shapes[j]));
+                            let one = s.nodes[first + k].copy == s.nodes[first + j].copy;
+                            let same = shapes[k] == shapes[j];
+                            // In the large files two threads may come to two copies at once.
+                            assert!(one == same || full && same);
                             found += one as usize;
-                            mixed += (one && s.nodes[k].mask_is_exact() != s.nodes[j].mask_is_exact()) as usize;
+                            mixed += (one && s.nodes[first + k].mask_is_exact() != s.nodes[first + j].mask_is_exact()) as usize;
                         }
                         j += 1;
                     }
@@ -968,7 +1079,7 @@ mod tests {
             }
             seed += 1;
         }
-        assert!(found > 1000 && mixed > 20, "{} {}", found, mixed);
+        assert!(found > 1000 && mixed > 20 && unknown > 400, "{} {} {}", found, mixed, unknown);
         assert!(fs::remove_file(path).is_ok());
     }
 

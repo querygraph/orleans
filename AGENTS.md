@@ -98,6 +98,7 @@ and the VM killed it.
 
 ## Rules of soundness that aren't seen in one place of the code
 
+- A term's `copy` says that it is known of both which variables they read. Whoever fills in rows gives a term that nobody knows this of its own id there, and never offers it to another (`copies.rt`); K2 takes a function's values by its first copy's variables.
 - K2 keeps values from one record of a session to the next, and finds them again without asking whether the record may see what is in them. So it may look at a record only
   if everything that the record names stands before it (`Plan::is_sound`).
 - What K2 accepts is noted by a declaration's number. Whoever reads that note asks whether the place belongs to that very declaration.
@@ -119,8 +120,14 @@ and the VM killed it.
   the order in which Lean replays a file: for that, compare `--lean=4.37`, which is K0 alone, with Lean.
 - `tools/changed-copies.sh BINARY EXPORT [SEED]` writes a changed copy of each definition and theorem of an export of format 3.2, and asks K2, K0 and Lean's own kernel
   about each by itself: a whole library is some 200,000 questions in a few minutes, where the mutators ask one a file. K0 is compared with Lean both ways. Take another seed each time.
-- `tools/small-limits.sh OUTPUT` builds Orleans with all limits of a K2 session 128 times smaller, for the tools that take a binary. It may decline more, and not decide
-  otherwise or crash. Until 28 December 2026 a session could have more values than numbers for them, and no other check came near that.
+- `tools/slow-numbers.sh BINARY [SEED [COUNT [LEAN]]]` makes random equations between numbers that take many steps, with powers too large for Lean where a function drops them, and compares
+  K0 and K2 with Lean. K0 goes a way of its own there, and until 28 December 2026 it refused one true equation in eleven of these, while no other check had one.
+- `tools/small-limits.sh OUTPUT` builds Orleans with all limits of a K2 session 128 times smaller, and with hardly any numbers for sets of variables, for the tools that take a binary. It may decline more, and not decide
+  otherwise or crash. Until 28 December 2026 a session could have more values than numbers for them, and a file more sets than numbers, which proved `False`. No other check came near either. A new table or limit
+  belongs into this build on the day it is made.
+- `tools/right-copies.sh BINARY EXPORT [SEED [EVERY]]` asks whether K2 ever finds a right declaration wrong, in the export and in copies whose binders stand far apart or that say the same in another way. No
+  verdict shows that, for K0 is asked then; but it says that K2 had a wrong value. On Lean's library and on Mathlib K2 finds none wrong. This is the check that would have found the sets without numbers: run it
+  for each change to K2 or to what the reader says of a term, and for the build with small limits too.
 - `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict
   may change.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it

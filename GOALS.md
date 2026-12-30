@@ -194,7 +194,7 @@ A rat workspace. Dependencies point downwards only.
 
 ## Status
 
-Checkpoint of 2026-12-27. Measured facts first, then what is next.
+Checkpoint of 2026-12-30. Measured facts first, then what is next.
 
 ### Done
 
@@ -1692,11 +1692,42 @@ some 6 of 54 s and 3 of 23 s, and small pages cost the program more on top. Our 
 by our estimate, give the rows two thirds more of theirs and the tables hardly any: about even. Three builds that make the pages in another order (rows first, or each part of a table only when a thread needs it) are no faster where memory is free, 0.15 ± 0.10 s slower. So the order stays. What would help is that memory stays free, but the first trial of that is slower (above).
 Where Linux's 13 s go while `mathlib` is read there can only be guessed from its counts for our six largest files (a fit within 9%, each file left out in turn): 3.5 to 6 s for the file itself, 3 to 5 s for making room for huge pages (7,487 times that a thread waited for one), 2 to 6 s for 225,000 switches between threads.
 
+**What the Arena measured of the next one, 2026-12-28, 16:50** (`ad8dbb4`, version 2026-12-28.2, pull request 643, merged at 16:44). Every test with one right answer is right (502). `mathlib`: 7.42 s, 167.3 G instructions, 53.8 s of processor time, 5.43 GB. So 6% fewer instructions, as our counter had said, and hardly less
+time. It had another processor this time, with 96 MB of last cache. The file was read after 4.6 s, not 5.5. But Linux refused 2,140 of 3,605 huge pages, where it had been 1,828 of 3,480, and threads waited 7,987 times for one: 9.9 s of Linux's work until then, where it had been 13.2. The program itself took 42.9 s for its fewer instructions,
+where it had been 40.5: more of its memory was on small pages. `cslib` 2.78 s (3.39), `cedar` 0.82 (0.92), `con-leche` 0.72 (0.97), `navier-stokes-euler` 2.17 (1.68), all tests together 66.6 s (67.8).
+
+*PluPlu takes 4.40 s in the same run*, for 172.1 G instructions: 33.1 s of processor time, of that 1.9 s in Linux. It asks for huge pages only as far as `/proc/buddyinfo` says that they are ready, for its tables, and not for the 2.7 GB of its rows. It had 899,000 page faults and only 491 searches for a huge page. So small pages cost Linux little, and
+the searching costs us most of what it does. And it reads the file past Linux's cache (`O_DIRECT`, 16 threads for 48 buffers of 2 MB), so Linux needs no room for the file at all. Rattle's library doesn't allow that (UPSTREAM.md). (Its machine was a faster one, at 5.1 GHz with 32 MB of last cache, so the times can't be compared to the percent.) With what has been read given back, as in the next version, GitHub's runners refuse hardly any huge page more (the table below), and the searches go from 2,902, 2,938 and 2,784 to 191, 145 and 419, by its rows.
+
+**A set of variables without a number, repaired 2026-12-28, 18:42.** Every version in the Arena since `6957560` (616) accepts a made-up file that proves `False`. A term that reads a variable past 31 has the number of its set of variables where others have the set itself (`deep.rt`). A file of 65,536 terms or more has numbers
+for a quarter of them, and when they are used up nobody knows what a further term reads. The reader still looked for such a term's first copy, by what its parts read. K2 then kept a function by that first copy and by all values that the term itself might read, and later took from these the variables of the first copy: the wrong ones.
+So `a → q` was taken for `a → b`. It needs some 17,000 terms with sets of their own; the test's file has 70,000 terms and 2.9 MB. Mathlib gives 3.5 million numbers and has 27 million. I found it by reading the use of first copies once more for a smaller table (DESIGN.md 22), against the note at `Node::copy`, which says that it is
+known of both terms what they read. The second reader, who attacked that smaller table and hadn't been told, found it within the hour, with a file of its own, and the other way round too: K2 read past the end of its array where the first copy was the term that nobody knew. Now such a term is a copy of none, and none is one of it.
+A second place of that kind concerned files of 2^28 terms or more: variables have the number 2^28 − 1 for a first copy, and there a term has it too. Now they have their own there.
+
+*No check showed it.* None of our files, broken or random, came near that limit, and the build with small limits left this one as it was. It shrinks it now, and so do the reader's unit tests. But that alone wouldn't have been enough: 569 small files, the Arena's and ours, all get the right verdict from the unrepaired program with hardly any numbers,
+for hardly one of them has a term that reads so far.
+
+**Whether K2 finds a right declaration wrong, 2026-12-28, 18:50.** That is what shows it. K0 is asked then, so no verdict tells of it, but it means that K2 had a wrong value. `ORLEANS_SLOW=1` names each with the reason. In Lean's library and in Mathlib K2 finds none wrong: all that it leaves it isn't asked about. `tools/right-copies.sh` writes copies that
+are still right, with 33 to 132 binders pushed in between a declaration's own, with a place under 40 or 140 binders more at as many values, with constants or numbers in `let`s, with `max u u` for `u`, and counts again. Of 6,445 copies of `Init`'s with binders pushed in the version in the Arena finds 20 wrong, the unrepaired one with small limits 394, and the
+repaired one none with either limits. The variables have to stand once at the file's beginning, as in an export: with copies that brought their own nothing showed. Copies with a mistake in them didn't show it either, 38,632 of them: K2 has to come to the one wrong value that makes the statement true.
+
+**Orleans in Rust, with every sum and every index checked, 2026-12-28, 19:50.** Rattle's build checks neither overflow nor bounds, and the proofs of all but `orleans_nat` are open. So a program of 45 lines turns the sources into Rust, by some two dozen replacements of text and a small crate for what only Rattle's library has, and `cargo` builds that with its own checks. (The pointers in `Pages` and in the
+reader's rows go unchecked there too, and huge pages and `readahead` are left out.) It checks Mathlib in 23 s with five threads and Lean's library in 4 s, on the Mac itself, without Docker. Mathlib, Lean's library, 164,677 right copies from that, and 4,687 small files as usual, by both kernels, with everything offered early, with 40 numbers for sets
+and with small limits: no sum and no index fails, and every verdict is Rattle's. Of 143,000 random statements about open terms K2 accepts none that K0 refuses. The second reader wrote the translator to find the fault above without the machine that we share. It stays outside the repository for now.
+
+*It also counts cycles.* The VM hides the processor's counters and macOS shows them (`/usr/bin/time -l`): instructions repeat within 0.1%, cycles within 2%, also beside other work. Rust's build takes a third more instructions than Rattle's with its profile, so this compares two designs and says nothing of Orleans's own time. Two things that only instructions had said hold for cycles too
+(one round each, with a trial build that has a smaller table of copies). With eight threads on Mathlib, sessions of 2^18, 2^17, 2^16 and 2^15 values take 261, 260, 262 and 272 G cycles, so their length hardly matters. And eight threads need 261 G where two need 200, for 213 and 206 G instructions:
+the threads are in each other's way at the memory.
+
+**Three verdicts that are still not Lean's, 2026-12-28.** In format 3.1 with `--lean=format` a file whose `Nat.zero` or `Nat.rec` is marked unsafe is refused, for it isn't Lean's own then; Lean 4.37 accepts it. A file of format 3.2 whose header has an unknown key before its format is declined, where Lean 4.38 refuses it (`first_line_is_3_2` in `read.rt`). And a constructor or a recursor in another type's record makes a file of format 3.1 declined, whether Lean 4.37 finds it right or not.
+
 **The way a file is read, and the types in blocks, 2026-12-28, 13:00.** Two changes that stood on branches since the night go into the next version, which follows the one of the next paragraph. One light thread asks the disk ahead, and the eight others read for themselves (DESIGN.md 18.2). And K0
 asks K2 first for the types of constructors and recursors (DESIGN.md 21). The user decided that they needn't wait for Astra's review if every check passes. A third Claude had read both for faults. It found no way to a false statement. It found that a true equation with a number too large for Lean gets through in an
 inductive type as well: 13 of the 46 files that it made for that are accepted (DESIGN.md 17.8). On Mathlib this version takes 156.0 G instructions with two threads, where the one in the Arena (`ece6885`) takes 168.8.
 
-*Timed with the file from the disk*, 12:23 to 12:33, eight threads, in a container with 8 processors and 16 GB, which other files had filled before each run, as in the Arena. The means of nine rounds for Mathlib and four for `cslib`, by the clock that doesn't jump (AGENTS.md):
+*Timed with the file dropped from the container's memory*, 12:23 to 12:33, eight threads, in a container with 8 processors and 16 GB, which other files had filled before each run, as in the Arena. The means of nine rounds for Mathlib and four for `cslib`, by the clock that doesn't jump (AGENTS.md). BLean
+found afterwards that only the first such run on this Mac comes from the real disk, and later ones probably from macOS's own memory below the VM. So the pull request's words "coming from the disk" say too much:
 
 | | `ece6885` | this version | and what has been read goes back to Linux |
 | --- | --- | --- | --- |
@@ -1726,6 +1757,39 @@ no order, so that Linux has to move others for each huge page (`scattered`). Mat
 | huge pages refused, by row | 578, 498, 421 | 0, 3, 13 | 16, 28, 13 | –, 475, 672 |
 
 The first is quicker in every one of the 28 rounds, by 0.46 ± 0.04 s or 3%, and stays. The second saves nothing more, so it is left out. `ad8dbb4` itself takes 15% less time here than `ece6885`. With four processors nobody waits for the disk, so that is processor time: 8 to 10 s of 64 to 70.
+
+**What the Arena measured of the version with the repair, 2026-12-29, 00:31** (`0f89275`, version 2026-12-28.3, pull request 654, merged at 00:24). All 502 tests with one right answer are right. `mathlib`: 6.35 s, 165.0 G instructions, 47.4 s of processor time, 5.36 GB: 3rd by time after PluPlu (3.94) and Corn (5.74), and 6th by the Arena's rule.
+*Giving the file back didn't save Linux's work there*, against what GitHub's runners said. Linux took back 206,000 pages and not 1,829,000, but it worked 10.2 s until the file was read, where it had been 9.9. It refused 2,719 huge pages of 4,050. Threads waited 9,689 times for one, 8,924 times in vain, and 6.0 s in all for pages. So the time goes into looking for huge pages,
+and room alone doesn't make them. That the run was 1.1 s faster has another cause, or is chance: the program itself took 36.4 s, where it had been 42.9. What to try next is PluPlu's way: ask for huge pages only as far as `/proc/buddyinfo` has them ready. (PluPlu takes 30.4 s of processor time in the same run of the Arena.)
+With 165.0 G we are 4.9 G before PluPlu, so the small table (3.7% more) would cost that place.
+
+**Huge pages only if they are ready, timed on GitHub's runners, 2026-12-29** (branches `pages-ready`, `rows-on-small-pages`, `copies-by-rows-2`; `tools/trial` on branch `trials`). The version in the Arena against three trials. `ready`: an array gets huge pages only if
+`/proc/buddyinfo` has as many and 128 more. `rows`: the terms' rows never ask. `table`: the small table of copies. Seconds against the version in the Arena in the same round, on `mathlib` with four threads:
+
+| memory before the run | rounds | `ready` | `rows` | `table` | the Arena's version: refused, waited for |
+| --- | --- | --- | --- | --- | --- |
+| full, free pages side by side | 8 | +0.99 ± 0.06 | +0.81 ± 0.05 | +0.02 ± 0.06 | about 1, 150 |
+| full, read in no order | 8 | +0.68 ± 0.07 | +0.34 ± 0.05 | −0.33 ± 0.09 | 18, 370 |
+| 1,100 free and 5,000 cached pages held in place | 4 | −0.63 ± 0.25 | −0.91 ± 0.41 | −1.11 ± 0.47 | 840, 5,200 |
+| 1,100 and 12,000 held in place, on three machines | 12 | **−4.25 ± 0.16** | −3.60 ± 0.20 | −2.31 ± 0.20 | 2,060 to 2,310, 8,900 to 9,700 |
+
+The last row is most like the Arena (2,719 refused, 9,689 waited for), and there the Arena's version takes 17 to 24 s. What it saves is Linux's work: 11.5 s of 16 to 23. In the Arena that work is 10.2 s in all, on eight threads, so the gain there has to be smaller than here. *Where Linux can make huge pages, asking for them is worth 5 to 7%*,
+so `ready` loses on a machine with little memory that isn't broken up. The earlier trials (28 December) had only the first two rows' memory, which is why they said nothing about this.
+A pipe of a user whose pipes hold 16,384 pages has room for two more pages at most, and a write into it then waits for ever: that held up one job for 80 minutes.
+
+**The checks of `ready`, 2026-12-29, 05:04** (`b29aa3c`, whose program is byte for byte this one's). The whole set, all 26 steps, with seed 105, and none was left out: nothing is accepted that wasn't before. Instructions on Mathlib with two threads: 155.9 G, as before. A build that never gets a huge page accepts Lean's library, `mathlib`, `cslib` and
+`navier-stokes-euler` too. Timed again as `b29aa3c`: with memory as in the table's last row 3.7 to 4.2 s less of 22 to 23 on each of three machines, quicker in all 12 rounds; with empty memory +0.07 ± 0.07 s in 5 rounds.
+Two things came up. The test for the count of ready pages found that the zone `DMA32` was read as a number, before the checks. And `ORLEANS_PATIENCE=1` with K2 first by Lean 4.37's rules refuses one file (`lifted`) that any longer patience accepts, in `0f89275` too: it uses `Quot.lift` before the declaration of `Quot`, so Lean's replay and K0 alone refuse it, and its statement is true.
+
+**The small table together with that, 2026-12-29, 19:15** (`0ee7564` on `table-and-pages` against `51edb40`, GitHub's runners, two machines each, 6 rounds each). With memory as broken up as the Arena's: −0.44 ± 0.07 and −0.65 ± 0.10 s of 15.3, or 3 to 4%. With empty memory: +0.05 ± 0.12 and +0.25 ± 0.07 s of 14. So most of the 2.3 s that it saved alone was the search for huge pages, which `ready` ends too.
+It isn't proposed: 3.7% more instructions would cost the place before PluPlu.
+
+**Four checkers on one machine, 2026-12-29, 19:00** (the VM, 8 threads, files in memory, plenty of it free, median of 8 rounds; timed by PluPlu's session). `0f89275` takes 8.01 s on `mathlib` and 2.86 on `cslib`, BLean 10.50 and 3.93, LeanOx 29.70 and 11.15. In the Arena PluPlu stays the one to follow, by processor time.
+
+**The checks of the version with the repair, 2026-12-28, 22:32** (`f62c476`; later commits change tests, tools and notes only). The whole set, all 24 steps, ran from 18:42 to 19:58. On Mathlib with both kernels it had met its time limit, so that ran again with four threads until 20:05. Nothing is accepted that Lean refuses but for the true equations above and three files
+on which Lean ends with "deep recursion detected". The Arena's 505 tests as of `0f1680b` have no wrong outcome, whether everything is offered to K2 early or not. Of 432,957 changed copies of Lean's library and 6,889 of `Init` K2 accepts none that K0 or Lean refuses. (On one, of `Nat.extendedGcd_zero_left`, Lean hadn't ended after seven minutes. K0 leaves it undecided, and K2 doesn't accept it.) In 197,594 right copies K2 finds none wrong.
+Of 3,544 files of others and of ours 40 end otherwise than with `ad8dbb4`, each because of a change that is described here, in six ways of running Orleans; the first reader's 28 sets, 91,678 files, in three, all end as with that. 8,000 slow equations between numbers get Lean's verdict, and so do 16,000 small files with changed lines, but where Orleans declines.
+With two threads Mathlib takes 156.0 G instructions, as before.
 
 **The checks of this version, 2026-12-28, 14:17.** The whole set of checks ran on this very program, all 24 steps, from 12:34 to 13:57 with a pause for PluPlu's timing, and nothing is accepted that Lean refuses but for the true equations above. The Arena's 505 tests as of `0f1680b` have no wrong outcome, whether everything is offered to K2 early or not.
 3,409 files of others (con-leche, pestka, con-ron, pestycyd, Gruszka, the reports about Lean's kernel, literals made with themselves) get the verdict of `0ef2d6a` in six ways of running Orleans, and the first reader's 28 sets, 91,678 files, in three.
@@ -1770,6 +1834,16 @@ What stays open is Lean's as well: an axiom counts for what it says. A file that
 - A `partial` definition called like one of the quotient's four constants is left out in format 3.2, as Lean's replay does.
 - In format 3.1 a recursor that stands in another type's record is declined. Lean goes by the names there, and we refused it.
 - A byte below 0x20 in a string refuses the line in format 3.1 too, as Lean 4.37's reader does. In the first line, which that Lean doesn't look at, it makes the file declined.
+  A second reader found on the same day, at 16:09, that this has to hold for a key too that nobody asks for (in format 3.2 the header has such), that Lean 4.37 refuses such a key when it comes twice, and that it reads U+FFFD where bytes aren't UTF-8. So we said yes to
+  `"<0xff>" = String.ofList [Char.ofNat 7]` and Lean no. A file of format 3.1 that isn't UTF-8 is declined now.
+  Then we changed one or two lines of small honest exports at random, as JSON (odd bytes, escapes, keys twice, missing or foreign, numbers, brackets, lines) and asked Lean and Orleans about each file. We refused a file of format 3.1 for an
+  unknown key in its first line, which Lean 4.37 doesn't look at: declined now. The second reader found four more: that Lean's JSON parser takes no more than 10,000 levels within each other and no exponent above 100,000; that we refused an axiom with a `rules` that weren't a recursor's,
+  because we read a key by what it means elsewhere; and that Lean ends with "too many bound variables" on a variable of 1,048,575, where we had room for 24 bits. All are repaired with `680ebbf`. Of 48,000 such
+  files of format 3.1 and 16,000 of 3.2 none has a verdict against Lean's any more; of 8,000 of the latter `ad8dbb4` accepts 12 that Lean refuses, each for a control byte in a key of the header.
+- The second reader's last find, repaired at 17:20: K0 refused some true equations that Lean accepts, in both formats and in every version so far. Two sums that take more than 512 steps to compute are first compared by their arguments, which Lean doesn't do. If that met a power
+  past Lean's limit, K0 refused the declaration for it, though Lean never makes the power where a function drops it. K2 gives such a declaration up. Now a refusal within this guess counts for nothing (`good_powers_dropped`, and 18 files of the reader's with Lean's verdicts).
+  None of our checks had such an equation, so `tools/slow-numbers.sh` makes them at random. Of 6,469 true ones that Lean accepts, `ad8dbb4` refuses 605, in both formats alike. With the repair 20,300 equations, a third of them false, all have Lean's verdict.
+- An `Eq` whose constructor has the unsafe mark, which Lean 4.37 passes over, is declined.
 - By Lean 4.38's rules only a type with one constructor counts as a structure.
 
 **The quotient's record was taken for checked, 2026-12-28, 08:53.** While a file arrives, K2 takes its definitions and theorems one by one, and the plan then marks their records as done. By Lean 4.37's rules a file's `Quot.mk`, `Quot.lift` and `Quot.ind` stand where the `quot` record stands, whatever they are. If one of them was a definition, K2 took it, and
@@ -1798,6 +1872,9 @@ of the elliptic curves' formulas took 105 ms for 44,000 evaluations, half of it 
 Arena's `gf3-matrix-product` takes 3.4 s of processor time, not 4.9. The other difference is inductive types, which K0 checks: 2.0 s of the 62 for those of 0.2 ms or more. K0 goes through the types of a
 structure's fields three times from nothing, as Lean does: for the constructor, for each field, and for the recursor made from them.
 
+**A product of a long number by a short one, 2026-12-28, 15:46.** `gf3-matrix-product` multiplies matrices of 781 by 781 whose columns lie in numbers of 610,000 bits: 9,531 words, some 781 of them not zero, by a row of 13. The product went through the shorter
+factor, and so 13 times through all of the longer. Now it goes through the one that makes less work, and passes over zero words (`orleans_nat::mul_school`, proved like the rest): 5.95 s and not 8.13, on one thread of a busy machine. Other files multiply no such numbers.
+
 **Small changes that don't show, 2026-12-27, 23:03.** Eight builds in turn, Mathlib from memory, seven rounds, seconds of processor time as the mean of the best four: the base 69.0; without classes 64.5; sessions of 2^17, 2^16,
 2^15 and 2^14 values 67.1, 65.5, 65.0 and 66.6; an application that knows the first copy of its argument 65.7; that with four more small changes 66.3. All are quicker than the base, the smallest as much as the largest. So the base was
 unlucky, or lies badly in the memory for code, and none of them has shown that it is worth its lines. Nor does it help to check only large declarations while the file arrives: with those of 64, 256 and 1,024 rows or more, Mathlib at 1.3 GB a second
@@ -1805,6 +1882,9 @@ takes 9.5 to 10.2, 9.5 to 9.8 and 10.1 to 10.7 s, and 9.0 to 9.9 with all.
 Three more on 28 December, on one or two threads and beside other work: a mark at each application whose head is a constant, so that the constant's own row needn't be read (checking takes 57.4 and 55.9 s, and 56.6 and 57.0 without), a look over a declaration's rows before it is checked (58.3 and 60.1 s),
 and a look over the parts of the next 64 applications before their rows are made (reading takes 7.10 s, and 7.16 without, for 0.7% more instructions). The machine code shows the waiting at just these reads, but the processor already does other work meanwhile. By the new order of the
 records, sessions of 2^17, 2^19 and 2^20 values take 1.8% more, 1.0% and 1.7% fewer instructions than those of 2^18.
+Three more on the evening of 28 December, by the processor's own counters on the Mac, with the sources translated to Rust. A function whose result has one type whatever its arguments are keeps that type (branch `kept-results`): Lean's library takes 29.0 G instructions with it and without, and only `beta-ladder` an eighth
+less, so it is left. The rows of the next 32 applications' parts are read before they are needed: the reader takes 59.2 G cycles on Mathlib, and 58.8 without. And copies are looked for only in the row right after the newest part, with no table (on the branch with the small table): the reader takes 47.3 G cycles and not 58.8,
+but K2 then evaluates more, and reading and checking together take 245.9 G instructions and not 205.2, and 235 G cycles and not 208. So the table earns its place.
 
 **What K2 does on Mathlib, counted, 2026-12-28, 08:00.** It evaluates 110.6 M applications: 33% while something is unfolded or a recursor goes on, 25% are what has to be checked, 23% types of results, 6% terms to compare, 6% wanted
 types, 5% go down into functions. Of the 92.5 M values that it makes 7.8% are proofs. A check asks for 12.5 M comparisons, and they take 40% of the time: 6.3 of 14.0 s are equations with variables, 5.8 other types with
@@ -1833,23 +1913,39 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 the Arena, the table gets them for its four seconds, and the rows, which everything reads until the end, get small ones. Giving memory back shows too: from the verdict to the end of the process our VM takes 36 ms with huge pages and 274 with
 small ones, and the Arena 109. Of the 13 million terms of `Lean.ndjson` 58% are in proofs only, and nothing after the proof names them. A store that forgets them would be less than half as large; Corn needs 0.7 GB.
 
-**Lean's kernel after 4.38.0-rc2**, read on 28 December up to `06736177e9`: 18 commits. Orleans follows rc2, and so has none of the three that change a verdict:
+**Lean's kernel after 4.38.0-rc2**, read on 28 December up to `af6fc3207d`: 20 commits. Orleans follows rc2, and so has none of the three that change a verdict:
 
 - #17319 hides the value of a `have` (a `let` with `nondep`) from its body, so it is checked as a function applied to that value. Our terms keep the mark (`NONDEP`), and neither kernel looks at it.
 - #17291 takes metadata out of a nested occurrence's parameters before it looks for the auxiliary type. With it, `leanexport` writes terms apart that differ only in this mark or in a binder's name or kind.
 - #17366: an auxiliary type has no projections, is impredicative if the block or the type that it copies is, and eliminates into every universe only if both do. That is one line in `inductive.rt`.
 
 The others are for speed. Two of them are ideas that K0 hasn't: variables are used again for binders with equal types (#17517), so that what was found under one binder counts under the next, and an application's arguments are checked before anything is put into its type (#17516). K2 does both
-by its nature.
+by its nature. #17620 doesn't replace universe parameters by themselves. In K2 all constants that are used at their own parameters share the checked declaration's substitution already, and K0 has too little of Mathlib left to gain by it.
+The newest, #17621, takes the type of a term that was checked already where only its type is wanted. K0 still has the two tables apart, as rc2 has them. K2 has one type for a value, checked or not.
+
+**slean up to `1b29183468` and Gruszka up to `a2746bb`**, read the same day: 29 commits in slean's kernel since the last review, two in Gruszka. None changes a rule for an export, and there is nothing to port. Gruszka now keeps the type of a checked application under its value, so that another term with that value isn't checked again (`8ff97c5`). K2 does so from the start: it checks values, and marks them (`OK`). What they repaired, held against Orleans:
+
+- *A file's own `Nat.add` that gets longer at each step* took slean 7 minutes, and a `Nat.brecOn.go` that calls itself 22 GB (`64cbc31288`). It ran the operations to see whether they are Lean's. Orleans goes by the prints of `pins.rt`, and slean now has such a table too (`c8fea6a538`).
+- *Two theorems that prove each other*, each in a module where the other one is right (`0c2aba26d1`), and definitions that unfold to themselves (`637d19439f`). A file has one declaration of a name, the plan refuses circles, and partial definitions are left out as in Lean's replay.
+- *Right proofs refused* for too many steps, because a normal form wasn't kept for the terms that led to it (`6ba65cb710`). Nothing in Orleans refuses for the number of steps: K2 gives up after so many, and K0 puts a record off until no other waits, but then goes on to its end.
+- *Two lists of levels with one name* past 2^30 words (Gruszka). Ours have their limit where they are made, in the reader, the store and K0.
+
+**What the Arena measured of huge pages only if they are ready, 2026-12-30, 00:29** (`51edb40`, version 2026-12-29.1, pull request 667, merged at 00:23). No verdict changed. `mathlib`: 6.00 s where it was 6.35, 43.9 s of processor time
+where it was 47.4, 165.0 G instructions, 5.37 GB. Until the file was read Linux worked 5.9 s, not 10.2, though all pages are small now: 57 huge ones were given and 6 refused, where 2,719 had been refused. The two runs were on different machines, this one with
+a last cache of 32 MB and the one before with 96, so the difference isn't the change's alone. Orleans is 3rd by time, after PluPlu (5.10) and Corn (5.74), and 7th by the Arena's ranking, for PluPlu now needs 155.7 G.
+
+**slean up to `405d645945`, Gruszka up to `ab10c2b`, Lean's kernel up to `67213c7801`**, read on 30 December: nothing changes a verdict on an export. Lean's four commits are for speed: #17629 takes a projection's type from the constructor's text at once, without a normal form for each parameter
+and field, which K0 could follow. slean now runs a closed `Bool` as a program (`rules/`, with a proof that its `true` is right), after its kernel has spent as much on the question as on all of the check before it. That is what branch `cases-3` is for here (section 20 of DESIGN.md there).
+Its reader takes a file with N threads and not 2 N + 4: 15.4 s of processor time became 11.3 with eight threads, on its authors' machine.
 
 ### Next
 
-1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena: 7.52 s on a slow machine that day, 6.00 s the run before, where Corn takes 5.74 and PluPlu 5.80. What decides is processor time, 54 s to Corn's 36. 13 of ours are Linux's, on a machine
-   with hardly any free memory (above). Since `ad8dbb4` the threads read the file themselves, and then what has been read goes back to Linux. The rest goes to memory that isn't in a cache, a quarter to the reader.
+1. **Time and instructions on `mathlib`**. By time Orleans is 3rd in the Arena with 6.00 s, where Corn takes 5.74 and PluPlu 5.10. What decides is processor time, 44 s to Corn's 36 and PluPlu's 39. 6 of ours are Linux's, on a machine
+   with hardly any free memory (above). Since `ad8dbb4` the threads read the file themselves, and in the version after it what has been read goes back to Linux. The rest goes to memory that isn't in a cache, a quarter to the reader.
    Corn keeps a term in 4 bytes, where we have 24, and begins anew after 24,576 values, where we do after 262,144. It needs 291 G instructions, and each takes 40% of the time of ours.
-   The Arena ranks by instructions: at 178.4 G Orleans is 7th, behind PluPlu (173.0) and before lean-jl (178.7). The place after PluPlu's needs less than doppio's 99.1 G. With the file in memory and one thread 162 G: 30 G are the
+   The Arena ranks by instructions: at 165.0 G Orleans is 7th, after PluPlu (155.7), and the place after that needs less than doppio's 99.1 G. With the file in memory and two threads 156 G: 29 G are the
    reader's, 9 G K0's on inductive types, the rest K2's.
-   Next: a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
+   Next: 10 G instructions fewer, which gives 6th place back, and less waiting for memory in the reader and K2. First copies with 0.13 GB of tables and not 2 (section 22 of DESIGN.md on branch `copies-by-rows-2`) save only 3 to 4% beside the change above and cost 3.7% more instructions, so not as they are. Then a file read without filling Linux's cache (UPSTREAM.md), and a set of a constant's universe parameters. K2 checks the types within inductive blocks too now, and all that K0 still does for them is 2.3 of 156 G. So recursors that are compared with the constructors, as lojok does, and not generated, could save 1.4% at the very most: not worth the code that soundness would rest on.
    An application's text and row in one step is lojok's way and takes 63 instructions, where ours are 171. It fits one thread. With chunks decoded side by side a third of a chunk's operands are in the chunk before it, so the rows would have to be made one chunk after another.
 2. **Format 3.2 and Lean 4.38**: done but for the edges. A spec reader for a
    refused line (RFC 8259 and the schema), so every malformed file is a
@@ -1864,8 +1960,8 @@ by its nature.
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
 6. **Proofs by computation**: of the 63 s that all of the Arena's tests take there, 23 s are eleven small files in which one proof runs a program (`reachability`, `perf/magma-…`, `perf/gf3-matrix-product`,
    and six wrong ones). K2 makes a value for every step of it, and gives most of them to K0. A trial machine that evaluates closed terms in a heap of its own takes `perf/magma-list-deep-n36` from 40 s to 9, and
-   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). It waits for
-   Astra's review.
+   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). Astra's
+   review is suspended since 29 December, so it can land once all checks and a reader who didn't write it find nothing.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: both Leans' exports are in the container and accepted, by K0 alone too. K0's memory on it is 11.6 GB with four threads, too much for the Arena's machine if it ever had to do all.
 9. `rat run --with FILE` is in rat's `main`: try it on Mathlib's file, and see what `tools/bench.sh` can

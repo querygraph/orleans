@@ -16,6 +16,10 @@
 //! after it an application of it. The threads come to those words in the file's order, eight to a
 //! line of the cache, and the table is half as large.
 //!
+//! A term of which nobody knows what it reads is a copy of none, and none is one of it: K2 keeps a
+//! function by its first copy and the values of the variables that this one reads. So it is for a
+//! variable past `Set::MOST`, and when the table of sets is full, which only a file made for that does.
+//!
 //! Terms that read variables are made of others here, so none of them is a file's first row,
 //! whose id is 0.
 
@@ -169,6 +173,13 @@ impl Copies {
         unsafe { &*(self.after.add(id) as *const AtomicU64) }
     }
 
+    /// What stands for a variable's first copy: each is a copy of each.
+    #[inline(always)]
+    pub fn of_variable(&self, id: u32) -> u32 {
+        // Without a table there may be so many terms that one has that id.
+        if self.on { ANY_VARIABLE } else { id }
+    }
+
     /// The first copy of an application `id`, whose parts are `f` and `x`. Both masks are exact.
     #[inline(always)]
     pub fn of_app(&self, id: u32, mask: u32, f: Node, x: Node) -> u32 {
@@ -193,6 +204,10 @@ impl Copies {
 
     /// `of_binder` for the same.
     pub fn of_deep_binder(&self, id: u32, node: &Node, t: Node, b: Node, t_reads: Option<Set>, b_reads: Option<Set>) -> u32 {
+        // Its mask is 0 if it reads nothing, or nobody knows what.
+        if node.mask == 0 {
+            return id;
+        }
         let (Some(t_reads), Some(b_reads)) = (t_reads, b_reads) else { return id };
         let outside = b_reads.outside();
         self.look_deep(id, t_reads.with(outside), binds(node), t.copy, b.copy, t_reads, outside, b_reads.has(0) as u64)
@@ -538,6 +553,7 @@ mod tests {
         assert!(row(607, 7, 700, 1, 2) == 701 && row(608, 700, 7, 2, 4) == 606);
         let mut disabled = Table::new(ANY_VARIABLE as usize);
         assert!(disabled.copies().look(40, 1, APP, 1, 2, 1, 0, 0) == 40);
+        assert!(disabled.copies().of_variable(40) == 40 && t.of_variable(40) == ANY_VARIABLE);
     }
 
     #[test]

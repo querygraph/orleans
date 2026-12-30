@@ -2511,10 +2511,10 @@ impl Heap {
     #[inline(never)]
     fn closure_deep(&mut self, tag: u32, t: &Node, sub: u32) -> u32 {
         let Some(set) = self.sets.of(t) else {
-            // All that it may read, which are the frame's own last places.
+            // All that it may read, which are the frame's own last places. Such a term has no first copy but itself.
             let loose = t.loose() as usize;
             self.left -= loose as i64 >> COPIED;
-            return self.make_run(tag, self.of_copies(t), sub, self.top - loose, loose, true);
+            return self.make_run(tag, self.number_of(t), sub, self.top - loose, loose, true);
         };
         let n = set.count() as usize;
         self.left -= n as i64 >> COPIED;

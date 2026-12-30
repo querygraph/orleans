@@ -1,12 +1,17 @@
 /* Writes an export of format 3.2 anew, with changed copies of its definitions and theorems beside them.
  *
- *   changed-copies IN OUT SEED COPIES [EVERY [ONLY]]
+ *   changed-copies [-p | -r] IN OUT SEED COPIES [EVERY [ONLY]]
  *
  * Behind each EVERYth definition or theorem come COPIES copies of it, each with a name of its own, `NAME.orleansCopyNkK`, and one change.
  * N is the copy's number and K the kind of the change. All else stays as it is, but for the numbers of names, levels and terms, and nothing uses
  * a copy. So each copy is a question by itself: is this declaration right? tools/changed-copies.sh asks Orleans' kernels and Lean's.
  *
  * ONLY is a file with the numbers of the copies to write, one a line. With the same SEED these are the same copies, and the others are left out.
+ *
+ * With -p the copies are padded, and called `NAME.orleansPaddedN`: 33 to 132 binders more stand among those that the type and the value begin with. That is still
+ * right, and what a term says of the variables before them it says past the 32 that a mask has room for. Where a file has such copies, only they are changed.
+ *
+ * With -r all changes are of kinds after which a declaration is still right.
  *
  * Changes in one place of the type or the value:
  *   1  another argument, which the same function has somewhere else
@@ -26,6 +31,9 @@
  *  19  a level too few or too many for a constant
  *  21  the place under 40 or 140 binders more, with values for them: this is still right
  *  22  the same, with a variable that doesn't follow
+ *  23  the place in a `let` whose variable it doesn't name: this is still right
+ *  24  a level said in another way, `max u u` for `u`: this is still right
+ *  25  the place's constants, 40 at most, by variables of `let`s around it: this is still right
  * Changes in every place:
  *  14  a constant for another of its type
  *  15  a number for another
@@ -55,9 +63,11 @@ typedef uint64_t u64;
 #define WIDE 20000
 
 enum { BEFORE, ARGUMENT, CONSTANT, VARIABLE, NUMBER, SWAPPED, A_SORT, NO_FUNCTION, LEVELS, DOMAIN, FIELD, STRUCTURE, TEXT, NO_LET, CONSTANTS, NUMBERS, NEW_LEVEL,
-       ITSELF, PARAMETERS, COUNT, THEOREM, WRAPPED, UNWRAPPED, KINDS };
+       ITSELF, PARAMETERS, COUNT, THEOREM, WRAPPED, UNWRAPPED, IN_LET, SAME_LEVEL, LIFTED, KINDS };
 /* How often each is tried, beside the others. */
-static const u8 WEIGHT[KINDS] = {3, 10, 10, 10, 4, 8, 5, 4, 6, 6, 4, 2, 3, 3, 8, 3, 8, 1, 2, 2, 3, 5, 4};
+static const u8 WEIGHT[KINDS] = {3, 10, 10, 10, 4, 8, 5, 4, 6, 6, 4, 2, 3, 3, 8, 3, 8, 1, 2, 2, 3, 5, 4, 2, 2, 3};
+/* Those that keep a declaration right. */
+static const u8 RIGHT[] = {WRAPPED, IN_LET, SAME_LEVEL, LIFTED};
 
 enum { OTHER, BVAR, SORT, CONST, APP, LAM, PI, LET, PROJ, NAT, STR };
 
@@ -112,6 +122,8 @@ static Next next = {0, 1, 1};
 /* By a new number: how many of the variables around it a term may name. */
 static u32 *loose;
 static u64 loose_room;
+/* The variables that padded copies name, by new numbers: they stand at the file's beginning, once for all, as an export has them. */
+static u32 shared[512], share_count;
 
 /* The output. No copy is as long as the room. */
 #define ROOM (1 << 24)
@@ -194,6 +206,7 @@ static u32 loose_in(u8 kind, u32 a, u32 b, u32 c) {
 /* Writes a term whose parts have these new numbers, and gives its own. */
 static u32 make(u8 kind, u8 info, u32 a, u32 b, u32 c, u32 d) {
     static const char *const BINDER[4] = {"default", "implicit", "strictImplicit", "instImplicit"};
+    if (kind == BVAR && a < share_count) return shared[a];
     u32 id = new_number(loose_in(kind, a, b, c));
     switch (kind) {
         case APP:
@@ -282,6 +295,15 @@ static u32 make_level(u32 l) {
     return id;
 }
 
+/* A new level that is `l`, a number of the file, but doesn't say so. */
+static u32 make_same_level(u32 l) {
+    u32 id = next.levels++, way = below(4);
+    PUT("{\"il\":"), put_number(id);
+    if (way == 0) PUT(",\"imax\":["); else PUT(",\"max\":[");
+    put_number(way == 1 ? 0 : new_level[l]), PUT(","), put_number(way == 2 ? 0 : new_level[l]), PUT("]}\n");
+    return id;
+}
+
 /* The name of another constant of the same type, or NONE. With `at_levels` the file has it at the same levels. */
 static u32 like(const Node *x, int at_levels) {
     if (type_of[x->a] == NONE) return NONE;
@@ -307,6 +329,25 @@ static struct {
     } seen[1 << 16];
 } walked;
 
+/* The constants without levels that a place names, the first ones that the search meets, and for a name which of them it is, plus one. */
+static u32 lifted[40], lifts, *lift_of;
+
+static void find_constants(u32 t, int depth) {
+    const Node *x = &nodes[t];
+    if (lifts == sizeof lifted / sizeof *lifted || depth == DEEP || walked.count == WIDE) return;
+    if (x->kind == CONST) {
+        if (*levels_of(x) == ']' && type_of[x->a] != NONE && lift_of[x->a] == 0) lifted[lifts++] = t, lift_of[x->a] = lifts;
+        return;
+    }
+    if (x->kind < APP || x->kind > PROJ) return;
+    u32 at = (t * 0x9e3779b1u) >> 16;
+    for (; walked.seen[at].stamp == walked.stamp; at = (at + 1) & 0xffff) if (walked.seen[at].term == t) return;
+    walked.seen[at].term = t, walked.seen[at].stamp = walked.stamp, walked.count++;
+    find_constants(x->a, depth + 1);
+    if (x->kind != PROJ) find_constants(x->b, depth + 1);
+    if (x->kind == LET) find_constants(x->c, depth + 1);
+}
+
 static void begin_walk(int kind, u32 from, u32 to) {
     walked.kind = kind, walked.from = from, walked.to = to, walked.made = 0, walked.count = 0, walked.stamp++;
 }
@@ -315,8 +356,8 @@ static void begin_walk(int kind, u32 from, u32 to) {
 static u32 walk(u32 t, u32 inner, int depth) {
     const Node *x = &nodes[t];
     u32 is = new_term[t], a, b = 0, c = 0, of[MOST_LEVELS];
-    int n, moves = walked.kind == WRAPPED || walked.kind == UNWRAPPED;
-    if (moves ? loose[is] <= inner : x->kind == SORT || x->kind == BVAR || x->kind == STR || x->kind == OTHER) return is;
+    int n, moves = walked.kind == WRAPPED || walked.kind == UNWRAPPED || walked.kind == LIFTED;
+    if (moves && (walked.kind != LIFTED || x->kind == BVAR) ? loose[is] <= inner : x->kind == SORT || x->kind == BVAR || x->kind == STR || x->kind == OTHER) return is;
     if (!moves) inner = 0;
     u32 at = (t * 0x9e3779b1u ^ inner * 0x85ebca6bu) >> 16;
     for (; walked.seen[at].stamp == walked.stamp; at = (at + 1) & 0xffff) {
@@ -330,6 +371,7 @@ static u32 walk(u32 t, u32 inner, int depth) {
             is = make(BVAR, 0, x->a + walked.to - n, 0, 0, 0);
             break;
         case CONST:
+            if (walked.kind == LIFTED && lift_of[x->a] && *levels_of(x) == ']') is = make(BVAR, 0, inner + lifts - lift_of[x->a], 0, 0, 0);
             if (walked.kind != CONSTANTS || x->a != walked.from) break;
             if ((n = list_at(levels_of(x), of)) < 0) return NONE;
             for (int k = 0; k < n; k++) of[k] = new_level[of[k]];
@@ -364,9 +406,10 @@ static int fits(int kind, int n) {
     switch (kind) {
         case ARGUMENT: return x->kind == APP;
         case CONSTANT: case CONSTANTS: return x->kind == CONST;
+        case LIFTED: return x->kind >= APP && x->kind <= PROJ;
         case LEVELS: return x->kind == CONST && last_const[2 * (u64)x->a + 1] != NONE;
         case COUNT: return x->kind == CONST && *levels_of(x) != ']';
-        case NEW_LEVEL: return x->kind == SORT || (x->kind == CONST && *levels_of(x) != ']');
+        case NEW_LEVEL: case SAME_LEVEL: return x->kind == SORT || (x->kind == CONST && *levels_of(x) != ']');
         case VARIABLE: return x->kind == BVAR && around[n] > 1 && x->a < around[n];
         case NUMBER: case NUMBERS: return x->kind == NAT;
         case SWAPPED: return x->kind == APP && nodes[x->a].kind == APP && nodes[x->a].b != x->b;
@@ -376,7 +419,7 @@ static int fits(int kind, int n) {
         case FIELD: case STRUCTURE: return x->kind == PROJ;
         case TEXT: return x->kind == STR;
         case NO_LET: return x->kind == LET;
-        case WRAPPED: return has_nat;
+        case WRAPPED: case IN_LET: return has_nat;
         case UNWRAPPED: return has_nat && loose[new_term[path[n]]] > 0;
         default: return 0;
     }
@@ -393,12 +436,13 @@ static u32 change(int kind, int n) {
             return other == NONE || other == x->b ? NONE : make(APP, 0, new_term[x->a], new_term[other], 0, 0);
         case CONSTANT: return (other = like(x, 1)) == NONE ? NONE : new_term[last_const[2 * (u64)other]];
         case LEVELS: other = last_const[2 * (u64)x->a + below(2)]; return nodes[other].b == x->b ? NONE : new_term[other];
-        case NEW_LEVEL: case COUNT: {
-            if (x->kind == SORT) return other = make_level(x->a), make(SORT, 0, other, 0, 0, 0);
+        case NEW_LEVEL: case SAME_LEVEL: case COUNT: {
+            if (x->kind == SORT) return other = kind == SAME_LEVEL ? make_same_level(x->a) : make_level(x->a), make(SORT, 0, other, 0, 0, 0);
             if ((count = list_at(levels_of(x), of)) < 1) return NONE;
             u32 which = below(count), old = of[which];
             for (int k = 0; k < count; k++) of[k] = new_level[of[k]];
             if (kind == NEW_LEVEL) of[which] = make_level(old);
+            else if (kind == SAME_LEVEL) of[which] = make_same_level(old);
             else if (below(2)) of[count++] = of[which];
             else count--;
             return make_constant(new_name[x->a], of, count);
@@ -430,6 +474,20 @@ static u32 change(int kind, int n) {
             for (u32 k = 0; k < more; k++) is = make(APP, 0, is, value, 0, 0);
             return is;
         }
+        case LIFTED:
+            lifts = 0, begin_walk(LIFTED, 0, 0), find_constants(path[n], 0);
+            begin_walk(LIFTED, 0, lifts);
+            other = lifts ? walk(path[n], 0, 0) : NONE;
+            for (u32 k = lifts; k-- > 0;) {
+                const Node *y = &nodes[lifted[k]];
+                lift_of[y->a] = 0;
+                if (other != NONE) other = make(LET, 0, new_term[type_of[y->a]], new_term[lifted[k]], other, 0);
+            }
+            return other;
+        case IN_LET:
+            begin_walk(WRAPPED, 0, 1);
+            other = walk(path[n], 0, 0);
+            return other == NONE ? NONE : make(LET, 0, new_term[last_const[2 * (u64)nat_name]], new_term[another(&numbers, NONE)], other, 0);
         default: return NONE;
     }
 }
@@ -541,6 +599,7 @@ static u32 read_term(const char *l, const char *end, Node *x) {
         x->c = (u32)(us - text), x->d = (u32)((us - text) >> 32);
         return field(l, end, "\"ie\":");
     }
+    if (!memcmp(l, "{\"byteArrayVal\":", 16)) return field(l, end, "\"ie\":");
     int is_first = !memcmp(l, "{\"ie\":", 6);
     if (!is_first && memcmp(l, "{\"forallE\":", 11)) return NONE;
     u32 id = is_first ? (u32)number_at(l + 6) : field(l, end, "\"ie\":");
@@ -558,6 +617,7 @@ static u32 read_term(const char *l, const char *end, Node *x) {
         x->kind = NAT, x->a = (u32)at, x->b = (u32)(at >> 32);
     } else if (!memcmp(q, "\"strVal\"", 8)) x->kind = STR;
     else if (!memcmp(q, "\"sort\"", 6)) x->kind = SORT, x->a = number_at(q + 7);
+    else fail("this isn't for", "an export with metadata");
     return id;
 }
 
@@ -634,6 +694,64 @@ static int change_declaration(int kind, Declared *d, u32 before, Copy *copy) {
 
 static u32 made, tried, made_of[KINDS];
 static u8 *only;
+static int stays_right;
+
+/* Writes what a copy says, with this at the end of its name. */
+static void write_declaration(const Declared *d, Copy copy, const char *part) {
+    u32 id = next.names++;
+    PUT("{\"in\":"), put_number(id), PUT(",\"str\":{\"pre\":"), put_number(new_name[d->name]), PUT(",\"str\":\""), put(part, strlen(part)), PUT("\"}}\n");
+    if (copy.names_itself) {
+        u32 of[MOST_LEVELS];
+        for (int k = 0; k < d->count; k++) of[k] = as_level[d->params[k]] == NONE ? 0 : new_level[as_level[d->params[k]]];
+        copy.value = make_constant(id, of, d->count);
+    }
+    if (copy.is_def) PUT("{\"def\":{\"all\":["); else PUT("{\"thm\":{\"all\":[");
+    put_number(id), PUT("],");
+    if (copy.is_def && d->is_def) {
+        const char *hints = find(d->line, d->end, "\"hints\":");
+        put(hints, find(d->line, d->end, "\"levelParams\":[") - hints);
+    } else if (copy.is_def) PUT("\"hints\":{\"regular\":1},");
+    PUT("\"levelParams\":[");
+    for (int k = 0; k < d->count; k++) {
+        if (k) PUT(",");
+        put_number(new_name[d->params[k]]);
+    }
+    PUT("],\"name\":"), put_number(id);
+    if (copy.is_def) PUT(",\"safety\":\"safe\"");
+    PUT(",\"type\":"), put_number(copy.type), PUT(",\"value\":"), put_number(copy.value), PUT("}}\n");
+    made++;
+}
+
+/* The type and the value with binders more among those that both begin with. Whether there are any. */
+static int pad(const Declared *d, Copy *copy) {
+    u32 t = d->type, v = d->value, n = 0, both[DEEP][2];
+    for (; n < DEEP && nodes[t].kind == PI && nodes[v].kind == LAM; n++) both[n][0] = t, both[n][1] = v, t = nodes[t].b, v = nodes[v].b;
+    if (n == 0) return 0;
+    u32 at = 1 + below(n), more = 33 + below(100);
+    if (at < n) t = both[at][0], v = both[at][1];
+    begin_walk(WRAPPED, 0, more);
+    if ((t = walk(t, 0, 0)) == NONE || (v = walk(v, 0, 0)) == NONE) return 0;
+    u32 prop = make(SORT, 0, 0, 0, 0, 0);
+    for (u32 k = 0; k < more; k++) t = make(PI, 0, prop, t, 0, 0), v = make(LAM, 0, prop, v, 0, 0);
+    while (at-- > 0) {
+        const Node *p = &nodes[both[at][0]], *f = &nodes[both[at][1]];
+        t = make(PI, p->info, new_term[p->a], t, new_name[p->c], 0), v = make(LAM, f->info, new_term[f->a], v, new_name[f->c], 0);
+    }
+    copy->type = t, copy->value = v;
+    return 1;
+}
+
+static void write_padded(const Declared *d, u64 seed) {
+    char part[40];
+    snprintf(part, sizeof part, "orleansPadded%u", tried++);
+    state = (seed * 1000003 + tried) * 0x9e3779b97f4a7c15ull | 1;
+    next_random();
+    flush_out();
+    Next first = next;
+    Copy copy = {.is_def = d->is_def};
+    if (pad(d, &copy)) write_declaration(d, copy, part);
+    else used = 0, next = first;
+}
 
 /* Writes a changed copy of the declaration. `before` is the value of the one before it, or NONE. */
 static void write_copy(Declared d, u64 seed, u32 before) {
@@ -650,6 +768,7 @@ static void write_copy(Declared d, u64 seed, u32 before) {
     for (int k = 0; k < 60 && !is_made; k++) {
         /* A few times on other ways down for the same change. */
         if (k % 4 == 0) for (int left = below(total), j = 0; left >= 0; left -= WEIGHT[j++]) kind = j;
+        if (k % 4 == 0 && stays_right) kind = RIGHT[below(sizeof RIGHT)];
         used = 0, next = first;
         copy = (Copy){new_term[d.type], new_term[d.value], d.is_def, 0};
         is_made = change_declaration(kind, &d, before, &copy);
@@ -659,33 +778,16 @@ static void write_copy(Declared d, u64 seed, u32 before) {
         return;
     }
     char part[40];
-    int n = snprintf(part, sizeof part, "orleansCopy%uk%d", number, kind);
-    u32 id = next.names++;
-    PUT("{\"in\":"), put_number(id), PUT(",\"str\":{\"pre\":"), put_number(new_name[d.name]), PUT(",\"str\":\""), put(part, n), PUT("\"}}\n");
-    if (copy.names_itself) {
-        u32 of[MOST_LEVELS];
-        for (int k = 0; k < d.count; k++) of[k] = as_level[d.params[k]] == NONE ? 0 : new_level[as_level[d.params[k]]];
-        copy.value = make_constant(id, of, d.count);
-    }
-    if (copy.is_def) PUT("{\"def\":{\"all\":["); else PUT("{\"thm\":{\"all\":[");
-    put_number(id), PUT("],");
-    if (copy.is_def && d.is_def) {
-        const char *hints = find(d.line, d.end, "\"hints\":");
-        put(hints, find(d.line, d.end, "\"levelParams\":[") - hints);
-    } else if (copy.is_def) PUT("\"hints\":{\"regular\":1},");
-    PUT("\"levelParams\":[");
-    for (int k = 0; k < d.count; k++) {
-        if (k) PUT(",");
-        put_number(new_name[d.params[k]]);
-    }
-    PUT("],\"name\":"), put_number(id);
-    if (copy.is_def) PUT(",\"safety\":\"safe\"");
-    PUT(",\"type\":"), put_number(copy.type), PUT(",\"value\":"), put_number(copy.value), PUT("}}\n");
-    made++, made_of[kind]++;
+    snprintf(part, sizeof part, "orleansCopy%uk%d", number, kind);
+    write_declaration(&d, copy, part);
+    made_of[kind]++;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5) fail("IN OUT SEED COPIES", "[EVERY [ONLY]]");
+    int pads = argc > 1 && !strcmp(argv[1], "-p");
+    stays_right = argc > 1 && !strcmp(argv[1], "-r");
+    argc -= pads + stays_right, argv += pads + stays_right;
+    if (argc < 5) fail("[-p | -r] IN OUT SEED COPIES", "[EVERY [ONLY]]");
     struct stat st;
     int in = open(argv[1], O_RDONLY);
     if (in < 0 || fstat(in, &st)) fail("can't read", argv[1]);
@@ -709,7 +811,9 @@ int main(int argc, char **argv) {
     nodes = many(lines, sizeof(Node), 0), levels = many(lines, sizeof(Level), 0);
     new_term = many(lines, 4, 0), new_name = many(lines, 4, 0), new_level = many(lines, 4, 0);
     last_args = many(lines, 8, 0xff), last_const = many(lines, 8, 0xff), as_level = many(lines, 4, 0xff);
-    type_of = many(lines, 4, 0xff), named = many(lines, 4, 0xff), also_named = many(lines, 4, 0xff);
+    lift_of = many(lines, 4, 0), type_of = many(lines, 4, 0xff), named = many(lines, 4, 0xff), also_named = many(lines, 4, 0xff);
+    u8 *padded = many(lines, 1, 0);
+    int some_padded = 0;
     memset(variables, 0xff, sizeof variables);
     u32 count = 0, before = NONE;
     u64 before_params = 0;
@@ -724,6 +828,7 @@ int main(int argc, char **argv) {
         if (!memcmp(l, "{\"in\":", 6)) {
             id = (u32)number_at(l + 6), new_name[id] = next.names++;
             if (find(l, stop, "{\"pre\":0,\"str\":\"Nat\"}")) nat_name = id;
+            if (find(l, stop, "\"str\":\"orleansPadded")) padded[id] = some_padded = 1;
         } else if (!memcmp(l, "{\"il\":", 6)) read_level(l, stop);
         else if ((id = read_term(l, stop, &x)) != NONE) {
             if (id >= lines) fail("a term's number is", "too large");
@@ -734,13 +839,17 @@ int main(int argc, char **argv) {
             remember(id, &x);
         } else is_decl = memcmp(l, "{\"meta\":", 8) != 0;
         copy_line(l, stop, is_decl);
+        while (pads && share_count < sizeof shared / sizeof *shared) shared[share_count] = make(BVAR, 0, share_count, 0, 0, 0), share_count++;
         int is_thm = !memcmp(l, "{\"thm\":", 7);
         if (!is_thm && (memcmp(l, "{\"def\":", 7) || !find(l, stop, "\"safety\":\"safe\""))) continue;
         Declared d = {.name = field(l, stop, "\"name\":"), .type = field(l, stop, "\"type\":"), .value = field(l, stop, "\"value\":"), .is_def = !is_thm, .line = l, .end = stop};
         const char *params = behind(l, stop, "\"levelParams\":[");
         u64 now = hash(params, memchr(params, ']', stop - params));
         d.count = list_at(params, d.params);
-        if (count++ % every == 0 && d.count >= 0) for (int k = 0; k < copies; k++) write_copy(d, seed, before_params == now ? before : NONE);
+        int is_wanted = !some_padded || padded[d.name];
+        if (is_wanted && count++ % every == 0 && d.count >= 0) {
+            for (int k = 0; k < copies; k++) if (pads) write_padded(&d, seed); else write_copy(d, seed, before_params == now ? before : NONE);
+        }
         before = d.value, before_params = now;
     }
     flush_out();

@@ -10,12 +10,13 @@ use orleans_term::{Store, When};
 use std::fs;
 use std::{assert, panic};
 
-const CASES: [(&str, &str); 53] = [
+const CASES: [(&str, &str); 55] = [
     ("good_field", include_str!("cases/good_field.ndjson")),
     ("good_nested_without_recursors", include_str!("cases/good_nested_without_recursors.ndjson")),
     ("good_out_of_order", include_str!("cases/good_out_of_order.ndjson")),
     ("good_partial_lift", include_str!("cases/good_partial_lift.ndjson")),
     ("good_power", include_str!("cases/good_power.ndjson")),
+    ("good_powers_dropped", include_str!("cases/good_powers_dropped.ndjson")),
     ("good_slow_last", include_str!("cases/good_slow_last.ndjson")),
     ("good_slow_sum", include_str!("cases/good_slow_sum.ndjson")),
     ("good_structure", include_str!("cases/good_structure.ndjson")),
@@ -52,6 +53,7 @@ const CASES: [(&str, &str); 53] = [
     ("bad_other_way_round", include_str!("cases/bad_other_way_round.ndjson")),
     ("bad_own_lift", include_str!("cases/bad_own_lift.ndjson")),
     ("bad_power", include_str!("cases/bad_power.ndjson")),
+    ("bad_powers_dropped", include_str!("cases/bad_powers_dropped.ndjson")),
     ("bad_power_too_large", include_str!("cases/bad_power_too_large.ndjson")),
     ("bad_proofs_too_large", include_str!("cases/bad_proofs_too_large.ndjson")),
     ("bad_proves_itself", include_str!("cases/bad_proves_itself.ndjson")),
@@ -212,19 +214,32 @@ fn the_full_plan_forgets_what_the_short_one_accepted() {
     }
 }
 
-/// The patience may end at any step: on the way to a number, or with the last step before a record is found wrong. Neither
-/// file needs more than 1,600.
-#[test]
-fn patience_may_end_at_any_step() {
+/// Asks K0 about one of the cases with every patience up to 1,700 steps; none of those asked needs more than 1,600.
+#[unconfined]
+fn ends_anywhere(case: &str) {
     for (name, text) in CASES {
-        if name == "good_slow_last" || name == "bad_endless_behind_quick" {
+        if name == case {
             for patience in 1..1700 {
                 let Ok((mut store, info)) = read_bytes(text.as_bytes(), 1) else { panic!("the reader refuses it") };
                 let answer = verdict_of(&mut store, info.lean_4_38, Kernels::K0, 1, &[], patience);
                 assert!(answer == Some(name.starts_with("good_")), "{}, {} steps", name, patience);
             }
+            return;
         }
     }
+    panic!("no such case");
+}
+
+/// The patience may end at any step: here on the way to a number.
+#[test]
+fn patience_may_end_at_any_step() {
+    ends_anywhere("good_slow_last");
+}
+
+/// And here with the last step before a record is found wrong.
+#[test]
+fn patience_may_end_before_something_endless() {
+    ends_anywhere("bad_endless_behind_quick");
 }
 
 /// K0 leaves a record that takes long for later, or goes on with it if none waits. Its answer is the same wherever that is.
@@ -316,6 +331,109 @@ fn an_early_start_changes_no_verdict() {
             // A file of one chunk is read as ever, and one with neither theorems nor safe definitions has nothing for K2.
             let for_k2 = text.contains("{\"thm\":") || text.contains("\"safety\":\"safe\"");
             assert!(early.len() > 0 || chunk > 300 || !good || !for_k2, "{}: K2 has accepted nothing early", name);
+        }
+    }
+}
+
+/// The terms of a file, as lean4export writes them, each with the next number.
+struct Terms {
+    text: String,
+    count: u32,
+}
+
+impl Terms {
+    fn number(&mut self) -> u32 {
+        self.count += 1;
+        self.count - 1
+    }
+
+    fn variable(&mut self, index: u32) -> u32 {
+        let id = self.number();
+        self.text.push_str(&format!("{{\"bvar\":{},\"ie\":{}}}\n", index, id));
+        id
+    }
+
+    fn app(&mut self, function: u32, argument: u32) -> u32 {
+        let id = self.number();
+        self.text.push_str(&format!("{{\"app\":{{\"arg\":{},\"fn\":{}}},\"ie\":{}}}\n", argument, function, id));
+        id
+    }
+
+    fn arrow(&mut self, ty: u32, body: u32) -> u32 {
+        let id = self.number();
+        self.text.push_str(&format!("{{\"forallE\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}},\"ie\":{}}}\n", body, ty, id));
+        id
+    }
+
+    fn function(&mut self, ty: u32, body: u32) -> u32 {
+        let id = self.number();
+        self.text.push_str(&format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", id, body, ty));
+        id
+    }
+
+    fn theorem(&mut self, name: u32, ty: u32, value: u32) {
+        self.text.push_str(&format!("{{\"thm\":{{\"all\":[{}],\"levelParams\":[],\"name\":{},\"type\":{},\"value\":{}}}}}\n", name, name, ty, value));
+    }
+}
+
+/// A theorem on 41 propositions, of which `a` and `b` are the first two and `q` is the fourth from the end: `(a → q) → a → q` if `good`, and else
+/// `(a → b) → a → q`, proved by `fun h => h` either way. Before it come 70,656 terms that read a variable past the mask and mostly have a set of
+/// their own, four times as many as there are numbers for.
+fn more_sets_than_numbers(good: bool) -> String {
+    let mut text = String::new();
+    text.push_str(
+        r#"{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"f0762daa887268d43a6198ba4c4eed7f8e3ad59b","version":"4.38.0-rc2"}}}
+{"il":1,"succ":0}
+{"in":1,"str":{"pre":0,"str":"x"}}
+{"in":2,"str":{"pre":0,"str":"first"}}
+{"in":3,"str":{"pre":0,"str":"claim"}}
+{"ie":0,"sort":0}
+"#,
+    );
+    let mut all = Terms { text, count: 1 };
+    // The variable `i` is the term `i + 1`.
+    for i in 0..128 {
+        all.variable(i);
+    }
+    let v = |i: u32| i + 1;
+    // ∀ p : Prop, p → p. K2 isn't asked about a file's first declaration.
+    let (says, is) = (all.arrow(v(0), v(1)), all.function(v(0), v(0)));
+    let (says, is) = (all.arrow(0, says), all.function(0, is));
+    all.theorem(2, says, is);
+    // An implication between the last two variables, which fit the mask: the first of all that go from a variable to one further in.
+    all.arrow(v(1), v(1));
+    for i in 32..128 {
+        for j in 0..32 {
+            let two = all.app(v(i), v(j));
+            for k in 0..22 {
+                all.app(two, v(k));
+            }
+        }
+    }
+    let (a, b, q) = (40, 39, 3);
+    let end = if good { q } else { b };
+    // Below an arrow each variable is one more.
+    let known = all.arrow(v(a), v(end + 1));
+    let wanted = all.arrow(v(a + 1), v(q + 2));
+    let mut statement = all.arrow(known, wanted);
+    let mut proof = all.function(known, v(0));
+    for _ in 0..41 {
+        statement = all.arrow(0, statement);
+        proof = all.function(0, proof);
+    }
+    all.theorem(3, statement, proof);
+    all.text
+}
+
+/// When the reader has no number left for a set of variables, nobody knows what a term reads. Such a term is a copy of none, and none is one of it:
+/// by the variables of its first copy K2 took `a → q` for `a → b`.
+#[test]
+fn a_term_whose_variables_nobody_knows_is_no_copy() {
+    for good in [true, false] {
+        let text = more_sets_than_numbers(good);
+        for threads in [1, 3] {
+            let (_, answer) = verdict_after_early("orleans-sets.ndjson", &text, 1 << 20, threads);
+            assert!(answer == Some(good), "it should be {}, {} threads", good, threads);
         }
     }
 }
