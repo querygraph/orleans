@@ -1,2 +1,2 @@
-# Memory that is empty, where nothing may change.
-5 empty now ready
+# Memory that is empty.
+6 empty now both
