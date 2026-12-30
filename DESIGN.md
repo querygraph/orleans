@@ -1341,8 +1341,9 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
 25. **A definition may be used before its own check is over.** The theorem that uses it may then be found right, and the file is refused for the definition. So nothing here may rest on a definition being right, for memory either: a projection asks whether its
     type and its field are there, as `K2::field` does.
 26. **What isn't a step of K2's has its limits here.** `plan` writes a value out as a tree, so one that names its parts twice at each of 32 levels would take 2^32 words; it counts them as it goes. What follows a value on the thread's own stack counts its depth. All
-    searches for states together have 2^22 of K2's steps, and a question that comes up inside one goes K2's own way. All questions of a declaration together have 2^26 steps, where four words of a plan are one and an operation on large numbers as many as
-    its limbs ask for: Lean and K0 keep what a closed term came to and the machine doesn't, so there are right programs that it would never finish (`tests/computation/good-slow`). And a question may add 2^26 words of arguments, which cost K2 no step.
+    searches for states together have 2^22 of K2's steps, and a question that comes up inside one goes K2's own way. All questions of a declaration together have 2^26 steps, where
+    four words of a plan are one, and an operation on large numbers, or a look at one, as many as its limbs ask for: Lean and K0 keep what a closed term came to and the machine doesn't, so there are right programs that it would never finish
+    (`tests/computation/good-slow`). The search for the states of a question has 2^22 evaluations, and each part of a value that is looked at on the way is one; the Arena's programs take 1% of that. A question may add 2^26 words of arguments, which cost K2 no step.
 
 A reader who hadn't written it found the reasons for 24 to 26 on 30 December 2026, by reading. All checks before that had passed.
 

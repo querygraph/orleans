@@ -246,7 +246,8 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
 
 /// So many steps of `cases` at most for one declaration, some six seconds. After that K0 decides, as it does without them.
 const CASES: u64 = 1 << 26;
-/// And so many words of arguments.
+/// So many evaluations for finding the states of one question, each of which takes about as long as eight steps, and so many words of arguments.
+const SEARCH: i64 = 1 << 22;
 const ARGUMENTS: usize = 1 << 26 >> SMALL;
 /// A computation may make numbers of so many limbs in all before it goes to `cases`, which keeps none that nobody needs.
 const NUMBERS: usize = 1 << 20;
@@ -2385,7 +2386,7 @@ impl K2 {
                 return self.same(s, env, tx, ty, depth + 1);
             }
         }
-        if self.by_cases != 0 && !self.eager {
+        if self.by_cases != 0 && self.cases_left != 0 && !self.eager {
             let (run, end) = if self.is_true(s, y) { (x, y) } else if self.is_true(s, x) { (y, x) } else { (0, 0) };
             if run != 0 && self.heap.look(run).top() == 0 && self.every {
                 let from = Instant::now();
@@ -2569,16 +2570,19 @@ impl K2 {
         let (mark, scope) = (self.heap.mark(), self.heap.scope());
         // So much for finding all states and what they do. The program's own steps are counted in `cases`.
         self.fuel = 1 << 22;
-        self.heap.left = 1 << 28;
+        self.heap.left = SEARCH;
         // What a state compares may be such a question too. That one goes K2's own way.
         let all = mem::replace(&mut self.by_cases, 0);
         self.heap.allow_arguments(Some(ARGUMENTS));
         let mut cases = Cases::new();
         let came = cases.compute(self, s, env, v, self.cases_left);
         self.by_cases = all;
-        self.cases_left = self.cases_left.saturating_sub(cases.steps);
+        // What the search took counts as well, or many small questions would each get a whole one.
+        let search = if self.heap.left < 0 { SEARCH } else { SEARCH - self.heap.left };
+        self.cases_left = self.cases_left.saturating_sub(cases.steps + 8 * search as u64);
         self.heap.allow_arguments(None);
         if self.told {
+            eprintln!("cases: {} evaluations left of {}", self.heap.left, SEARCH);
             cases.tell(self, s);
         }
         self.last = [if came.is_ok() { 0 } else if cases.why != 0 { cases.why as u64 } else { 100 + self.reason as u64 }, cases.steps, cases.states.len() as u64, 0];

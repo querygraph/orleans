@@ -94,6 +94,9 @@ const F_BOTH: u64 = 4;
 /// A state has so many registers at most, and there are so many states.
 const REGISTERS: usize = 64;
 const STATES: usize = 1 << 12 >> SMALL;
+/// `Nat.pow` and `Nat.gcd` among the operations.
+const POW: u32 = 4;
+const GCD: u32 = 5;
 /// So many reductions to a next state, and so many looks from outside to inside.
 const REDUCTIONS: u32 = 1 << 10;
 const NESTED: u32 = 6;
@@ -219,8 +222,11 @@ fn variable(k: &mut K2, number: u32, ty: u32) -> u32 {
 
 /// Whether `v` names something that a state leaves out: data in a type or in a constructor's parameter, for which there is one variable. Two of those are the
 /// same value here and may stand for two things that aren't, so nothing may be compared that has one, or that nobody can look through. Proofs may: what they prove is said by what stands before them.
-pub fn leaves_out(k: &K2, s: &Store, v: u32) -> bool {
-    names_some(k, s, v, &mut Memo::new(), 0)
+pub fn leaves_out(k: &mut K2, s: &Store, v: u32) -> bool {
+    let mut seen = Memo::new();
+    let yes = names_some(k, s, v, &mut seen, 0);
+    k.heap.left -= seen.len() as i64;
+    yes
 }
 
 fn names_some(k: &K2, s: &Store, v: u32, seen: &mut Memo, depth: u32) -> bool {
@@ -301,8 +307,10 @@ impl Cases {
 
     // Values with variables.
 
-    /// Gives up where a value goes too deep, or where there is no room for more of them: what follows makes some without a step of K2's.
-    fn follow(&mut self, k: &K2, depth: u32) -> Result<(), Stop> {
+    /// Gives up where a value goes too deep, or where there is no room for more of them: what follows makes some without a step of K2's, and each part
+    /// that is looked at counts as an evaluation.
+    fn follow(&mut self, k: &mut K2, depth: u32) -> Result<(), Stop> {
+        k.heap.left -= 1;
         if depth > DEEP || k.heap.is_full() { self.give_up(31) } else { Ok(()) }
     }
 
@@ -1686,7 +1694,8 @@ impl Cases {
         }
         // One operation on large numbers takes as long as many steps: a product goes through each limb of one for each of the other.
         let (n, m) = (self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
-        self.steps += (n + m + n * m / 16) / 4;
+        // Euclid's way takes a division for a few bits.
+        self.steps += (n + m + if op == GCD { n * m } else { n * m / 16 }) / 4;
         if self.steps > self.most {
             return self.give_up(16);
         }
@@ -1696,6 +1705,8 @@ impl Cases {
             return Ok(self.truth(if op == OP_BEQ { c == 0 } else { c <= 0 }));
         }
         let r = if op == OP_SUCC { nat::add(a, b) } else { nat_big_op(op as usize - 1, a, b, k.nat_max)? };
+        // A power or a shift says by its result what it took. One alone is in Lean's limit; many are not.
+        self.steps += r.len() as u64 * if op == POW { 64 } else { 1 };
         self.big(r)
     }
 
@@ -1887,6 +1898,7 @@ impl Cases {
                         }
                     } else if its == C_BIG {
                         met = NEXT;
+                        self.steps += self.limbs(w, &mut [0; 2]).len() as u64 / 4;
                         let less = nat::sub(self.limbs(w, &mut [0; 2]), &[1]);
                         self.registers[REGISTERS] = self.big(less)?;
                     } else if its == C_FUNCTION {
