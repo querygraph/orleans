@@ -1256,7 +1256,7 @@ declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree 
 
 ## 20. Proofs by computation (2026-12-27): a trial, for review
 
-Nothing of this is on `main`. It is on the branch `cases` (`kernel/src/k2/cases.rt`), and does nothing unless `ORLEANS_CASES` gives it steps.
+Nothing of this is on `main`. It is on the branch `cases` (`kernel/src/k2/cases.rt`), where it takes 2^26 steps for one question at most; `ORLEANS_CASES=0` turns it off.
 
 ### 20.1 Why
 
@@ -1306,7 +1306,7 @@ Nobody has written these two down: they are what is left of `List.get!Internal`,
 - *Rule K.* A program over a `Finset` goes through `Eq.rec` with a proof of `f q = q`, where the quotient `q` is in a register. Lean goes on if the two sides are equal, and doesn't look at the proof. So the state keeps what the proof claims,
   with registers (`claimed`). If the sides are equal whatever the registers hold, the step is taken when the state is made. If not, the state looks at the register at which the last side gets stuck, and what it finds is put
   everywhere, not only where it looked, since the other side may have the same register (`compared`, `State::everywhere`).
-- *What it gives up:* a program that looks at a proof in another way (`Acc.rec`), or at a type; a cast from `T n` to `T m` with two numbers in registers; more than 64 registers, 4,096 states or 2^26 words of memory; whatever K2 itself gives up
+- *What it gives up:* a program that looks at a proof in another way (`Acc.rec`), or at a type; a cast from `T n` to `T m` with two numbers in registers; more than 64 registers, 4,096 states, 4,096 words for what one state hands to the next, 10,000 levels of a value within each other or 2^23 words of memory alive; whatever K2 itself gives up
   while it finds a state. Then K2 goes on as if nobody had asked.
 
 ### 20.5 The machine
@@ -1335,6 +1335,15 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
     taken for one without.
 23. **Numbers.** Every operation goes through the function that K2 uses too, with Lean's limit; past it the machine gives up. By need, a number that nobody asks for isn't computed, as in Lean's `whnf`.
     What the machine doesn't do is put a power, product or shift on the list that `K2::measure` goes through (17.8), since each one that the answer depends on has been computed.
+
+24. **A literal of a string is a constructor's application only by eta.** In 4.38 a recursor at a literal of `String`, or of its bytes, looks at its projections, and only a type with one constructor and eta has those. So `Cases::spelled` asks for both, and for the
+    fields that Lean's own type has. Until 30 December 2026 it took the type's first constructor: a file with a `String` of its own that has two proved `False` (`tests/computation/bad-two-strings`).
+25. **A definition may be used before its own check is over.** The theorem that uses it may then be found right, and the file is refused for the definition. So nothing here may rest on a definition being right, for memory either: a projection asks whether its
+    type and its field are there, as `K2::field` does.
+26. **What isn't a step of K2's has its limits here.** `plan` writes a value out as a tree, so one that names its parts twice at each of 32 levels would take 2^32 words; it counts them as it goes. What follows a value on the thread's own stack counts its depth. All
+    searches for states together have 2^22 of K2's steps, and a question that comes up inside one goes K2's own way.
+
+A reader who hadn't written it found the reasons for 24 to 26 on 30 December 2026, by reading. All checks before that had passed.
 
 ### 20.8 What has to be shown before it lands
 

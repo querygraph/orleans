@@ -37,6 +37,7 @@ use orleans_nat as nat;
 use orleans_term::decl::{HAS_ETA, HAS_LARGE_ELIM, HAS_PROJECTIONS, HINT_ABBREV, HINT_OPAQUE, K, PARTIAL, UNSAFE};
 use orleans_term::{DeclKind, Store};
 use std::env as vars;
+use std::mem;
 use std::time::Instant;
 
 const NONE: u32 = 0xffff_ffff;
@@ -241,6 +242,8 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
     base
 }
 
+/// So many steps of `cases` at most for one question, some six seconds. After that K0 decides, as it does without them.
+const CASES: u64 = 1 << 26;
 /// A computation may make numbers of so many limbs in all before it goes to `cases`, which keeps none that nobody needs.
 const NUMBERS: usize = 1 << 20;
 
@@ -322,8 +325,8 @@ impl K2 {
             base: 0,
             data_base: 0,
             has_data: false,
-            by_cases: match vars::var("ORLEANS_CASES") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => 0 },
-            soon: match vars::var("ORLEANS_SOON") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => 1 << 16 },
+            by_cases: match vars::var("ORLEANS_CASES") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => CASES },
+            soon: match vars::var("ORLEANS_SOON") { Ok(n) => n.parse::<u64>().unwrap_or(0), Err(_) => 1 << 16 >> SMALL },
             told: vars::var("ORLEANS_TOLD").is_ok(),
             every: vars::var("ORLEANS_CASES_ALL").is_ok(),
             last: [0; 4],
@@ -2558,16 +2561,21 @@ impl K2 {
     fn come_to(&mut self, s: &Store, env: &Env, v: u32) -> u32 {
         let (fuel, left, reason) = (self.fuel, self.heap.left, self.reason);
         let (mark, scope) = (self.heap.mark(), self.heap.scope());
-        self.fuel = 1 << 40;
-        self.heap.left = 1 << 40;
+        // So much for finding all states and what they do. The program's own steps are counted in `cases`.
+        self.fuel = 1 << 22;
+        self.heap.left = 1 << 28;
+        // What a state compares may be such a question too. That one goes K2's own way.
+        let most = mem::replace(&mut self.by_cases, 0);
         let mut cases = Cases::new();
-        let came = cases.compute(self, s, env, v, self.by_cases);
+        let came = cases.compute(self, s, env, v, most);
+        self.by_cases = most;
         if self.told {
             cases.tell(self, s);
         }
         self.last = [if came.is_ok() { 0 } else if cases.why != 0 { cases.why as u64 } else { 100 + self.reason as u64 }, cases.steps, cases.states.len() as u64, 0];
         self.fuel = fuel;
-        self.heap.left = left;
+        // A declaration without room for more values stays so.
+        self.heap.left = if self.heap.left < -(1 << 39) { self.heap.left } else { left };
         self.reason = reason;
         self.heap.back_to(mark);
         self.heap.leave(scope);

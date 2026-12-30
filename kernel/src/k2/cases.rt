@@ -17,11 +17,11 @@
 
 use super::{head_of, kind_of, past_mdata, K2, OP_BEQ, OP_BLE, OP_SUCC, R_K, R_REDUCES};
 use crate::check::{nat_big_op, nat_small_op, Env};
-use crate::heap::{larger, Run, Value, CLASS, C_CTOR, C_DEF, C_QUOT, C_REC, NO, OP_SHIFT, OWN, T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
+use crate::heap::{larger, Run, Value, CLASS, C_CTOR, C_DEF, C_QUOT, C_REC, NO, OP_SHIFT, OWN, SMALL, T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
 use crate::level::Stop;
 use crate::term::{Memo, CONST, PI, SORT};
 use orleans_nat as nat;
-use orleans_term::decl::IS_REC;
+use orleans_term::decl::{HAS_ETA, IS_REC};
 use orleans_term::{DeclKind, Store};
 use std::mem;
 use std::time::Instant;
@@ -93,15 +93,21 @@ const F_BOTH: u64 = 4;
 
 /// A state has so many registers at most, and there are so many states.
 const REGISTERS: usize = 64;
-const STATES: usize = 1 << 12;
+const STATES: usize = 1 << 12 >> SMALL;
 /// So many reductions to a next state, and so many looks from outside to inside.
 const REDUCTIONS: u32 = 1 << 10;
 const NESTED: u32 = 6;
-/// It collects first at so many words, and gives up when half of `MOST` is alive.
-const FEW: usize = 1 << 16;
-const MOST: usize = 1 << 26;
+/// It collects first at so many words, and gives up when more than `MOST` are alive after that. Between two collections there may be three times as many,
+/// and twice that while one is copied, so a thread takes half a gigabyte at most.
+const FEW: usize = 1 << 16 >> SMALL;
+const MOST: usize = 1 << 23 >> SMALL;
 /// A plan is of so many words at most, which is more than what it makes takes.
-const PLAN: usize = 1 << 12;
+const PLAN: usize = 1 << 12 >> SMALL;
+/// A value is followed to so many levels within each other. The functions that follow one go deeper on the thread's own stack.
+const DEEP: u32 = 10_000 >> SMALL;
+/// K2's steps and evaluations for one search for what a state does next.
+const STEPS: u64 = 1 << 18;
+const EVALUATIONS: i64 = 1 << 24;
 
 /// What a register was: nothing yet, 0, a number after another.
 const NONE: u32 = 0xffff_ffff;
@@ -146,6 +152,8 @@ pub struct Cases {
     state_of: Memo,
     variables: Vec<u32>,
     plans: Vec<u32>,
+    /// Where the plans in hand begin: together they are of `PLAN` words at most.
+    planned: usize,
     /// The plan for a state and a constructor, or a number of arguments.
     after: Memo,
     fixed: Vec<Fixed>,
@@ -210,14 +218,17 @@ fn variable(k: &mut K2, number: u32, ty: u32) -> u32 {
 }
 
 /// Whether `v` names something that a state leaves out: data in a type or in a constructor's parameter, for which there is one variable. Two of those are the
-/// same value here and may stand for two things that aren't, so nothing may be compared that has one. Proofs may: what they prove is said by what stands before them.
+/// same value here and may stand for two things that aren't, so nothing may be compared that has one, or that nobody can look through. Proofs may: what they prove is said by what stands before them.
 pub fn leaves_out(k: &K2, s: &Store, v: u32) -> bool {
-    names_some(k, s, v, &mut Memo::new())
+    names_some(k, s, v, &mut Memo::new(), 0)
 }
 
-fn names_some(k: &K2, s: &Store, v: u32, seen: &mut Memo) -> bool {
+fn names_some(k: &K2, s: &Store, v: u32, seen: &mut Memo, depth: u32) -> bool {
     if v == 0 || k.heap.look(v).top() <= OWN || seen.get(v as u64).is_some() {
         return false;
+    }
+    if depth > DEEP {
+        return true;
     }
     seen.put(v as u64, 1);
     let val = k.heap.look(v);
@@ -226,18 +237,18 @@ fn names_some(k: &K2, s: &Store, v: u32, seen: &mut Memo) -> bool {
         return val.a == SOME;
     }
     if tag == T_PROJ {
-        return names_some(k, s, val.c, seen);
+        return names_some(k, s, val.c, seen, depth + 1);
     }
     if tag == T_TLAM {
-        return names_some(k, s, val.a, seen);
+        return names_some(k, s, val.a, seen, depth + 1);
     }
-    if tag == T_APP && names_some(k, s, val.a, seen) {
+    if tag == T_APP && names_some(k, s, val.a, seen, depth + 1) {
         return true;
     }
     let run = if tag == T_APP { Run { at: val.b, n: val.c } } else { k.heap.captured(s, val) };
     let mut i = 0;
     while i < run.n {
-        if names_some(k, s, k.heap.args[(run.at + i) as usize], seen) {
+        if names_some(k, s, k.heap.args[(run.at + i) as usize], seen, depth + 1) {
             return true;
         }
         i += 1;
@@ -252,6 +263,7 @@ impl Cases {
             state_of: Memo::new(),
             variables: Vec::new(),
             plans: Vec::new(),
+            planned: 0,
             after: Memo::new(),
             fixed: Vec::new(),
             fixed_of: Memo::new(),
@@ -289,18 +301,24 @@ impl Cases {
 
     // Values with variables.
 
+    /// Gives up where a value goes too deep, or where there is no room for more of them: what follows makes some without a step of K2's.
+    fn follow(&mut self, k: &K2, depth: u32) -> Result<(), Stop> {
+        if depth > DEEP || k.heap.is_full() { self.give_up(31) } else { Ok(()) }
+    }
+
     /// `v` with `to` in the places of the variables `from`; if there are none, with `SOME` for every register.
-    fn put(&mut self, k: &mut K2, s: &Store, v: u32) -> Result<u32, Stop> {
+    fn put(&mut self, k: &mut K2, s: &Store, v: u32, depth: u32) -> Result<u32, Stop> {
         if !is_open(k, v) {
             return Ok(v);
         }
         if let Some(r) = self.found.get(v as u64) {
             return Ok(r);
         }
+        self.follow(k, depth)?;
         let val = k.heap.look(v);
         let tag = val.tag();
         let r = if tag == T_VAR && val.a == PROVED {
-            let claim = self.put(k, s, val.b)?;
+            let claim = self.put(k, s, val.b, depth + 1)?;
             variable(k, PROVED, claim)
         } else if tag == T_VAR {
             if self.from.len() == 0 {
@@ -313,31 +331,31 @@ impl Cases {
                 if i < self.from.len() { self.to[i] } else { v }
             }
         } else if tag == T_APP {
-            let f = self.put(k, s, val.a)?;
-            let parts = self.put_all(k, s, Run { at: val.b, n: val.c })?;
+            let f = self.put(k, s, val.a, depth + 1)?;
+            let parts = self.put_all(k, s, Run { at: val.b, n: val.c }, depth + 1)?;
             let run = k.heap.run_of(&parts);
             k.heap.apply(f, run)?
         } else if tag == T_PROJ {
-            let of = self.put(k, s, val.c)?;
+            let of = self.put(k, s, val.c, depth + 1)?;
             k.heap.projection(val.a, val.b, of)
         } else if tag == T_TLAM {
-            let f = self.put(k, s, val.a)?;
+            let f = self.put(k, s, val.a, depth + 1)?;
             k.heap.type_of_function(f)
         } else {
             let run = k.heap.captured(s, val);
-            let parts = self.put_all(k, s, run)?;
+            let parts = self.put_all(k, s, run, depth + 1)?;
             k.heap.closure_of(tag, val.a, val.c, &parts)?
         };
         self.found.put(v as u64, r);
         Ok(r)
     }
 
-    fn put_all(&mut self, k: &mut K2, s: &Store, run: Run) -> Result<Vec<u32>, Stop> {
+    fn put_all(&mut self, k: &mut K2, s: &Store, run: Run, depth: u32) -> Result<Vec<u32>, Stop> {
         let mut parts: Vec<u32> = Vec::new();
         let mut i = 0;
         while i < run.n {
             let part = k.heap.args[(run.at + i) as usize];
-            let part = self.put(k, s, part)?;
+            let part = self.put(k, s, part, depth)?;
             parts.push(part);
             i += 1;
         }
@@ -352,7 +370,7 @@ impl Cases {
         self.from.truncate(0);
         self.to.truncate(0);
         self.found.clear();
-        self.put(k, s, v)
+        self.put(k, s, v, 0)
     }
 
     fn with(&mut self, k: &mut K2, s: &Store, v: u32, from: u32, to: u32) -> Result<u32, Stop> {
@@ -361,7 +379,7 @@ impl Cases {
         self.from.push(from);
         self.to.push(to);
         self.found.clear();
-        self.put(k, s, v)
+        self.put(k, s, v, 0)
     }
 
     fn proved(&mut self, k: &mut K2, s: &Store) -> Result<u32, Stop> {
@@ -637,47 +655,48 @@ impl Cases {
         let ty = k.type_of(s, env, v, 0)?;
         let ty = k.whnf(s, env, ty, 0)?;
         self.kept.clear();
-        let ty = self.keep(k, s, env, ty, parts)?;
+        let ty = self.keep(k, s, env, ty, parts, 0)?;
         Ok(variable(k, PROVED, ty))
     }
 
-    fn keep(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>) -> Result<u32, Stop> {
+    fn keep(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>, depth: u32) -> Result<u32, Stop> {
         if !is_open(k, v) {
             return Ok(v);
         }
         if let Some(r) = self.kept.get(v as u64) {
             return Ok(r);
         }
+        self.follow(k, depth)?;
         let val = k.heap.look(v);
         let tag = val.tag();
         let r = if tag == T_VAR {
             if val.a >= FIRST { self.register(k, s, env, v, parts)? } else if val.a == PROVED { self.proved(k, s)? } else { v }
         } else if tag == T_APP {
-            let f = self.keep(k, s, env, val.a, parts)?;
-            let its = self.keep_all(k, s, env, Run { at: val.b, n: val.c }, parts)?;
+            let f = self.keep(k, s, env, val.a, parts, depth + 1)?;
+            let its = self.keep_all(k, s, env, Run { at: val.b, n: val.c }, parts, depth + 1)?;
             let run = k.heap.run_of(&its);
             k.heap.apply(f, run)?
         } else if tag == T_PROJ {
-            let of = self.keep(k, s, env, val.c, parts)?;
+            let of = self.keep(k, s, env, val.c, parts, depth + 1)?;
             k.heap.projection(val.a, val.b, of)
         } else if tag == T_TLAM {
-            let f = self.keep(k, s, env, val.a, parts)?;
+            let f = self.keep(k, s, env, val.a, parts, depth + 1)?;
             k.heap.type_of_function(f)
         } else {
             let run = k.heap.captured(s, val);
-            let its = self.keep_all(k, s, env, run, parts)?;
+            let its = self.keep_all(k, s, env, run, parts, depth + 1)?;
             k.heap.closure_of(tag, val.a, val.c, &its)?
         };
         self.kept.put(v as u64, r);
         Ok(r)
     }
 
-    fn keep_all(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run, parts: &mut Vec<u32>) -> Result<Vec<u32>, Stop> {
+    fn keep_all(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run, parts: &mut Vec<u32>, depth: u32) -> Result<Vec<u32>, Stop> {
         let mut its: Vec<u32> = Vec::new();
         let mut i = 0;
         while i < run.n {
             let x = k.heap.args[(run.at + i) as usize];
-            let x = self.keep(k, s, env, x, parts)?;
+            let x = self.keep(k, s, env, x, parts, depth)?;
             its.push(x);
             i += 1;
         }
@@ -720,7 +739,10 @@ impl Cases {
     /// Whether `v` is `of` with `parts` in the places of its registers, and with anything at all in the places of the other variables.
     /// To make a state takes many decisions, and this takes none.
     /// What a proof proves counts where rule K looks at it.
-    fn is_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: u32, v: u32, parts: &[u32]) -> bool {
+    fn is_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: u32, v: u32, parts: &[u32], depth: u32) -> bool {
+        if depth > DEEP {
+            return false;
+        }
         let p = k.heap.look(of);
         let tag = p.tag();
         if tag == T_VAR && p.a == PROVED {
@@ -730,7 +752,7 @@ impl Cases {
             }
             let Ok(ty) = k.type_of(s, env, v, 0) else { return false };
             let Ok(ty) = k.whnf(s, env, ty, 0) else { return false };
-            return self.is_of(k, s, env, p.b, ty, parts);
+            return self.is_of(k, s, env, p.b, ty, parts, depth + 1);
         }
         if tag == T_VAR && p.a >= OWN {
             let i = p.a.wrapping_sub(FIRST) as usize;
@@ -748,14 +770,14 @@ impl Cases {
             return false;
         }
         let yes = if tag == T_APP {
-            p.c == w.c && self.is_of(k, s, env, p.a, w.a, parts) && self.are_of(k, s, env, Run { at: p.b, n: p.c }, w.b, parts)
+            p.c == w.c && self.is_of(k, s, env, p.a, w.a, parts, depth + 1) && self.are_of(k, s, env, Run { at: p.b, n: p.c }, w.b, parts, depth + 1)
         } else if tag == T_PROJ {
-            p.a == w.a && p.b == w.b && self.is_of(k, s, env, p.c, w.c, parts)
+            p.a == w.a && p.b == w.b && self.is_of(k, s, env, p.c, w.c, parts, depth + 1)
         } else if tag == T_TLAM {
-            self.is_of(k, s, env, p.a, w.a, parts)
+            self.is_of(k, s, env, p.a, w.a, parts, depth + 1)
         } else if tag == T_LAM || tag == T_PI || tag == T_LET {
             let run = k.heap.captured(s, p);
-            p.a == w.a && p.c == w.c && self.are_of(k, s, env, run, w.b, parts)
+            p.a == w.a && p.c == w.c && self.are_of(k, s, env, run, w.b, parts, depth + 1)
         } else {
             false
         };
@@ -765,13 +787,13 @@ impl Cases {
         yes
     }
 
-    fn are_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: Run, at: u32, parts: &[u32]) -> bool {
+    fn are_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: Run, at: u32, parts: &[u32], depth: u32) -> bool {
         let mut i = 0;
         while i < of.n {
             let (p, v) = (k.heap.args[(of.at + i) as usize], k.heap.args[(at + i) as usize]);
             // A closure has 0 for a variable that its term doesn't read.
             if p != v || p != 0 && k.heap.look(p).top() > OWN {
-                if p == 0 || v == 0 || !self.is_of(k, s, env, p, v, parts) {
+                if p == 0 || v == 0 || !self.is_of(k, s, env, p, v, parts, depth) {
                     return false;
                 }
             }
@@ -782,10 +804,11 @@ impl Cases {
 
     /// The state of a value, and what its registers hold.
     fn settle(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(u32, Vec<u32>), Stop> {
+        self.follow(k, 0)?;
         let mut parts: Vec<u32> = Vec::new();
         let value = self.whole(k, s, env, v, &mut parts, NESTED)?;
         self.found.clear();
-        if !self.is_of(k, s, env, value, v, &parts) {
+        if !self.is_of(k, s, env, value, v, &parts, 0) {
             return self.give_up(28);
         }
         if let Some(st) = self.state_of.get(value as u64) {
@@ -901,6 +924,10 @@ impl Cases {
                 return k.field(s, env, val.c, val.a, val.b, 0);
             }
             if let Some(of) = made(k, s, val.c) {
+                // A definition whose own check isn't over may have a projection that isn't of this type, or one past its fields.
+                if is_mk(s, of.ctor) || s.lists[s.decls[of.ctor as usize].more as usize] != val.a || val.b >= of.fields.n {
+                    return self.give_up(32);
+                }
                 return if self.is_kept(k, s, of, val.c) { Ok(0) } else { Ok(k.heap.args[(of.fields.at + val.b) as usize]) };
             }
             let of = self.step_inside(k, s, env, val.c, depth)?;
@@ -976,6 +1003,9 @@ impl Cases {
     }
 
     /// The literal of a string or of its bytes as a constructor's application.
+    ///
+    /// In 4.38 it is one only by eta: for Lean a recursor looks at its projections. So the type has to have eta, and with it one constructor. A file may
+    /// have a `String` of its own with two, and there nothing says which one a literal is.
     fn spelled(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
         let val = k.heap.look(v);
         let is_string = val.tag() == T_STR;
@@ -985,9 +1015,19 @@ impl Cases {
         }
         let name = if is_string { k.known.string } else { k.known.byte_array };
         let d = k.heap.visible(s, env, name)?;
-        let more = s.decls[d as usize].more as usize;
-        let ctor = s.lists[more + 5 + s.lists[more + 3] as usize];
-        let c = k.heap.named(s, env, ctor)?;
+        let decl = s.decls[d as usize];
+        if decl.kind != DeclKind::Induct || decl.flags & HAS_ETA == 0 {
+            return self.give_up(27);
+        }
+        let ctors = decl.more as usize + 4 + s.lists[decl.more as usize + 3] as usize;
+        if s.lists[ctors] != 1 {
+            return self.give_up(27);
+        }
+        let c = k.heap.named(s, env, s.lists[ctors + 1])?;
+        let h = k.heap.look(c);
+        if h.tag() != T_CONST || h.core & CLASS != C_CTOR || shape_of(s, h.a) != (0, if is_string { 2 } else { 1 }) {
+            return self.give_up(27);
+        }
         let first = k.field(s, env, v, name, 0, 0)?;
         if first == 0 {
             return self.give_up(27);
@@ -1002,8 +1042,12 @@ impl Cases {
 
     /// `v` as far as the program alone says, and how many reductions that took.
     fn drive(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(u32, u32), Stop> {
-        k.fuel = 1 << 18;
-        k.heap.left = 1 << 24;
+        // What this doesn't use the next one may. (An error ends all.)
+        let (fuel, left) = (k.fuel, k.heap.left);
+        let some = if fuel < STEPS { fuel } else { STEPS };
+        let much = if left < EVALUATIONS { left } else { EVALUATIONS };
+        k.fuel = some;
+        k.heap.left = much;
         let mut w = v;
         let mut n = 0;
         while n < REDUCTIONS {
@@ -1014,18 +1058,21 @@ impl Cases {
             w = next;
             n += 1;
         }
+        k.fuel = fuel - (some - k.fuel);
+        k.heap.left = left - (much - k.heap.left);
         Ok((w, n))
     }
 
     /// `v` with `to` in the place of the register that it looks at, and that register's variable. With 0 the first is `v`.
-    fn look_with(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, to: u32) -> Result<(u32, u32), Stop> {
+    fn look_with(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, to: u32, depth: u32) -> Result<(u32, u32), Stop> {
+        self.follow(k, depth)?;
         let val = k.heap.look(v);
         let tag = val.tag();
         if tag == T_VAR {
             return if val.a < FIRST { self.give_up(5) } else { Ok((to, v)) };
         }
         if tag == T_PROJ {
-            let (of, x) = self.look_with(k, s, env, val.c, to)?;
+            let (of, x) = self.look_with(k, s, env, val.c, to, depth + 1)?;
             return Ok((if to == 0 { v } else { k.heap.projection(val.a, val.b, of) }, x));
         }
         if tag != T_APP {
@@ -1043,10 +1090,10 @@ impl Cases {
                 self.by_k = true;
                 return if to == 0 { Ok((v, self.compared(k, s, env, major)?)) } else { self.give_up(29) };
             }
-            let (of, x) = self.look_with(k, s, env, major, to)?;
+            let (of, x) = self.look_with(k, s, env, major, to, depth + 1)?;
             return Ok((if to == 0 { v } else { in_place(k, val.a, run, place, of)? }, x));
         }
-        let (f, x) = self.look_with(k, s, env, val.a, to)?;
+        let (f, x) = self.look_with(k, s, env, val.a, to, depth + 1)?;
         Ok((if to == 0 { v } else { k.heap.apply(f, run)? }, x))
     }
 
@@ -1061,7 +1108,7 @@ impl Cases {
                 let x = k.heap.args[(val.b + i) as usize];
                 if is_open(k, x) && self.role(k, s, env, x)? == R_DATA {
                     let (x, _) = self.drive(k, s, env, x)?;
-                    if let Ok((_, x)) = self.look_with(k, s, env, x, 0) {
+                    if let Ok((_, x)) = self.look_with(k, s, env, x, 0, 0) {
                         return Ok(x);
                     }
                 }
@@ -1096,6 +1143,7 @@ impl Cases {
         }
         if tag == T_NAT || tag == T_BIG {
             let at = self.plans.len() as u32;
+            self.planned = at as usize;
             self.plan(k, s, env, v)?;
             return self.is(st, NUMBER, 0, at);
         }
@@ -1130,7 +1178,7 @@ impl Cases {
             }
         }
         self.by_k = false;
-        let (_, x) = self.look_with(k, s, env, v, 0)?;
+        let (_, x) = self.look_with(k, s, env, v, 0, 0)?;
         self.states[st as usize].everywhere = self.by_k;
         let a = self.register_of(k, x);
         self.is(st, LOOK, a, 0)
@@ -1149,6 +1197,7 @@ impl Cases {
     fn go_on(&mut self, k: &mut K2, s: &Store, env: &Env, w: u32) -> Result<u32, Stop> {
         let (to, parts) = self.settle(k, s, env, w)?;
         let at = self.plans.len();
+        self.planned = at;
         self.plans.push(to);
         let mut i = 0;
         while i < parts.len() {
@@ -1160,6 +1209,7 @@ impl Cases {
 
     fn plan_run(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run) -> Result<u32, Stop> {
         let at = self.plans.len();
+        self.planned = at;
         let mut i = 0;
         while i < run.n {
             let v = k.heap.args[(run.at + i) as usize];
@@ -1170,7 +1220,11 @@ impl Cases {
     }
 
     /// Adds to `plans` how the word for `v` is made of those that the registers hold.
+    /// A value that names its parts many times is written out, so the limit is asked for at each part. Every part takes a word before those in it.
     fn plan(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(), Stop> {
+        if self.plans.len() - self.planned > PLAN {
+            return self.give_up(10);
+        }
         let val = k.heap.look(v);
         let tag = val.tag();
         if tag == T_VAR {
@@ -1262,7 +1316,7 @@ impl Cases {
                 let x = self.variables[(state.first + state.a) as usize];
                 self.with(k, s, state.value, x, to)?
             } else {
-                self.look_with(k, s, env, state.value, to)?.0
+                self.look_with(k, s, env, state.value, to, 0)?.0
             };
             let (w, n) = self.drive(k, s, env, w)?;
             if n == 0 {
@@ -1495,7 +1549,7 @@ impl Cases {
             // An operation on numbers that are there is done at once.
             let state = self.states[of as usize];
             if state.kind == OPERATE {
-                if let Some(w) = self.at_once(next, state) {
+                if let Some(w) = self.at_once(next, state, NESTED) {
                     let mut i = 0;
                     while i < n {
                         next = self.after_plan(next);
@@ -1548,7 +1602,7 @@ impl Cases {
     }
 
     /// The result of an operation whose state's registers are planned at `at`, if all it takes are small numbers that are there.
-    fn at_once(&mut self, at: usize, state: State) -> Option<u64> {
+    fn at_once(&mut self, at: usize, state: State, depth: u32) -> Option<u64> {
         let mut found = [0u64; 2];
         let n = if state.a == OP_SUCC { 1 } else { 2 };
         let mut plan = state.at as usize;
@@ -1572,10 +1626,10 @@ impl Cases {
                         return None;
                     }
                     let state = self.states[(its >> PLAN_BITS) as usize];
-                    if state.kind != OPERATE {
+                    if state.kind != OPERATE || depth == 0 {
                         return None;
                     }
-                    found[i] = self.at_once(of + 2, state)?;
+                    found[i] = self.at_once(of + 2, state, depth - 1)?;
                 } else {
                     let (w, _) = self.word(of);
                     found[i] = self.seen(w);
