@@ -659,6 +659,10 @@ struct Course<'a> {
     /// Whether `Beside` has its turn only while the disk is what the threads wait for.
     for_the_disk: bool,
     never: bool,
+    /// Trial: each thread asks for the chunk that comes `AHEAD` after the one it begins, and the one that follows the disk only waits.
+    by_all: bool,
+    /// Trial: the threads that decode take less of a processor than the one that asks.
+    humble: bool,
     /// Whether the file comes from a disk, and what has been read of it goes back.
     passing: bool,
 }
@@ -779,6 +783,10 @@ impl Course<'_> {
     #[partial]
     #[unconfined]
     fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
+        if self.humble {
+            // This thread only, to nice 10.
+            let _ = linux::setpriority(0, 0, 10);
+        }
         let mut desk = self.desk();
         self.touch(part);
         desk.log.was(Doing::Touch);
@@ -841,7 +849,7 @@ impl Course<'_> {
     fn follow(&self) {
         let mut asked = 0;
         for at in 0..self.done.len() {
-            while asked <= at + AHEAD && asked < self.done.len() {
+            while asked <= (if self.by_all { AHEAD } else { at + AHEAD }) && asked < self.done.len() {
                 if !self.ask(asked) {
                     // Then each thread waits for what it reads.
                     self.come.store(self.done.len(), Ordering::Relaxed);
@@ -968,6 +976,9 @@ impl Course<'_> {
         }
         if self.next.compare_exchange(at, at + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return true;
+        }
+        if self.by_all && at + AHEAD + 1 < self.done.len() {
+            self.ask(at + AHEAD + 1);
         }
         self.read_and_decode(at, desk, piece)
     }
@@ -1165,6 +1176,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         // For a trial only: ORLEANS_TURN=early checks early at every wait, as before, and ORLEANS_TURN=never at none.
         for_the_disk: when == When::Waiting && std::env::var("ORLEANS_TURN").map_or(true, |turn| turn != "early"),
         never: std::env::var("ORLEANS_TURN").is_ok_and(|turn| turn == "never"),
+        by_all: std::env::var("ORLEANS_ASK").is_ok_and(|ask| ask == "all"),
+        humble: std::env::var("ORLEANS_ASK").is_ok_and(|ask| ask == "nice"),
         // Whoever measures with a file in memory wants it to stay there.
         passing: probed > SOON,
     };
