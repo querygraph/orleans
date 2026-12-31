@@ -16,7 +16,7 @@ mod machine;
 #[cfg(test)]
 mod verdicts;
 
-use machine::{NEAR, Times, far_read, processor, threads as threads_of};
+use machine::{NEAR, Times, disk, far_read, processor, threads as threads_of};
 
 fn reason(what: What) -> &'static str {
     match what {
@@ -431,6 +431,7 @@ fn main() {
                 );
                 eprintln!("orleans: its threads, ms by the clock/on a processor: {}", threads_of(&info));
                 eprintln!("orleans: on {}; a far read takes {} ns within 2 MB and {} ns anywhere among the rows", processor(), far.0, far.1);
+                eprintln!("orleans: the file is on {}", disk(path.as_str()));
                 eprintln!("orleans: until the file was read: {}", half_way.since(&began));
                 eprintln!("orleans: then: {}", done.since(&half_way));
             }

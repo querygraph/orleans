@@ -6,6 +6,7 @@ use orleans_term::Pages;
 use orleans_term::expr::Node;
 use std::fs;
 use std::hint::black_box;
+use std::os::linux::fs::MetadataExt;
 use std::time::Instant;
 
 /// What `/proc/stat` has for all processors together, in ticks of 10 ms, by Linux's names. `steal` is what other machines
@@ -200,6 +201,82 @@ pub fn far_read(rows: &Pages<Node>, among: usize) -> u64 {
     }
     black_box(x);
     since.elapsed().as_nanos() as u64 / READS
+}
+
+/// What the file lies on, as far as Linux tells: the numbers of its device, the file system and what that is mounted from, the
+/// most that Linux asks of the disk in one request, how far it reads ahead unasked, and who orders its requests. The Arena tells
+/// nothing of its disk, and how soon a file comes goes by these.
+pub fn disk(path: &str) -> String {
+    let Ok(file) = fs::metadata(path) else { return String::from("unknown") };
+    // As Linux packs a device's two numbers into one.
+    let device = file.st_dev();
+    let numbers = format!("{}:{}", (device >> 8 & 0xfff) | (device >> 32 & 0xffff_f000), (device & 0xff) | (device >> 12 & 0xffff_ff00));
+    let mut text = format!("device {}", numbers);
+    if let Ok(mounts) = fs::read("/proc/self/mountinfo") {
+        let (system, from) = mounted(&mounts, numbers.as_bytes());
+        if system.len() > 0 {
+            text.push_str(&format!(", {} from {}", std::str::from_utf8(system).unwrap_or("unknown"), std::str::from_utf8(from).unwrap_or("unknown")));
+        }
+    }
+    if let Some(most) = queue(&numbers, "max_sectors_kb") {
+        text.push_str(&format!(", at most {} KB a request", field(&most, 0)));
+    }
+    if let Some(ahead) = queue(&numbers, "read_ahead_kb") {
+        text.push_str(&format!(", {} KB read ahead unasked", field(&ahead, 0)));
+    }
+    if let Some(order) = queue(&numbers, "scheduler") {
+        text.push_str(&format!(", requests ordered by {}", std::str::from_utf8(line(&order, b"")).unwrap_or("unknown")));
+    }
+    text
+}
+
+/// What Linux keeps of the queue of the disk with these numbers, under a name. A part of a disk has it one folder up.
+fn queue(numbers: &str, name: &str) -> Option<Vec<u8>> {
+    match fs::read(format!("/sys/dev/block/{}/queue/{}", numbers, name).as_str()) {
+        Ok(kept) => Some(kept),
+        Err(_) => fs::read(format!("/sys/dev/block/{}/../queue/{}", numbers, name).as_str()).ok(),
+    }
+}
+
+/// The file system that is mounted from the device with these numbers, and what from: in a line of `/proc/self/mountinfo` the
+/// third word is the numbers, and the two words after a lone `-` are these. Nothing if no line has the numbers.
+fn mounted<'a>(mounts: &'a [u8], numbers: &[u8]) -> (&'a [u8], &'a [u8]) {
+    let mut at = 0;
+    while at < mounts.len() {
+        let mut end = at;
+        while end < mounts.len() && mounts[end] != b'\n' {
+            end += 1;
+        }
+        let mount = &mounts[at..end];
+        if word(mount, 2) == numbers {
+            let mut k = 0;
+            while k + 3 <= mount.len() && &mount[k..k + 3] != b" - " {
+                k += 1;
+            }
+            if k + 3 <= mount.len() {
+                return (word(&mount[k + 3..], 0), word(&mount[k + 3..], 1));
+            }
+        }
+        at = end + 1;
+    }
+    (&mounts[..0], &mounts[..0])
+}
+
+/// The word after so many spaces, or nothing.
+fn word(text: &[u8], spaces: usize) -> &[u8] {
+    let mut left = spaces;
+    let mut at = 0;
+    while at < text.len() && left > 0 {
+        if text[at] == b' ' {
+            left -= 1;
+        }
+        at += 1;
+    }
+    let mut end = at;
+    while end < text.len() && text[end] != b' ' {
+        end += 1;
+    }
+    &text[at..end]
 }
 
 /// The milliseconds so far in which some thread waited, by `/proc/pressure`; 0 where Linux doesn't count them.
