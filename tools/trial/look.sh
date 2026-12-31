@@ -26,3 +26,6 @@ for dir in / /mnt; do
     done
     rm -f $f
 done
+at "a read far outside the caches, as a checker's report measures it in the Arena"
+gcc -O2 -pthread -o /tmp/far tools/trial/far.c && for k in 1 2 3; do /tmp/far 2700 4; /tmp/far 2700 4 huge; done
+grep -E "^thp_fault_alloc|^thp_fault_fallback " /proc/vmstat

@@ -1,1 +1,1 @@
-16 scattered:1100:12000 now cases
+12 scattered:1100:12000 t1 now t1+ORLEANS_EARLY=wait s1 s1+ORLEANS_EARLY=wait t1+ORLEANS_EARLY=0

@@ -2,6 +2,7 @@
 """tools/trial/run.py BUILDS FILE PLAN: times builds of Orleans on FILE while memory is as full of other files as in the Arena.
 
 A line of PLAN is a number of rounds, how the memory is filled before each run, and the builds: `6 small now back ahead`.
+A build may have settings of the environment after it, `now+ORLEANS_EARLY=0`: then one build is compared with itself.
 The first build is what the others are compared with. The order changes from round to round. All times are by the clock
 that only goes forward. A run's work is counted twice: what Linux says of the process, and what all processors did,
 since some of the work is done by threads of Linux's own.
@@ -144,17 +145,27 @@ def run(name, how):
     fill(how)
     memory = words('/proc/meminfo')
     there = ready()
-    before, used, work, room = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
+    build, *settings = name.split('+')
+    env = dict(os.environ)
+    env.update(s.split('=', 1) for s in settings)
+    before, work, room = words('/proc/vmstat'), busy(), of_threads()
     t = time.monotonic()
-    r = subprocess.run([os.path.join(builds, name), 'check', file, '4', '--lean=format'], capture_output=True, text=True)
+    r = subprocess.Popen([os.path.join(builds, build), 'check', file, '4', '--lean=format'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    # Linux gives a run's own account, with the most memory that it had, to whoever waits for it. It writes a few lines,
+    # so nothing of it waits for a reader meanwhile.
+    _, status, used = os.wait4(r.pid, 0)
     t = time.monotonic() - t
-    after, now, done, made = words('/proc/vmstat'), resource.getrusage(resource.RUSAGE_CHILDREN), busy(), of_threads()
-    out = {'time': t, 'user': now.ru_utime - used.ru_utime, 'linux': now.ru_stime - used.ru_stime,
-           'all': sum(done[:2]) - sum(work[:2]), 'room': made - room, 'stolen': done[2] - work[2]}
-    print('%-6s %6.2f s | %5.1f s in the program, %5.1f in Linux; all processors %5.1f, of that to make room %4.1f; stolen %.1f | %s, exit %d | free before: %d MB, huge pages ready %d, cached %d MB' % (
-        name, t, out['user'], out['linux'], out['all'], out['room'], out['stolen'], r.stdout.strip(), r.returncode, memory['MemFree'] >> 10, there, memory['Cached'] >> 10))
+    r.returncode = os.waitstatus_to_exitcode(status)
+    said, told = r.stdout.read(), r.stderr.read()
+    r.stdout.close()
+    r.stderr.close()
+    after, done, made = words('/proc/vmstat'), busy(), of_threads()
+    out = {'time': t, 'user': used.ru_utime, 'linux': used.ru_stime, 'all': sum(done[:2]) - sum(work[:2]), 'room': made - room,
+           'stolen': done[2] - work[2], 'most': used.ru_maxrss / 1e6}
+    print('%-6s %6.2f s | %5.1f s in the program, %5.1f in Linux; all processors %5.1f, of that to make room %4.1f; stolen %.1f; at most %.2f GB | %s, exit %d | free before: %d MB, huge pages ready %d, cached %d MB' % (
+        name, t, out['user'], out['linux'], out['all'], out['room'], out['stolen'], out['most'], said.strip(), r.returncode, memory['MemFree'] >> 10, there, memory['Cached'] >> 10))
     print('       ' + ', '.join('%s %d' % (k, after.get(k, 0) - before.get(k, 0)) for k in WATCHED))
-    for line in r.stderr.splitlines():
+    for line in told.splitlines():
         print('       ' + line)
     sys.stdout.flush()
     if r.returncode != 0:
@@ -176,7 +187,7 @@ for line in open(plan):
     print('\n--- %d rounds, memory: %s; beside the median the difference to `%s` in the same round, with its standard error' % (rounds, how, names[0]))
     for name in names:
         text = '%-6s' % name
-        for what in ['time', 'user', 'linux', 'all']:
+        for what in ['time', 'user', 'linux', 'all', 'most']:
             x = [g[what] for g in got[name]]
             text += ' | %s %6.2f' % (what, statistics.median(x))
             if name != names[0]:
