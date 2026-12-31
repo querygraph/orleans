@@ -34,10 +34,12 @@ is corrected in its place and says so.
    and the file is read after 3.38 s, with 5% of the processors' time idle. So the check
    stays for the time that the disk leaves, and gives way when the threads are late (5.2).
    What we lose in the Arena is the disk's time: PluPlu has the same file after 2.29 s.
-6. **The first step is ready on a branch:** the reader's small table of first copies. 1.2 GB
-   less and 0.30 ± 0.05 s less where memory is as in the Arena, nothing lost where it is
-   empty, 3.7% more instructions, which cost no place now. With the early check off as well:
-   0.82 ± 0.07 s less, 5%.
+6. **The candidate is on a branch (`podium-1`):** the reader's small table of first copies,
+   the early check for the disk's time only, and a report of what the threads spent their
+   time on. On four processors with the Arena's memory it takes 0.80 ± 0.10 s less of 16,
+   5%, and 1.19 GB less of 4.98 (5.3). Where the disk is slow it takes as long as the live
+   code. 3.7% more instructions, which cost no place now. It goes to the Arena when every
+   check is clean and two readers who didn't write it have found no hole.
 7. **Over all 515 tests Orleans takes 54 s and PluPlu 21 s.** Tonight's version takes 17 s off.
    Six wrong files cost another 9.5 s, all of it in K0: in three of them for one number of
    2^19 steps, in the other three for arrays and a loop (corrected, 6.1).
@@ -339,14 +341,14 @@ PluPlu takes 21 s.
 
 | | What | Why | State |
 |---|---|---|---|
-| 1 | The reader's small table of first copies (DESIGN.md 22 on the branch) | 2 GB of tables become 134 MB. Measured on 29 December: 0.44 ± 0.07 and 0.65 ± 0.10 s less of 15.3 s where memory is as in the Arena; 0.05 ± 0.12 and 0.25 ± 0.07 s more of 14 s where it is empty. 160.5 G on one thread where there were 154.8 | Merged with `main` as branch `table-3`, builds, profile made again. Measured again (5.1): 0.30 ± 0.05 s less, 1.18 GB less. Left: all checks, and the reader on claims 28 to 31, who is at work |
+| 1 | The reader's small table of first copies (DESIGN.md 22 on the branch) | 2 GB of tables become 134 MB. Measured on 29 December: 0.44 ± 0.07 and 0.65 ± 0.10 s less of 15.3 s where memory is as in the Arena; 0.05 ± 0.12 and 0.25 ± 0.07 s more of 14 s where it is empty. 160.5 G on one thread where there were 154.8 | Merged with `main` as branch `table-3`, builds, profile made again. Measured again (5.1): 0.30 ± 0.05 s less, 1.18 GB less. In the candidate (5.3). Left: all checks, and the reader on claims 28 to 31, who is at work |
 | 2 | The report says more: seconds of each thread by what it did (decoding, placing, early checks, the plan, waiting), bytes read against bytes from storage, Linux's version, what a far read costs | 1.8. Every later step is chosen by it | Written on the branch `podium-1`: the threads' time by eleven kinds, by the clock and on a processor, how long they had no processor, how many rows waited for the chunks before; of the thread that asks ahead, its time on a processor and without one; Linux's version; megabytes read and from storage; a far read within 2 MB and anywhere. Goes with step 1, since a report alone isn't an improvement |
-| 3 | The early check, measured alone | 1.3. If it gains nothing in the Arena's conditions, it goes, and K2's tables aren't made while the file is read | Measured twice (5.1, 5.2): on four processors it loses 0.28 to 0.58 s, all of it in threads that wait for their turn, and none for the disk, which is ahead there. In the Arena the disk is behind (our report there), so it stays for that, and gives way while a chunk has come that nobody has begun. Written on the branch `podium-1`. A third trial has it against the live code, and on a disk that four threads wait for |
+| 3 | The early check, measured alone | 1.3. If it gains nothing in the Arena's conditions, it goes, and K2's tables aren't made while the file is read | Measured twice (5.1, 5.2): on four processors it loses 0.28 to 0.58 s, all of it in threads that wait for their turn, and none for the disk, which is ahead there. In the Arena the disk is behind (our report there), so it stays for that, and gives way while a chunk has come that nobody has begun. Written on the branch `podium-1` and measured (5.3): 0.39 ± 0.07 s less than an early check at every wait where the threads are late, the same where the disk is (−0.01 ± 0.05 s), and there the early check is worth 3.4 s of 20.8. Since `0ef5aaa` it also ends when the last chunk has been begun; a fourth trial measures that |
 | 4 | Have the file as soon as the disk can give it, without filling Linux's cache | In the live round PluPlu has the file after 2.29 s and we after 3.24 s, from the same disk. It reads past the cache on 16 threads; ours come through the cache, asked for by one thread, which does all of Linux's work for those pages itself. Linux takes 5.9 s of processor while the file is read. How much of it is the cache's isn't known: the 1.0 s for reads and 2.2 s for pages in the report are by the clock and summed over threads, so they can't be taken from it, as Astra points out (4.1). The report gets each thread's processor time by activity first (step 2) | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. GitHub's runners have Linux 7.0, so the trial can measure it, against a control that reads the same way without the flag (6.1). `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
 | 5 | A store that keeps less | 58% of the terms of Lean's library are in proofs only, and 63 to 71% of Mathlib's. But as the rows lie, only 320 MB of whole pages belong to single proofs, and a page given back after it was written saves no fault (Astra's count, 4.3). So dropping rows when a theorem is checked gives little; rows would have to lie apart, with ids that stay | No change to the store before a trace of page uses, in the order in which the threads work, shows what could go before the most memory is reached. Then a design, a reader's attack, and the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
 | 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38, in two groups (1.7): 5.35 s for one number of 2^19 steps, 4.15 s for arrays and a loop. sieve does each of the six in 0.07 to 0.17 s by evaluating. K2 isn't the way as it stands, since its session is full after 2^18 values | First a profile of K0 on each wrong twin: what forces the slow operand, and how often argument vectors are built again (Astra, 4.5). Then whether the machine of DESIGN.md 20 can work a closed term out for K0. No rule for the tests' own function unless the user wants one. K0 still refuses, alone |
-| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charges an addition of large numbers like a product, and gives up; with the budget lifted the test takes 3.3 s here, not 7.7. The charge has to say what an operation takes. `reachability`: the machine stops eight times for reason 25, no step made after a look |
+| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charged an addition of large numbers like a product, and gave up. Written on the branch `podium-2`: a step for 64 limbs read or written, a product by its factors, and 2^28 steps, which are the six seconds that the budget was meant to be. On one thread here the test takes 2.6 s and 26 MB, where it took 7.1 s and 4.15 GB. Only that file has been tried: the checks and a reader's attack are to come. `reachability`: the machine stops eight times for reason 25, no step made after a look |
 | 10 | K0's hashes on pages that are made when used | 383 MB that are written to and never used when K2 goes first (Astra's count, 4.2). In the Arena these are 110,000 of the 262,000 page faults after the file is read, by our own report | A trial by itself. Small in time, 7% in memory |
 | 11 | K2 reads the tops of a new value's arguments from an array of their own | A third of the arguments lie more than 1 MiB behind in the thread's values (Astra's count, 4.4). Whether those reads miss the caches isn't known | A trial by itself, with a build that holds each top against the old way |
 | 9 | 8.4 G instructions fewer | 7th place in the Arena's order | Nothing in sight gives it without a change to the reader's decoding. After the steps above |
@@ -354,7 +356,8 @@ PluPlu takes 21 s.
 ### Order
 
 1. **Tonight:** the trial of steps 1 and 3 on GitHub's runners (done, 5.1), a second one for
-   the early check (done, 5.2), a third with the candidate (running), and the Arena's
+   the early check (done, 5.2), a third with the candidate (done, 5.3), a fourth with its
+   last form and a disk between the two cases (waiting for a runner), and the Arena's
    figures for tonight's version (pull request 678, merge at 00:17 PST). All go into this file.
 2. **31 December:** the candidate is the small table, the early check that gives way when
    the threads are late, and the report of step 2 (branch `podium-1`). Its profile made
@@ -715,6 +718,48 @@ what its threads did while the file was read.
 - A far read on these runners, with the probe as corrected: 135 ns within 2 MB and 256 ns
   anywhere on small pages, 127 and 136 ns on huge ones, and 189 and 142 ns with four
   threads at it (Xeon 6975P-C).
+
+### 5.3 The candidate, 30 December 21:40 PST
+
+The candidate is `d6c7a28`: the small table, the early check only while no chunk has come
+that nobody has begun, and the report. A second build of it (`a786412`) has a switch for the
+trial: early checks at every wait, as in the live code, or none. Two jobs with memory as in
+the Arena, 12 rounds each, on an EPYC 9V74 and a Xeon 6973P-C; a third was still running when
+this was written. One with empty memory, 8 rounds, on a Xeon 8573C. One with a disk made
+slow, 10 rounds, on an EPYC 9V74: its file takes 11.7 s to come, so the threads wait for it
+four fifths of the time. All 200 runs accepted the file.
+
+| | Memory as in the Arena, 24 rounds | By machine | Empty memory | A slow disk |
+|---|---:|---|---:|---:|
+| The live code takes | | 15.7 and 17.5 s | 14.4 s | 17.3 s |
+| The candidate against it | −0.80 ± 0.10 s | −0.68, −0.93 | −0.45 ± 0.04 s | +0.00 ± 0.06 s |
+| Its rule against an early check at every wait, in one build | −0.39 ± 0.07 s | −0.44, −0.33 | −0.35 ± 0.04 s | −0.01 ± 0.05 s |
+| Its rule against no early check, in one build | +0.08 ± 0.09 s | +0.06, +0.10 | +0.16 ± 0.04 s | −3.42 ± 0.05 s |
+| Its most memory against the live code's | −1.19 GB of 4.98 | | −1.24 GB of 5.00 | −1.43 GB of 5.17 |
+
+- **Where the threads are the limit the candidate is 5% faster.** The file is read 1.8 s
+  sooner, Linux takes 0.78 s less, and there are 0.46 million page faults fewer of 1.28
+  million. Half of the gain is the rule and half the table.
+- **Where the disk is the limit it takes as long as the live code,** and the rule is the old
+  one there: every wait is one for the disk. The early check is worth 3.4 s of 20.8: it
+  accepts 582,000 declarations while the file comes, in 43.5 s of the threads' time. On the
+  trial's disk it also makes the last chunk come 2.6 s later, because that disk needs a
+  processor to unpack what it gives. A real disk doesn't, so there the gain is larger.
+- **Against no early check at all the rule lost 0.16 ± 0.04 s with empty memory.** It went
+  on checking early after the last chunk had been begun. Then the disk has no more to give,
+  and an early check only makes the end of the reading later. `0ef5aaa` ends them there; the
+  fourth trial has that form against this one, in one build.
+- **The thread that asks ahead is what the file waits for on these machines.** It takes
+  2.0 s of a processor and waits 1.05 to 1.36 s for one, in the 3.3 to 3.6 s until the last
+  chunk has come. With early checks at every wait it waits 2.1 to 2.2 s, and the last chunk
+  comes 0.6 to 0.9 s later. Linux does its work for the cache's pages in whichever thread
+  asks for them. Whether the same holds in the Arena, where PluPlu has the file 0.95 s
+  before us, the candidate's report says in its first round there.
+- **What the four threads do until the file is read,** with empty memory, 4.4 s: rows 6.8 s,
+  decoding 3.2 s, reading the file from Linux's cache 1.2 s, giving it back 1.05 s, taking
+  chunks in 0.6 s; idle for their turn to take a chunk in 2.7 s and for the chunks before
+  1.7 s. Together they had no processor for 4.65 s: five threads and the unpacking of the
+  trial's disk share four processors.
 
 ## Part 6. Answer to Astra's review
 
