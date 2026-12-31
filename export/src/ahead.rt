@@ -41,7 +41,9 @@ use crate::record::{Batch, Record, Tag, decode_runs};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
 use orleans_term::{Beside, Deep, Growing, Pages, Sets, Sizes, Store, When};
+use std::env;
 use std::fs::File;
+use std::io::{self, IoSliceMut};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::linux;
 use std::os::unix::fs::FileExt;
@@ -364,6 +366,25 @@ impl Rows {
     }
 }
 
+/// `RWF_DONTCACHE`: the system doesn't keep what it reads for this request. Linux has it from 6.14.
+const DONT_CACHE: u32 = 0x80;
+
+/// For a trial: fills `into` from the file at `at`, and asks the system not to keep the pages that it reads for that.
+/// `false` if the system doesn't know how, or gives nothing: the caller then reads as usual.
+#[partial]
+#[unconfined]
+fn fill_past(file: &File, into: &mut [u8], at: u64) -> bool {
+    let fd = file.as_fd().as_raw_fd().cast_unsigned();
+    let mut have = 0;
+    while have < into.len() {
+        match io::read_vectored_with(fd, &mut [IoSliceMut::new(&mut into[have..])], at as usize + have, DONT_CACHE) {
+            Ok(count) if count > 0 => have += count,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The lines that start in a chunk, as the file has them.
 #[derive(Drop)]
 struct Piece {
@@ -371,11 +392,14 @@ struct Piece {
     /// Where they are in it.
     first: usize,
     end: usize,
+    /// For a trial: read past the system's memory (`fill_past`), and how many bytes came so.
+    past: bool,
+    passed: u64,
 }
 
 impl Piece {
     fn new() -> Piece {
-        Piece { buffer: Vec::new(), first: 0, end: 0 }
+        Piece { buffer: Vec::new(), first: 0, end: 0, past: false, passed: 0 }
     }
 
     /// Reads the lines that start in these bytes of the file, `from` on and before `to`.
@@ -395,7 +419,9 @@ impl Piece {
             if buffer.len() < want + 1 {
                 buffer.resize(want + 1, 0);
             }
-            if file.read_exact_at(&mut buffer[have..want], start + have as u64).is_err() {
+            if self.past && fill_past(file, &mut buffer[have..want], start + have as u64) {
+                self.passed += (want - have) as u64;
+            } else if file.read_exact_at(&mut buffer[have..want], start + have as u64).is_err() {
                 return false;
             }
             if from > 0 && have == 0 {
@@ -784,6 +810,10 @@ struct Course<'a> {
     to_the_end: bool,
     /// Whether the file comes from a disk, and what has been read of it goes back.
     passing: bool,
+    /// For a trial (`ORLEANS_READ=past`): the threads read their chunks themselves and past the system's memory, nobody asks
+    /// the disk ahead, and nothing has to go back. `passed` counts the bytes that came so.
+    past: bool,
+    passed: AtomicU64,
 }
 
 /// The store for a thread that does something else until its chunk can go on.
@@ -871,6 +901,7 @@ impl Course<'_> {
         self.touch(part);
         let mut desk = self.desk();
         let mut piece = Piece::new();
+        piece.past = self.past;
         loop {
             let at = self.next.fetch_add(1, Ordering::Relaxed);
             if at >= self.done.len() {
@@ -895,6 +926,7 @@ impl Course<'_> {
         self.touch(part);
         let mut desk = self.desk();
         let mut piece = Piece::new();
+        piece.past = self.past;
         let mut hand = beside.hand(self.strict);
         while !self.failed.load(Ordering::Relaxed) {
             let meanwhile = Meanwhile { course: self, at: desk.at, step: desk.step };
@@ -922,6 +954,10 @@ impl Course<'_> {
     #[partial]
     #[unconfined]
     fn watch(&self) {
+        if self.past {
+            self.come.store(self.done.len(), Ordering::Relaxed);
+            return;
+        }
         let mut asked = 0;
         for at in 0..self.done.len() {
             while asked <= at + AHEAD && asked < self.done.len() {
@@ -1056,6 +1092,8 @@ impl Course<'_> {
         let since = Instant::now();
         let is_there = piece.read(self.file, self.size, from, to);
         self.reading.fetch_add(nanos(since), Ordering::Relaxed);
+        self.passed.fetch_add(piece.passed, Ordering::Relaxed);
+        piece.passed = 0;
         if !is_there || !desk.decode(at, piece.lines(), self.rows, self.room) {
             return false;
         }
@@ -1213,6 +1251,10 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     while (done.len() * bytes) < size as usize {
         done.push(AtomicBool::new(false));
     }
+    let past = match env::var("ORLEANS_READ") {
+        Ok(text) => text == "past",
+        Err(_) => false,
+    };
     let when = beside.when(size, strict);
     let probed = if when == When::Waiting { probe(file, size) } else { 0 };
     let aside = when != When::Never && (when != When::Waiting || probed > SOON);
@@ -1239,7 +1281,9 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
         // Whoever measures with a file in memory wants it to stay there.
-        passing: probed > SOON,
+        passing: probed > SOON && !past,
+        past,
+        passed: AtomicU64::new(0),
     };
     thread::scope(|scope| {
         let course = &course;
@@ -1259,7 +1303,10 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
             handle.join();
         }
     });
-    let Course { shelf, failed, fetched, reading, paging, .. } = course;
+    let Course { shelf, failed, fetched, reading, paging, passed, .. } = course;
+    if past {
+        eprintln!("orleans: {} of {} MB read past the system's memory", passed.into_inner() >> 20, size >> 20);
+    }
     let Shelf { mut store, mut info, mut nodes, rows, names: _, ends: _ } = shelf.into_inner();
     info.decode_nanos = nanos(since);
     info.probe_nanos = probed;
