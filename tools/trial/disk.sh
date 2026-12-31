@@ -6,7 +6,8 @@ set -euo pipefail
 sudo modprobe zram && sudo modprobe dm-delay
 # A device of its own: some runners use the first one already.
 z=zram$(sudo cat /sys/class/zram-control/hot_add)
-echo lz4 | sudo tee /sys/block/$z/comp_algorithm > /dev/null
+# COMP=zstd makes it half as fast: then four threads wait for the disk, as eight do in the Arena.
+echo "${COMP:-lz4}" | sudo tee /sys/block/$z/comp_algorithm > /dev/null
 echo 7G | sudo tee /sys/block/$z/disksize > /dev/null
 sudo dmsetup create slow --table "0 $(sudo blockdev --getsz /dev/$z) delay /dev/$z 0 1"
 sudo mkfs.ext4 -q -m 0 -T largefile4 -E nodiscard /dev/mapper/slow

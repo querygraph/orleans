@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: [arena-1, arena-2, arena-3, half]
+        plan: [arena-1, arena-2, arena-3, half, slow]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,6 +76,7 @@ jobs:
       - name: A disk as fast as the Arena's
         env:
           AHEAD_KB: ${{ (matrix.plan == 'arena-1' || matrix.plan == 'arena-2') && '1024' || '128' }}
+          COMP: ${{ matrix.plan == 'slow' && 'zstd' || 'lz4' }}
         run: bash tools/trial/disk.sh mathlib.ndjson.zst /arena
       - name: The runs
         timeout-minutes: 70
