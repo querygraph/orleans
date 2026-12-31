@@ -94,9 +94,17 @@ const F_BOTH: u64 = 4;
 /// A state has so many registers at most, and there are so many states.
 const REGISTERS: usize = 40;
 const STATES: usize = 1 << 12 >> SMALL;
-/// `Nat.pow` and `Nat.gcd` among the operations.
+/// `Nat.mul`, `Nat.pow`, `Nat.gcd`, `Nat.mod` and `Nat.div` among the operations.
+const MUL: u32 = 3;
 const POW: u32 = 4;
 const GCD: u32 = 5;
+const MOD: u32 = 6;
+const DIV: u32 = 7;
+/// A step of the machine takes about as long as it takes to read or write so many limbs of a large number, or to multiply half
+/// as many by one: 25 ns, measured on `gf3-matrix-product` of the Arena's tests, whose numbers have 19,000 limbs.
+const LIMBS: u64 = 64;
+/// Twice the limbs from which `nat::mul` makes a product of three products of halves.
+const HALVED: u64 = 80;
 /// So many reductions to a next state, and so many looks from outside to inside.
 const REDUCTIONS: u32 = 1 << 10;
 const NESTED: u32 = 6;
@@ -1456,6 +1464,29 @@ fn forward(from: &mut [u64], to: &mut Vec<u64>, w: u64) -> u64 {
     }
 }
 
+/// The steps that an operation on numbers of `n` and `m` limbs counts as before it is made. Most go through their operands once.
+/// A product goes through each limb of one factor for each of the other, and where both are long, three products of halves do
+/// for four (`nat::mul`). A division does as a product, and Euclid's way takes one for a few bits. A number has fewer than 2^32
+/// limbs.
+fn toll(op: u32, n: u64, m: u64) -> u64 {
+    let once = (n + m) / LIMBS + 1;
+    if op == MUL {
+        let mut short = if n < m { n } else { m };
+        let mut steps = n * m / (2 * LIMBS);
+        while short >= HALVED {
+            steps -= steps / 4;
+            short /= 2;
+        }
+        once + steps
+    } else if op == GCD {
+        once + n * m / 4
+    } else if op == POW || op == MOD || op == DIV {
+        once + n * m / LIMBS
+    } else {
+        once
+    }
+}
+
 impl Cases {
     /// What a closed value of `Bool` or `Nat` comes to.
     pub fn compute(&mut self, k: &mut K2, s: &Store, env: &Env, question: u32, most: u64) -> Result<Came, Stop> {
@@ -1692,10 +1723,8 @@ impl Cases {
         if !self.is_numeral(x) || !self.is_numeral(y) {
             return self.give_up(13);
         }
-        // One operation on large numbers takes as long as many steps: a product goes through each limb of one for each of the other.
-        let (n, m) = (self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
-        // Euclid's way takes a division for a few bits.
-        self.steps += (n + m + if op == GCD { n * m } else { n * m / 16 }) / 4;
+        // One operation on large numbers takes as long as many steps.
+        self.steps += toll(op, self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
         if self.steps > self.most {
             return self.give_up(16);
         }
@@ -1705,8 +1734,8 @@ impl Cases {
             return Ok(self.truth(if op == OP_BEQ { c == 0 } else { c <= 0 }));
         }
         let r = if op == OP_SUCC { nat::add(a, b) } else { nat_big_op(op as usize - 1, a, b, k.nat_max)? };
-        // A power or a shift says by its result what it took. One alone is in Lean's limit; many are not.
-        self.steps += r.len() as u64 * if op == POW { 64 } else { 1 };
+        // The result is written, and a power says by its result what it took. One alone is in Lean's limit; many are not.
+        self.steps += if op == POW { r.len() as u64 * LIMBS } else { r.len() as u64 / LIMBS };
         self.big(r)
     }
 

@@ -245,7 +245,7 @@ fn after_all(s: &Store, env: &Env, names: &[u32], least: u32) -> u32 {
 }
 
 /// So many steps of `cases` at most for one declaration, some six seconds. After that K0 decides, as it does without them.
-const CASES: u64 = 1 << 26;
+const CASES: u64 = 1 << 28;
 /// So many evaluations for finding the states of one question, each of which takes about as long as eight steps, and so many words of arguments.
 const SEARCH: i64 = 1 << 22;
 const ARGUMENTS: usize = 1 << 26 >> SMALL;
