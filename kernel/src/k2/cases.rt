@@ -92,7 +92,7 @@ const F_SECOND: u64 = 3;
 const F_BOTH: u64 = 4;
 
 /// A state has so many registers at most, and there are so many states.
-const REGISTERS: usize = 64;
+const REGISTERS: usize = 40;
 const STATES: usize = 1 << 12 >> SMALL;
 /// `Nat.pow` and `Nat.gcd` among the operations.
 const POW: u32 = 4;

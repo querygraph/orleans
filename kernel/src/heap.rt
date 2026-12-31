@@ -85,8 +85,9 @@ const TOP_SHIFT: u32 = 20;
 const SCOPES_SHIFT: u32 = 8;
 const SCOPES: u32 = 0xfff;
 /// The variables that K2 names itself have numbers below this. Those from here on are for `k2::cases`, which
-/// takes them for something that they mustn't be anywhere else.
-pub const OWN: u32 = 3500;
+/// takes them for something that they mustn't be anywhere else. There are as few of those as it can do with: a declaration with
+/// more binders of one type inside each other goes to K0, and the Arena's `perf/app-lam` has 4,000.
+pub const OWN: u32 = 4006;
 const NAMING: u32 = 2;
 
 /// What a constant may do at the head of an application.

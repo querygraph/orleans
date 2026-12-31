@@ -1306,7 +1306,7 @@ Nobody has written these two down: they are what is left of `List.get!Internal`,
 - *Rule K.* A program over a `Finset` goes through `Eq.rec` with a proof of `f q = q`, where the quotient `q` is in a register. Lean goes on if the two sides are equal, and doesn't look at the proof. So the state keeps what the proof claims,
   with registers (`claimed`). If the sides are equal whatever the registers hold, the step is taken when the state is made. If not, the state looks at the register at which the last side gets stuck, and what it finds is put
   everywhere, not only where it looked, since the other side may have the same register (`compared`, `State::everywhere`).
-- *What it gives up:* a program that looks at a proof in another way (`Acc.rec`), or at a type; a cast from `T n` to `T m` with two numbers in registers; more than 64 registers, 4,096 states, 4,096 words for what one state hands to the next, 10,000 levels of a value within each other or 2^23 words of memory alive; whatever K2 itself gives up
+- *What it gives up:* a program that looks at a proof in another way (`Acc.rec`), or at a type; a cast from `T n` to `T m` with two numbers in registers; more than 40 registers, 4,096 states, 4,096 words for what one state hands to the next, 10,000 levels of a value within each other or 2^23 words of memory alive; whatever K2 itself gives up
   while it finds a state. Then K2 goes on as if nobody had asked.
 
 ### 20.5 The machine
