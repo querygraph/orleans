@@ -31,11 +31,11 @@
 //! memory (`Course::watch`). While the disk is what they wait for, a thread that can't go on does
 //! something with the declarations that are there (`Beside`): those of the first chunks, as far as every
 //! one of them is done. What it sees is never written again, and the store's arrays move only while
-//! nobody looks at them. While a chunk has come that nobody has begun, the threads are what the file waits
-//! for (`Course::is_late`): then one whose chunk has to wait for those before it sleeps, so that it goes
-//! on as soon as it can and the thread on the same core has all of the core till then. The disk always
-//! has its next requests, whether or not a thread gets a processor in time to make them. What has been
-//! read goes back to the system (`Course::give_back`).
+//! nobody looks at them. While a chunk has come that nobody has begun, or the last has been begun, the
+//! threads are what the file waits for (`Course::is_late`): then one whose chunk has to wait for those
+//! before it sleeps, so that it goes on as soon as it can and the thread on the same core has all of the
+//! core till then. The disk always has its next requests, whether or not a thread gets a processor in
+//! time to make them. What has been read goes back to the system (`Course::give_back`).
 //!
 //! What the threads spent their time on is counted (`Spent`), for the caller to tell.
 
@@ -807,12 +807,13 @@ impl Course<'_> {
         self.tell(desk.log);
     }
 
-    /// Whether the threads are what the file waits for, and not the disk: a chunk has come that nobody has begun. Then a thread
-    /// that did something else until its turn would come to its turn late, and all whose chunks follow would wait with it. Whoever
-    /// measures or tests with a file in memory wants `Beside` at every wait, and is told no.
+    /// Whether the threads are what the file waits for, and not the disk: a chunk has come that nobody has begun, or the disk
+    /// has no more to give. Then a thread that did something else until its turn would come to its turn late, and all whose
+    /// chunks follow would wait with it. Whoever measures or tests with a file in memory wants `Beside` at every wait, and is
+    /// told no.
     #[partial]
     fn is_late(&self) -> bool {
-        self.for_the_disk && self.has_come()
+        self.for_the_disk && (self.is_begun() || self.has_come())
     }
 
     /// Whether a chunk has come that nobody has begun.
