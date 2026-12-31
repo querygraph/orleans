@@ -1487,7 +1487,7 @@ PluPlu does without: it keeps, in the rows themselves, links from a row to the f
 Two rows are compared by what they are made of. Both have to be of one kind, their first parts copies of one term, and so their second parts. And what the parts read has to lie among each other alike: for the variables that either part reads, from the innermost on, the sequence of who reads it, the first part, the second or both,
 has to be the same in both rows (`alike`). The variable that a binder binds isn't among them. Nobody asks whether both bodies read it: bodies that are copies read as many variables, so if one read its own and the other didn't, the rest couldn't lie alike. For a projection the structure's name, the index and the first copy of what it is taken from have to be the same.
 
-A term with a variable past the mask is compared in the same way by its set (`term/src/deep.rt`). One of which nobody knows what it reads is a copy of none, and none is a copy of it.
+A term with a variable past the mask is compared in the same way by its set (`term/src/deep.rt`). One of which nobody knows what it reads is a copy of none, and none is a copy of it (claim 32).
 
 ### 22.3 What is claimed
 
@@ -1496,8 +1496,12 @@ A term with a variable past the mask is compared in the same way by its set (`te
     of `t` in their order, so that they become those of `r`, takes those that `f` reads to those that `g` reads, and those of `x` to those of `y`. Both orders are kept, and there is only one such way between two finite sets. So on `f` it is the way that gives `g`, on `x` the way that gives `y`, and on `t` it gives `r`.
     Under a binder it takes the bound variable to the bound variable, which is the innermost of both or of neither.
 29. **The row that `copy` names has its own id there.** One from the table was put there because it is a first copy. The row `next` in step 2 is made of copies of the same two terms as `t`, so when it was filled in, its own `next` was itself.
-30. **What a thread compares is there.** A row's head is written last, with release, and read first, with acquire; a row whose head is still 0 is a copy of none for now. A row's parts were there before it.
+30. **What a thread compares is there.** A row's head is written last, with release, and read first, with acquire; a row whose head is still 0 is a copy of none for now. A row's parts were there before it. Whoever asks two things of a row
+    reads it once and asks both of what was read, for another thread may fill the row in between two looks (`Rows::known`).
 31. **Whatever is missed costs time and no more.** The table can be full, two threads can come to two copies at once, and the first copy may have a higher number than the row. K2 uses `copy` as a name for what it keeps, and reads the row only if the view that it has goes so far (`Heap::of_copies`).
+32. **A row of which nobody knows what it reads is the `copy` of no term but itself.** It has its own id there (`rows.rt`). A row both of whose parts are within the mask is within it too, and so is known. Where a part of either row reads past the
+    mask, the comparison begins with `Rows::known`, which takes such a row for a variable, and a variable is compared with nothing. A projection is known if what it is taken from is, and that one's `copy` is known by this claim. K2 rests on
+    this: it opens what it kept for a term by the row that `copy` names, with as many values as that row says it reads (17.3).
 
 ### 22.4 What has been shown
 
@@ -1505,6 +1509,11 @@ A term with a variable past the mask is compared in the same way by its set (`te
   own library 4,852,406 copies and of Mathlib 49,043,091, none wrong, and each names a first copy. 0.9% and 0.7% of the copies are missed, of Lean's library on one thread 0.13%.
 - **The unit tests** build random terms in files of their own and say from the text which are the same. Ten versions that are wrong on purpose each fail them: a part's copy, a set, a projection's name or index not compared, only the number of variables compared, or a term taken for a copy, or for a first copy, of which nobody knows what it reads.
 - **A second reader** attacked it without knowing what I looked for: 3.8 million random rows, none wrong, no race. It found what `main` had wrong as well: a term whose set has no number any more was still taken for a copy (17.3).
+- **A third reader** (30 December) found a race that the second hadn't: `Rows::known` read a row's head twice, once for whether its set is known and once for its kind. Of an empty row everything is known, so a row that another thread filled
+  in between the two looks was taken for known, and a term could get it as its `copy` though nobody knew what it reads: claim 32 broken. It takes two threads at one row and a file with more sets than numbers, which is a made-up file with a
+  quarter of its rows past the mask, or any file in the build with small limits; Mathlib has one such row in thirty. Whether K2 could be led to a wrong answer by it wasn't traced. Two tests of the reader's fail on that form: one thread fills
+  in such rows while another looks for first copies (236 of 17,604 looks and 508 of 32,852 gave such a row), and a file of 2.7 MB read on four threads gave two by its fifth reading. `known` reads the row once now, and both pass. `main`
+  never had this code.
 - **Right declarations** (`tools/right-copies.sh`): in Mathlib, in Lean's library and in 164,674 copies from it, with numbers for only 2,000 sets, K2 finds none wrong. That ran on the sources translated to Rust, with checks for overflow and for every index, and none of these failed.
 - **What it saves.** Memory: Mathlib is read with 3.40 GB, not 4.97, and checked with 3.6, not 5.0. The table takes 134 MB of that, where the two of `main` take 2 GB. Cycles: by the processor's counters on the Mac, with the sources translated to Rust, checking Mathlib with two threads takes 191 and 194 G in two rounds, where the version with the old tables takes 202
   in both (a third round, beside other work, went the other way: 225 and 208). In our VM, with an earlier form, checking Lean's library with two threads takes 8.7 s of processor time, not 9.7.

@@ -257,9 +257,15 @@ impl Rows {
         if (r as usize) < self.count() { self.see(r).head & 15 } else { Kind::BVar as u32 }
     }
 
-    /// The same, and that of a variable for a row of which nobody knows what it reads: no term is a copy of such a one.
+    /// The same, and that of a variable for a row of which nobody knows what it reads: no term is a copy of such a one. The row
+    /// is read once. Another thread may fill it in meanwhile, and of an empty row everything is known, which says nothing of the
+    /// row that it becomes.
     fn known(&self, r: u32) -> u32 {
-        if (r as usize) < self.count() && self.sets.of(&self.see(r)).is_some() { self.kind(r) } else { Kind::BVar as u32 }
+        if (r as usize) >= self.count() {
+            return Kind::BVar as u32;
+        }
+        let row = self.see(r);
+        if self.sets.of(&row).is_some() { row.head & 15 } else { Kind::BVar as u32 }
     }
 
     /// Whether the row `r` is there, and a copy of one so made. That one's parts have exact masks, and
@@ -458,8 +464,9 @@ mod tests {
     use std::assert;
     use super::{Table, after, alike, alike_sets};
     use crate::rows::Rows;
-    use orleans_term::{Deep, Sets};
+    use orleans_term::{Deep, Set, Sets};
     use orleans_term::expr::{self, ANY_VARIABLE, Kind, Node};
+    use std::thread;
 
     /// Who reads each of the variables that somebody reads, in their order.
     fn readers(x: u128, y: u128) -> Vec<u8> {
@@ -542,6 +549,68 @@ mod tests {
             let (Some(p), Some(q)) = (deep.sets().of(&f), deep.sets().of(&x)) else { panic!() };
             assert!(rows.first_copy_deep(5, &node, f, x, p, q) == if known { 4 } else { 5 });
         }
+    }
+
+    /// While one thread fills in rows of which nobody knows what they read, another looks for the first copy of a term
+    /// whose newest part has such a row right after it.
+    #[test]
+    fn a_term_that_nobody_knows_is_no_first_copy_while_it_is_filled_in() {
+        const PAIRS: usize = 1 << 18;
+        // Numbers for the two variables only: no set gets one after them.
+        let deep = Deep::with_room(3);
+        let sets = deep.sets();
+        let count = 3 + 2 * PAIRS;
+        let mut nodes: Vec<Node> = Vec::zeroed(count);
+        let mut table = Table::new(count);
+        let rows = Rows::new(nodes.as_mut_ptr(), count, sets, table.places());
+        rows.put(0, sets.variable(40), ANY_VARIABLE);
+        rows.put(1, sets.variable(32), ANY_VARIABLE);
+        assert!(!rows.see(0).mask_is_exact() && rows.see(0).mask == 1 && rows.see(1).mask == 2);
+        // A closed term at each even row from 2 on, and the place of a function over it right after.
+        let closed = Node { head: expr::head(Kind::Sort, 0, 0), a: 0, b: 0, c: 0, mask: 0, copy: 0 };
+        for k in 0..PAIRS {
+            rows.put(2 + 2 * k, closed, (2 + 2 * k) as u32);
+        }
+        let own = expr::binds(true, 0);
+        // The last row is never filled in: the terms that are looked for get its id.
+        let spare = (count - 1) as u32;
+        let (tried, wrong) = thread::scope(|scope| {
+            // `fun _ : T => #40` right after each `T`. It reads the variable 39, and there is no number for that set.
+            let other = scope.spawn(move || {
+                for k in 0..PAIRS {
+                    let ty = (2 + 2 * k) as u32;
+                    let node = sets.binder(own, 0, ty, 0, rows.see(ty), rows.see(0));
+                    assert!(!node.mask_is_exact() && node.mask == 0);
+                    rows.put(3 + 2 * k, node, ty + 1);
+                }
+            });
+            // `fun _ : T => #32` reads the variable 31, which the mask has. The row after `T` is the same but for that
+            // number, and it is the first copy of none.
+            let body = rows.see(1);
+            let Some(body_reads) = sets.of(&body) else { panic!() };
+            assert!(body_reads == Set::one(32));
+            let (mut tried, mut wrong) = (0usize, 0usize);
+            let mut k = 0;
+            while k < PAIRS {
+                let ty = (2 + 2 * k) as u32;
+                if !rows.see(ty + 1).is_none() {
+                    // That one is there. On to the row that the other thread fills in next.
+                    k += 1;
+                    continue;
+                }
+                let t = rows.see(ty);
+                let node = sets.binder(own, 0, ty, 1, t, body);
+                let Some(t_reads) = sets.of(&t) else { panic!() };
+                assert!(node.mask_is_exact() && node.mask == 1 << 31);
+                let copy = rows.first_copy_deep(spare, &node, t, body, t_reads, body_reads);
+                tried += 1;
+                wrong += (copy == ty + 1) as usize;
+            }
+            other.join();
+            (tried, wrong)
+        });
+        assert!(tried > 1000, "only {} looks while the other thread was at work: this run says nothing", tried);
+        assert!(wrong == 0, "{} of {} terms have a first copy of which nobody knows what it reads", wrong, tried);
     }
 
     /// 2,048 constants, each applied to two variables, with a table for half of them.

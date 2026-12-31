@@ -1127,4 +1127,93 @@ mod tests {
             assert!(s.in_order == first);
         }
     }
+
+    /// A row of which nobody knows what it reads stands right after the newest part of a term that the mask has room for,
+    /// and another thread fills it in at about the time when that term looks for its first copy. No term may get it
+    /// (DESIGN.md 17.3 and 22.2).
+    #[test]
+    fn no_first_copy_is_a_row_that_nobody_knows_while_it_is_filled_in() {
+        const CHUNK: usize = 32 << 10;
+        const FILL: u32 = 40_000;
+        const PAIRS: usize = 40;
+        const EACH: usize = 110;
+        const ROUNDS: usize = 120;
+        let path = "orleans-unknown-first-copy.ndjson";
+        let function = |body: u32, ty: u32, id: u32| format!("{{\"ie\":{},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":1,\"type\":{}}}}}\n", id, body, ty);
+        let mut all: Vec<u8> = Vec::new();
+        all.extend_from_slice(META_3_2);
+        // The rows 1 and 2 are the variables 40 and 32, and have the first two numbers.
+        all.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n{\"bvar\":40,\"ie\":1}\n{\"bvar\":32,\"ie\":2}\n");
+        let mut i = 3u32;
+        // More variables past the mask than there are numbers, up to the end of a chunk.
+        let mut chunks = 0;
+        while i < 3 + FILL || all.len() < chunks * CHUNK {
+            if all.len() >= chunks * CHUNK {
+                chunks += 1;
+            }
+            all.extend_from_slice(format!("{{\"bvar\":100,\"ie\":{}}}\n", i).as_bytes());
+            i += 1;
+        }
+        let first = i as usize;
+        let mut types: Vec<u32> = Vec::new();
+        for _ in 0..PAIRS {
+            types.clear();
+            // A closed term, and right after it three functions over it whose body is the variable 40.
+            for _ in 0..EACH {
+                types.push(i);
+                all.extend_from_slice(format!("{{\"ie\":{},\"sort\":0}}\n", i).as_bytes());
+                for k in 1..4 {
+                    all.extend_from_slice(function(1, i, i + k).as_bytes());
+                }
+                i += 4;
+            }
+            // Closed functions up to the end of the chunk: they cost nothing when a chunk is taken, and little after.
+            chunks += 1;
+            while all.len() < chunks * CHUNK {
+                all.extend_from_slice(function(0, 0, i).as_bytes());
+                i += 1;
+            }
+            // The same functions with the variable 32 as their body, in the next chunk.
+            for k in 0..EACH {
+                all.extend_from_slice(function(2, types[k], i).as_bytes());
+                i += 1;
+            }
+            chunks += 1;
+            while all.len() < chunks * CHUNK {
+                all.extend_from_slice(function(0, 0, i).as_bytes());
+                i += 1;
+            }
+        }
+        // Enough rows for the numbers to be a quarter of them, and fewer numbers than variables.
+        assert!(i as usize >= 1 << 16 && (i / 4) < FILL, "{} rows", i);
+        assert!(fs::write(path, &all).is_ok());
+        let (mut wrong, mut known, mut unknown) = (0usize, 0usize, 0usize);
+        let mut round = 0;
+        while round < ROUNDS && wrong == 0 {
+            let Ok(file) = File::open(path) else { panic!() };
+            let Some((s, _)) = read_ahead(&file, all.len() as u64, 4, 0, CHUNK, &Nobody) else { panic!("the reader refuses it") };
+            let sets = s.deep.sets();
+            assert!(s.nodes.len() == i as usize && sets.of(&s.nodes[1]).is_some() && sets.of(&s.nodes[2]).is_some());
+            let mut k = first;
+            while k < s.nodes.len() {
+                let node = s.nodes[k];
+                if node.kind() == Kind::Lam && node.loose() != 0 {
+                    if sets.of(&node).is_some() {
+                        known += 1;
+                        // Each is over a term of its own, so it is a copy of none but itself.
+                        wrong += sets.of(&s.nodes[node.copy as usize]).is_none() as usize;
+                    } else {
+                        unknown += 1;
+                        assert!(node.copy as usize == k);
+                    }
+                }
+                k += 1;
+            }
+            round += 1;
+        }
+        // The file is as it was meant: three functions of which nobody knows what they read for each that is known.
+        assert!(known == round * PAIRS * EACH && unknown == 3 * known, "{} known, {} unknown in {} rounds: this run says nothing", known, unknown, round);
+        assert!(wrong == 0, "{} functions have a first copy of which nobody knows what it reads, in round {}", wrong, round);
+        assert!(fs::remove_file(path).is_ok());
+    }
 }

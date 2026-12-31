@@ -98,7 +98,7 @@ and the VM killed it.
 
 ## Rules of soundness that aren't seen in one place of the code
 
-- A term's `copy` says that it is known of both which variables they read. Whoever fills in rows gives a term that nobody knows this of its own id there, and never offers it to another (`copies.rt`); K2 takes a function's values by its first copy's variables.
+- A term's `copy` says that it is known of both which variables they read. Whoever fills in rows gives a term that nobody knows this of its own id there, and never offers it to another (`copies.rt`). Whoever asks two things of a row that another thread may be filling in reads it once (DESIGN.md 22.3, claim 32); K2 takes a function's values by its first copy's variables.
 - K2 keeps values from one record of a session to the next, and finds them again without asking whether the record may see what is in them. So it may look at a record only
   if everything that the record names stands before it (`Plan::is_sound`).
 - What K2 accepts is noted by a declaration's number. Whoever reads that note asks whether the place belongs to that very declaration.
