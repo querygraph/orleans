@@ -902,7 +902,11 @@ impl K2 {
             // No function type: nearly always an error, and of a proof in `cases` what is taken from it is one again.
             let w = match self.pi_of(s, env, ty, depth) {
                 Ok(w) => w,
-                Err(stop) => return if self.is_claim(ty) { Ok(ty) } else { Err(stop) },
+                Err(stop) if !self.is_claim(ty) => return Err(stop),
+                Err(_) => {
+                    self.reason = 0;
+                    return Ok(ty);
+                }
             };
             let mut val = self.heap.look(w);
             let of_function = val.tag() == T_TLAM;
