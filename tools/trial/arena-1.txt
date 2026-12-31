@@ -1,2 +1,1 @@
-# Memory as in the Arena.
-6 scattered:1100:12000 now cases
+16 scattered:1100:12000 now cases

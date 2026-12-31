@@ -1,2 +1,1 @@
-# Memory that is empty.
-6 empty now cases
+12 empty now cases

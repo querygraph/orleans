@@ -1,2 +1,1 @@
-# Memory that is empty.
-6 empty now cases
+16 scattered:1100:12000 now cases
