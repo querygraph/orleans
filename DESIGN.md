@@ -1371,6 +1371,10 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
     taken for one without.
 23. **Numbers.** Every operation goes through the function that K2 uses too, with Lean's limit; past it the machine gives up. By need, a number that nobody asks for isn't computed, as in Lean's `whnf`.
     What the machine doesn't do is put a power, product or shift on the list that `K2::measure` goes through (17.8), since each one that the answer depends on has been computed.
+    A successor is the sum with one, and measured as that. What two numbers of a word give isn't measured, by K2's own step either; so the machine is asked only where the limit has room for it, 16 bytes of K2's
+    quarter, which is what `K2::operate` asks before it takes that way (`K2::come_to`). Until 30 December 2026 neither was so, and with a small `LEAN_NAT_MAX_SIZE` the machine found right what Lean refuses: with 4,096 the
+    successor of a literal of 4,096 bytes, and with 12 a shift of 1 by 40 places, for which Lean wants 14 (`tests/computation/bad-successor-at-4096` and `bad-shift-at-12`, with a right file beside each). With Lean's own
+    limit neither is reached: the successor would need a literal of 128 MiB, which takes 323 million digits, and a shift of a word fits it.
 
 24. **A literal of a string is a constructor's application only by eta.** In 4.38 a recursor at a literal of `String`, or of its bytes, looks at its projections, and only a type with one constructor and eta has those. So `Cases::spelled` asks for both, and for the
     fields that Lean's own type has. Until 30 December 2026 it took the type's first constructor: a file with a `String` of its own that has two proved `False` (`tests/computation/bad-two-strings`).
@@ -1381,7 +1385,8 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
     four words of a plan are one, and an operation on large numbers, or a look at one, as many as its limbs ask for: Lean and K0 keep what a closed term came to and the machine doesn't, so there are right programs that it would never finish
     (`tests/computation/good-slow`). The search for the states of a question has 2^22 evaluations, and each part of a value that is looked at on the way is one; the Arena's programs take 1% of that. A question may add 2^26 words of arguments, which cost K2 no step.
 
-A reader who hadn't written it found the reasons for 24 to 26 on 30 December 2026, by reading. All checks before that had passed.
+A reader who hadn't written it found the reasons for 24 to 26 on 30 December 2026, by reading. All checks before that had passed. Another found the successor of claim 23 the same evening, and the
+shift was found by asking Lean the same question about small numbers. No check had a limit other than Lean's own: `tools/computation.sh` now asks a file whose name ends with `-at-N` with that limit.
 
 ### 20.8 What has to be shown before it lands
 

@@ -1704,7 +1704,8 @@ impl Cases {
             let c = nat::cmp(a, b);
             return Ok(self.truth(if op == OP_BEQ { c == 0 } else { c <= 0 }));
         }
-        let r = if op == OP_SUCC { nat::add(a, b) } else { nat_big_op(op as usize - 1, a, b, k.nat_max)? };
+        // A successor is the sum with one, and measured as that is: of a literal at Lean's limit Lean refuses it.
+        let r = nat_big_op(if op == OP_SUCC { 0 } else { op as usize - 1 }, a, b, k.nat_max)?;
         // A power or a shift says by its result what it took. One alone is in Lean's limit; many are not.
         self.steps += r.len() as u64 * if op == POW { 64 } else { 1 };
         self.big(r)

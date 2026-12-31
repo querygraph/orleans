@@ -2563,6 +2563,12 @@ impl K2 {
     /// The constructor that the closed value `v` comes to by cases, or `NONE`.
     #[inline(never)]
     fn come_to(&mut self, s: &Store, env: &Env, v: u32) -> u32 {
+        // The machine doesn't measure what two small numbers give. That is right where Lean's limit has room for it, which `operate`
+        // asks in the same way; under a smaller limit Lean refuses a shift or a sum that the machine would compute.
+        if self.nat_max < 16 {
+            self.last = [100 + 9, 0, 0, 0];
+            return NONE;
+        }
         let (fuel, left, reason) = (self.fuel, self.heap.left, self.reason);
         let (mark, scope) = (self.heap.mark(), self.heap.scope());
         // So much for finding all states and what they do. The program's own steps are counted in `cases`.

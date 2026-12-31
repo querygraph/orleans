@@ -130,6 +130,8 @@ and the VM killed it.
   for each change to K2 or to what the reader says of a term, and for the build with small limits too.
 - `tools/computation.sh BINARY` has the proofs by computation (DESIGN.md 20), right and wrong ones, asked at once and after K2's own steps. `ORLEANS_CASES=0` turns the machine for them off,
   `ORLEANS_SOON=0` asks it at once, `ORLEANS_CASES_ALL=1` compares both ways and `ORLEANS_TOLD=1` prints what it did. Few files get as far as the machine by themselves: check a change to it with `ORLEANS_SOON=0`.
+  A file named `-at-N` is asked with `LEAN_NAT_MAX_SIZE=N`, as Lean was. Until 30 December 2026 no check had another limit than Lean's own, and with a small one the machine accepted a successor and a shift that Lean
+  refuses: what computes a number is asked with a small limit too, and Lean with the same.
 - `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict
   may change.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it
