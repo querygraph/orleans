@@ -128,6 +128,8 @@ and the VM killed it.
 - `tools/right-copies.sh BINARY EXPORT [SEED [EVERY]]` asks whether K2 ever finds a right declaration wrong, in the export and in copies whose binders stand far apart or that say the same in another way. No
   verdict shows that, for K0 is asked then; but it says that K2 had a wrong value. On Lean's library and on Mathlib K2 finds none wrong. This is the check that would have found the sets without numbers: run it
   for each change to K2 or to what the reader says of a term, and for the build with small limits too.
+- `tools/computation.sh BINARY` has the proofs by computation (DESIGN.md 20), right and wrong ones, asked at once and after K2's own steps. `ORLEANS_CASES=0` turns the machine for them off,
+  `ORLEANS_SOON=0` asks it at once, `ORLEANS_CASES_ALL=1` compares both ways and `ORLEANS_TOLD=1` prints what it did. Few files get as far as the machine by themselves: check a change to it with `ORLEANS_SOON=0`.
 - `ORLEANS_PATIENCE=300` lets K0 leave a record after so many steps, not 2^18, so that small files too go through what happens then. No verdict
   may change.
 - `check` takes a file by the rules of one Lean. The Arena's own way is `--lean=format`; without it

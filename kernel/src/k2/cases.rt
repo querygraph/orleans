@@ -1,0 +1,2151 @@
+//! Proofs by computation, by tables of cases that K2 finds itself.
+//!
+//! A proof by computation asks what a closed value of `Bool` or `Nat` comes to. K2 keeps a value for each step on the
+//! way, so that it finds one that comes up again, and a program of millions of steps is too long for that.
+//!
+//! What a program does next mostly depends on one thing that it looks at: is this list empty, is that number 0? So
+//! here it is run with *variables* in the places of its data, by the rules that K2 has, down to where it looks at one of them.
+//! That is a **state**, a value with variables, and the variables are its registers. For each constructor that the
+//! one looked at may be, the program is run on to the next state, once, when the first such data comes. From then on a step is a look into
+//! a table. `xs[i]` takes nine unfoldings and reductions for an element by its definition, and two steps here:
+//! what `xs` is, and whether `i` is 0.
+//!
+//! *Why it is right.* A state's value goes to the next one by reductions of Lean's `whnf`, and a reduction stays one if
+//! something is put in the place of a variable. A register holds a part of the program that waits to be
+//! evaluated, or what came of it. For a proof or a type there is a variable without a word: whatever looks at one is given up, so
+//! what is found doesn't depend on what was there. Each state is compared with what it was made from (`Cases::is_of`).
+
+use super::{head_of, kind_of, past_mdata, K2, OP_BEQ, OP_BLE, OP_SUCC, R_K, R_REDUCES};
+use crate::check::{nat_big_op, nat_small_op, Env};
+use crate::heap::{larger, Run, Value, CLASS, C_CTOR, C_DEF, C_QUOT, C_REC, NO, OP_SHIFT, OWN, SMALL, T_APP, T_BIG, T_BYTES, T_CONST, T_LAM, T_LET, T_NAT, T_PI, T_PROJ, T_SORT, T_STR, T_TLAM, T_VAR};
+use crate::level::Stop;
+use crate::term::{Memo, CONST, PI, SORT};
+use orleans_nat as nat;
+use orleans_term::decl::{HAS_ETA, IS_REC};
+use orleans_term::{DeclKind, Store};
+use std::mem;
+use std::time::Instant;
+
+/// The numbers of variables: a proposition, the proof of it that stands for every proof, data that a type names, and from
+/// `FIRST` on the registers.
+///
+/// They begin where those end that K2 gives out itself, so a value of K2's own has none of them and nothing that is
+/// kept for one with registers is ever found for one without. `K2::is_claim` rests on that.
+pub const CLAIM: u32 = OWN;
+const PROVED: u32 = OWN + 1;
+const SOME: u32 = OWN + 2;
+const FIRST: u32 = OWN + 8;
+// A value's top has 12 bits, and a register's number is below `FIRST + 2 * REGISTERS`.
+const _: () = assert!(FIRST + 2 * (REGISTERS as u32) < 4095);
+
+/// What a state does. `NEW`: nobody has looked yet.
+const NEW: u32 = 0;
+/// It is evaluated: the number in the two words at `at`; the constructor `a` with the fields that are planned at `at`; a
+/// function, whose registers are the state's.
+const NUMBER: u32 = 1;
+const MADE: u32 = 2;
+const FUNCTION: u32 = 3;
+/// It goes on by what the register `a` is.
+const LOOK: u32 = 4;
+/// The operation `a` on the numbers that are planned at `at`.
+const OPERATE: u32 = 5;
+/// The function in the register `a` at the arguments that are planned at `at`.
+const CALL: u32 = 6;
+/// What its one register is.
+const GIVE: u32 = 7;
+/// The state `a`, with the registers planned at `at`.
+const JUMP: u32 = 8;
+const STUCK: u32 = 9;
+
+/// How a register's word is made, in the low bits of the first word of a plan. What is above says which register, which
+/// `fixed`, which state, or which constructor, and the last three have how many parts there are, and these.
+const NOTHING: u32 = 0;
+const REGISTER: u32 = 1;
+const LITERAL: u32 = 2;
+const FIXED: u32 = 3;
+const DELAY: u32 = 4;
+const MAKE: u32 = 5;
+const CLOSE: u32 = 6;
+const PLAN_BITS: u32 = 3;
+
+/// The kinds of cells: one word, and its parts after it. A word of a register or a part is 0, which is nothing, a number below 2^63 as one more
+/// than its double, or the double of a cell's place.
+const C_DELAYED: u64 = 1;
+const C_MADE: u64 = 2;
+const C_FUNCTION: u64 = 3;
+const C_BIG: u64 = 4;
+/// It was evaluated: the one part says what it is.
+const C_DONE: u64 = 5;
+/// It is being evaluated.
+const C_BUSY: u64 = 6;
+/// A closed value of K2's, not looked at yet.
+const C_FIXED: u64 = 7;
+/// Of the half that is being left: where it is now.
+const C_MOVED: u64 = 8;
+const COUNT_SHIFT: u32 = 8;
+const INFO_SHIFT: u32 = 32;
+
+/// What waits for a value: the kinds of frames, each after its words.
+const F_DONE: u64 = 1;
+const F_LOOK: u64 = 2;
+const F_SECOND: u64 = 3;
+const F_BOTH: u64 = 4;
+
+/// A state has so many registers at most, and there are so many states.
+const REGISTERS: usize = 40;
+const STATES: usize = 1 << 12 >> SMALL;
+/// `Nat.pow` and `Nat.gcd` among the operations.
+const POW: u32 = 4;
+const GCD: u32 = 5;
+/// So many reductions to a next state, and so many looks from outside to inside.
+const REDUCTIONS: u32 = 1 << 10;
+const NESTED: u32 = 6;
+/// It collects first at so many words, and gives up when more than `MOST` are alive after that. Between two collections there may be three times as many,
+/// and twice that while one is copied, so a thread takes half a gigabyte at most.
+const FEW: usize = 1 << 16 >> SMALL;
+const MOST: usize = 1 << 23 >> SMALL;
+/// A plan is of so many words at most, which is more than what it makes takes.
+const PLAN: usize = 1 << 12 >> SMALL;
+/// A value is followed to so many levels within each other. The functions that follow one go deeper on the thread's own stack.
+const DEEP: u32 = 10_000 >> SMALL;
+/// K2's steps and evaluations for one search for what a state does next.
+const STEPS: u64 = 1 << 18;
+const EVALUATIONS: i64 = 1 << 24;
+
+/// What a register was: nothing yet, 0, a number after another.
+const NONE: u32 = 0xffff_ffff;
+const ZERO: u32 = 0xffff_fffe;
+const NEXT: u32 = 0xffff_fffd;
+
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    kind: u32,
+    /// The value with variables, and after `derive`, for `LOOK`, as far as it goes by itself.
+    value: u32,
+    /// How many registers it has, and where their variables are in `variables`.
+    count: u32,
+    first: u32,
+    a: u32,
+    at: u32,
+    /// The constructor that was met last, and the plan for it.
+    met: u32,
+    then: u32,
+    /// Whether what is found in the register `a` is put wherever the value has that register: rule K compares two things that may have it.
+    everywhere: bool,
+}
+
+/// A closed value that some state reads, and the word for it, or 0.
+#[derive(Clone, Copy, Drop)]
+struct Fixed {
+    value: u32,
+    word: u64,
+}
+
+/// What a computation came to.
+#[derive(Drop)]
+pub enum Came {
+    Number(Vec<u32>),
+    /// A constructor without fields that are data.
+    Constructor(u32),
+}
+
+#[derive(Drop)]
+pub struct Cases {
+    pub states: Vec<State>,
+    state_of: Memo,
+    variables: Vec<u32>,
+    plans: Vec<u32>,
+    /// Where the plans in hand begin: together they are of `PLAN` words at most.
+    planned: usize,
+    /// The plan for a state and a constructor, or a number of arguments.
+    after: Memo,
+    fixed: Vec<Fixed>,
+    fixed_of: Memo,
+    functional: Memo,
+    /// What `keep` has found, and whether `look_with` went through rule K.
+    kept: Memo,
+    by_k: bool,
+    /// Of `put`: what goes where, and what it has found.
+    from: Vec<u32>,
+    to: Vec<u32>,
+    found: Memo,
+    cells: Vec<u64>,
+    other: Vec<u64>,
+    bigs: Vec<Vec<u32>>,
+    stack: Vec<u64>,
+    registers: Vec<u64>,
+    built: Vec<u64>,
+    /// It collects when the cells and the large numbers have more words than `room`. The numbers' are `grown`.
+    room: usize,
+    grown: usize,
+    /// The type `Nat`, and `Nat.zero` and `Nat.succ`.
+    nat: u32,
+    zero: u32,
+    succ: u32,
+    pub steps: u64,
+    pub most: u64,
+    pub collections: u32,
+    pub why: u32,
+    /// The state that it is in.
+    now: u32,
+    /// Microseconds that went into finding transitions, and when the machine began.
+    pub finding: u64,
+    pub began: Option<Instant>,
+}
+
+fn number_word(x: u64) -> u64 {
+    (x << 1) | 1
+}
+
+fn low(x: u64) -> u32 {
+    (x & 0xffff_ffff) as u32
+}
+
+fn head(kind: u64, info: u32, count: usize) -> u64 {
+    ((info as u64) << INFO_SHIFT) | ((count as u64) << COUNT_SHIFT) | kind
+}
+
+fn count_of(cell: u64) -> usize {
+    ((cell >> COUNT_SHIFT) & 0xff_ffff) as usize
+}
+
+fn is_open(k: &K2, v: u32) -> bool {
+    k.heap.look(v).top() > FIRST
+}
+
+fn variable(k: &mut K2, number: u32, ty: u32) -> u32 {
+    let top = larger(k.heap.look(ty).top(), number + 1);
+    let v = k.heap.make(T_VAR, number, ty, 0, top);
+    k.heap.vals[v as usize].ty = ty;
+    v
+}
+
+/// Whether `v` names something that a state leaves out: data in a type or in a constructor's parameter, for which there is one variable. Two of those are the
+/// same value here and may stand for two things that aren't, so nothing may be compared that has one, or that nobody can look through. Proofs may: what they prove is said by what stands before them.
+pub fn leaves_out(k: &mut K2, s: &Store, v: u32) -> bool {
+    let mut seen = Memo::new();
+    let yes = names_some(k, s, v, &mut seen, 0);
+    k.heap.left -= seen.len() as i64;
+    yes
+}
+
+fn names_some(k: &K2, s: &Store, v: u32, seen: &mut Memo, depth: u32) -> bool {
+    if v == 0 || k.heap.look(v).top() <= OWN || seen.get(v as u64).is_some() {
+        return false;
+    }
+    if depth > DEEP {
+        return true;
+    }
+    seen.put(v as u64, 1);
+    let val = k.heap.look(v);
+    let tag = val.tag();
+    if tag == T_VAR {
+        return val.a == SOME;
+    }
+    if tag == T_PROJ {
+        return names_some(k, s, val.c, seen, depth + 1);
+    }
+    if tag == T_TLAM {
+        return names_some(k, s, val.a, seen, depth + 1);
+    }
+    if tag == T_APP && names_some(k, s, val.a, seen, depth + 1) {
+        return true;
+    }
+    let run = if tag == T_APP { Run { at: val.b, n: val.c } } else { k.heap.captured(s, val) };
+    let mut i = 0;
+    while i < run.n {
+        if names_some(k, s, k.heap.args[(run.at + i) as usize], seen, depth + 1) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl Cases {
+    pub fn new() -> Cases {
+        Cases {
+            states: Vec::new(),
+            state_of: Memo::new(),
+            variables: Vec::new(),
+            plans: Vec::new(),
+            planned: 0,
+            after: Memo::new(),
+            fixed: Vec::new(),
+            fixed_of: Memo::new(),
+            functional: Memo::new(),
+            kept: Memo::new(),
+            by_k: false,
+            from: Vec::new(),
+            to: Vec::new(),
+            found: Memo::new(),
+            cells: Vec::new(),
+            other: Vec::new(),
+            bigs: Vec::new(),
+            stack: Vec::new(),
+            registers: Vec::new(),
+            built: Vec::new(),
+            room: FEW,
+            grown: 0,
+            nat: 0,
+            zero: 0,
+            succ: 0,
+            steps: 0,
+            most: 0,
+            collections: 0,
+            why: 0,
+            now: 0,
+            finding: 0,
+            began: None,
+        }
+    }
+
+    fn give_up<T>(&mut self, why: u32) -> Result<T, Stop> {
+        self.why = why;
+        Err(Stop::Later)
+    }
+
+    // Values with variables.
+
+    /// Gives up where a value goes too deep, or where there is no room for more of them: what follows makes some without a step of K2's, and each part
+    /// that is looked at counts as an evaluation.
+    fn follow(&mut self, k: &mut K2, depth: u32) -> Result<(), Stop> {
+        k.heap.left -= 1;
+        if depth > DEEP || k.heap.is_full() { self.give_up(31) } else { Ok(()) }
+    }
+
+    /// `v` with `to` in the places of the variables `from`; if there are none, with `SOME` for every register.
+    fn put(&mut self, k: &mut K2, s: &Store, v: u32, depth: u32) -> Result<u32, Stop> {
+        if !is_open(k, v) {
+            return Ok(v);
+        }
+        if let Some(r) = self.found.get(v as u64) {
+            return Ok(r);
+        }
+        self.follow(k, depth)?;
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        let r = if tag == T_VAR && val.a == PROVED {
+            let claim = self.put(k, s, val.b, depth + 1)?;
+            variable(k, PROVED, claim)
+        } else if tag == T_VAR {
+            if self.from.len() == 0 {
+                if val.a >= FIRST { variable(k, SOME, val.b) } else { v }
+            } else {
+                let mut i = 0;
+                while i < self.from.len() && self.from[i] != v {
+                    i += 1;
+                }
+                if i < self.from.len() { self.to[i] } else { v }
+            }
+        } else if tag == T_APP {
+            let f = self.put(k, s, val.a, depth + 1)?;
+            let parts = self.put_all(k, s, Run { at: val.b, n: val.c }, depth + 1)?;
+            let run = k.heap.run_of(&parts);
+            k.heap.apply(f, run)?
+        } else if tag == T_PROJ {
+            let of = self.put(k, s, val.c, depth + 1)?;
+            k.heap.projection(val.a, val.b, of)
+        } else if tag == T_TLAM {
+            let f = self.put(k, s, val.a, depth + 1)?;
+            k.heap.type_of_function(f)
+        } else {
+            let run = k.heap.captured(s, val);
+            let parts = self.put_all(k, s, run, depth + 1)?;
+            k.heap.closure_of(tag, val.a, val.c, &parts)?
+        };
+        self.found.put(v as u64, r);
+        Ok(r)
+    }
+
+    fn put_all(&mut self, k: &mut K2, s: &Store, run: Run, depth: u32) -> Result<Vec<u32>, Stop> {
+        let mut parts: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < run.n {
+            let part = k.heap.args[(run.at + i) as usize];
+            let part = self.put(k, s, part, depth)?;
+            parts.push(part);
+            i += 1;
+        }
+        Ok(parts)
+    }
+
+    /// A value whose registers don't matter: a type, or what makes one.
+    fn tidy(&mut self, k: &mut K2, s: &Store, v: u32) -> Result<u32, Stop> {
+        if !is_open(k, v) {
+            return Ok(v);
+        }
+        self.from.truncate(0);
+        self.to.truncate(0);
+        self.found.clear();
+        self.put(k, s, v, 0)
+    }
+
+    fn with(&mut self, k: &mut K2, s: &Store, v: u32, from: u32, to: u32) -> Result<u32, Stop> {
+        self.from.truncate(0);
+        self.to.truncate(0);
+        self.from.push(from);
+        self.to.push(to);
+        self.found.clear();
+        self.put(k, s, v, 0)
+    }
+
+    fn proved(&mut self, k: &mut K2, s: &Store) -> Result<u32, Stop> {
+        let prop = k.heap.sort(s, 0)?;
+        let claim = variable(k, CLAIM, prop);
+        Ok(variable(k, PROVED, claim))
+    }
+
+    /// Whether a declaration is a structure that holds a function or a type: an instance, mostly.
+    fn is_functional(&mut self, s: &Store, d: u32, depth: u32) -> bool {
+        if let Some(known) = self.functional.get(d as u64) {
+            return known == 1;
+        }
+        let decl = s.decls[d as usize];
+        let mut yes = false;
+        if decl.kind == DeclKind::Induct && depth < 5 {
+            let more = decl.more as usize;
+            let ctors = more + 4 + s.lists[more + 3] as usize;
+            let first = if s.lists[ctors] == 1 { s.decl_of[s.lists[ctors + 1] as usize] } else { 0 };
+            // The block may not be checked yet, and then this may be anything.
+            if first != 0 && s.decls[first as usize - 1].kind == DeclKind::Ctor {
+                let ctor = s.decls[first as usize - 1];
+                let params = s.lists[ctor.more as usize + 2];
+                let mut t = past_mdata(s, ctor.ty);
+                let mut i = 0;
+                while kind_of(s, t) == PI && !yes {
+                    let of = past_mdata(s, s.nodes[t as usize].a);
+                    if i >= params {
+                        let kind = kind_of(s, of);
+                        yes = kind == PI || kind == SORT;
+                        let (h, _) = head_of(s, of);
+                        if !yes && kind_of(s, h) == CONST && s.decl_of[s.nodes[h as usize].a as usize] != 0 {
+                            let its = s.decl_of[s.nodes[h as usize].a as usize] - 1;
+                            yes = its != d && self.is_functional(s, its, depth + 1);
+                        }
+                    }
+                    t = past_mdata(s, s.nodes[t as usize].b);
+                    i += 1;
+                }
+            }
+        }
+        self.functional.put(d as u64, if yes { 1 } else { 2 });
+        yes
+    }
+
+    /// What a value is for a program: `R_PROOF` and `R_TYPE` don't matter to it, `R_CODE` is a function or an instance, and
+    /// `R_DATA` what it computes with.
+    fn role(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let r = self.role_of(k, s, env, v);
+        if r.is_err() && k.told {
+            eprintln!("  no role for {}", text(k, s, v, 8));
+        }
+        r
+    }
+
+    fn role_of(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let tag = k.heap.look(v).tag();
+        if tag == T_SORT || tag == T_PI || tag == T_TLAM {
+            return Ok(R_TYPE);
+        }
+        if tag == T_NAT || tag == T_BIG || tag == T_STR || tag == T_BYTES {
+            return Ok(R_DATA);
+        }
+        if k.is_proof(s, env, v, 0)? {
+            return Ok(R_PROOF);
+        }
+        let mut ty = if tag == T_LAM { k.heap.type_of_function(v) } else { k.type_of(s, env, v, 0)? };
+        let mut is_function = false;
+        let mut n = 0;
+        loop {
+            ty = k.whnf(s, env, ty, 0)?;
+            let val = k.heap.look(ty);
+            let tag = val.tag();
+            if tag == T_SORT {
+                return Ok(R_TYPE);
+            }
+            if tag != T_PI && tag != T_TLAM || n == 8 {
+                break;
+            }
+            is_function = true;
+            let of = k.heap.domain(s, env, ty)?;
+            let of = self.tidy(k, s, of)?;
+            let x = variable(k, SOME, of);
+            ty = k.result(s, env, ty, x, 0)?;
+            n += 1;
+        }
+        if is_function {
+            return Ok(R_CODE);
+        }
+        let val = k.heap.look(ty);
+        let h = if val.tag() == T_APP { k.heap.look(val.a) } else { val };
+        Ok(if h.tag() == T_CONST && self.is_functional(s, h.a, 0) { R_CODE } else { R_DATA })
+    }
+
+    /// The register that holds `v`.
+    fn register(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>) -> Result<u32, Stop> {
+        let mut i = 0;
+        while i < parts.len() && parts[i] != v {
+            i += 1;
+        }
+        if i == parts.len() {
+            if i == REGISTERS {
+                return self.give_up(1);
+            }
+            parts.push(v);
+        }
+        let ty = k.type_of(s, env, v, 0)?;
+        let ty = self.tidy(k, s, ty)?;
+        Ok(variable(k, FIRST + i as u32, ty))
+    }
+
+    /// A part of a state, with registers for the data in it.
+    fn part(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>, depth: u32) -> Result<u32, Stop> {
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR {
+            return if val.a >= FIRST { self.register(k, s, env, v, parts) } else if val.a == PROVED { self.proved(k, s) } else { Ok(v) };
+        }
+        let role = self.role(k, s, env, v)?;
+        if role == R_PROOF {
+            return self.proved(k, s);
+        }
+        if role == R_TYPE {
+            return self.tidy(k, s, v);
+        }
+        if role == R_CODE {
+            if !is_open(k, v) {
+                return Ok(v);
+            }
+            if depth == 0 || tag != T_LAM && tag != T_APP {
+                return self.register(k, s, env, v, parts);
+            }
+            if tag == T_LAM {
+                let run = k.heap.captured(s, val);
+                let its = self.parts_of(k, s, env, run, parts, depth - 1)?;
+                return k.heap.closure_of(tag, val.a, val.c, &its);
+            }
+            if k.heap.look(val.a).tag() != T_CONST {
+                return self.register(k, s, env, v, parts);
+            }
+            let its = self.parts_of(k, s, env, Run { at: val.b, n: val.c }, parts, depth - 1)?;
+            let run = k.heap.run_of(&its);
+            return k.heap.apply(val.a, run);
+        }
+        let h = if tag == T_APP { k.heap.look(val.a) } else { val };
+        if is_maker(s, h) {
+            let (params, fields) = shape_of(s, h.a);
+            let n = if tag == T_APP { val.c } else { 0 };
+            if n == params + fields && (fields == 0 || depth > 0 && is_plain(s, h.a)) {
+                if n == 0 {
+                    return Ok(v);
+                }
+                let mut its: Vec<u32> = Vec::new();
+                let mut i = 0;
+                while i < n {
+                    let x = k.heap.args[(val.b + i) as usize];
+                    let x = if i < params { self.param(k, s, env, x)? } else { self.part(k, s, env, x, parts, depth - 1)? };
+                    its.push(x);
+                    i += 1;
+                }
+                let run = k.heap.run_of(&its);
+                return k.heap.apply(val.a, run);
+            }
+        }
+        self.register(k, s, env, v, parts)
+    }
+
+    /// A parameter of a constructor, which nothing looks at.
+    fn param(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        if self.role(k, s, env, v)? != R_DATA {
+            return self.tidy(k, s, v);
+        }
+        let ty = k.type_of(s, env, v, 0)?;
+        let ty = self.tidy(k, s, ty)?;
+        Ok(variable(k, SOME, ty))
+    }
+
+    fn parts_of(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run, parts: &mut Vec<u32>, depth: u32) -> Result<Vec<u32>, Stop> {
+        let mut its: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < run.n {
+            let x = k.heap.args[(run.at + i) as usize];
+            let x = if x == 0 { 0 } else { self.part(k, s, env, x, parts, depth)? };
+            its.push(x);
+            i += 1;
+        }
+        Ok(its)
+    }
+
+    /// A whole question with registers for the data in it: what is at its head stays, and what that looks at.
+    fn whole(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>, depth: u32) -> Result<u32, Stop> {
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR {
+            return if val.a < FIRST { self.give_up(2) } else { self.register(k, s, env, v, parts) };
+        }
+        if tag == T_NAT || tag == T_BIG {
+            return Ok(v);
+        }
+        if tag == T_LAM || tag == T_LET {
+            let run = k.heap.captured(s, val);
+            let its = self.parts_of(k, s, env, run, parts, NESTED)?;
+            return k.heap.closure_of(tag, val.a, val.c, &its);
+        }
+        if tag == T_PROJ {
+            let of = self.inside(k, s, env, val.c, parts, depth)?;
+            return Ok(k.heap.projection(val.a, val.b, of));
+        }
+        if tag == T_CONST {
+            return Ok(v);
+        }
+        if tag != T_APP {
+            return self.give_up(3);
+        }
+        let run = Run { at: val.b, n: val.c };
+        let hv = k.heap.look(val.a);
+        if hv.tag() != T_CONST {
+            let f = self.whole(k, s, env, val.a, parts, depth)?;
+            let its = self.parts_of(k, s, env, run, parts, NESTED)?;
+            let run = k.heap.run_of(&its);
+            return k.heap.apply(f, run);
+        }
+        let class = hv.core & CLASS;
+        let op = hv.core >> OP_SHIFT;
+        let mut its: Vec<u32> = Vec::new();
+        let mut i = 0;
+        if class == C_REC {
+            let rec = k.rec(s, env, val.a);
+            let motives = s.lists[s.decls[hv.a as usize].more as usize + 2];
+            while i < run.n {
+                let x = k.heap.args[(run.at + i) as usize];
+                let x = if i < rec.params + motives || i >= rec.first && i < rec.major {
+                    self.tidy(k, s, x)?
+                } else if i == rec.major && rec.flags & R_K != 0 {
+                    self.claimed(k, s, env, x, parts)?
+                } else if i == rec.major {
+                    self.inside(k, s, env, x, parts, depth)?
+                } else {
+                    self.part(k, s, env, x, parts, NESTED)?
+                };
+                its.push(x);
+                i += 1;
+            }
+        } else if let Some((major, _)) = self.looks_at(k, s, env, val.a, hv) {
+            // `Quot.lift` has two types and a relation before its function.
+            while i < run.n {
+                let x = k.heap.args[(run.at + i) as usize];
+                let x = if i < 3 {
+                    self.tidy(k, s, x)?
+                } else if i == major {
+                    self.inside(k, s, env, x, parts, depth)?
+                } else {
+                    self.part(k, s, env, x, parts, NESTED)?
+                };
+                its.push(x);
+                i += 1;
+            }
+        } else if op != 0 && op <= OP_SUCC {
+            while i < run.n {
+                let x = k.heap.args[(run.at + i) as usize];
+                let x = if k.heap.look(x).tag() == T_NAT { x } else { self.part(k, s, env, x, parts, 1)? };
+                its.push(x);
+                i += 1;
+            }
+        } else {
+            its = self.parts_of(k, s, env, run, parts, NESTED)?;
+        }
+        let run = k.heap.run_of(&its);
+        k.heap.apply(val.a, run)
+    }
+
+    /// The proof that a recursor with rule K looks at: any proof of the same claim. The rule compares two things in the claim, so they stay as they are
+    /// written, with registers for the registers in them.
+    fn claimed(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>) -> Result<u32, Stop> {
+        let ty = k.type_of(s, env, v, 0)?;
+        let ty = k.whnf(s, env, ty, 0)?;
+        self.kept.clear();
+        let ty = self.keep(k, s, env, ty, parts, 0)?;
+        Ok(variable(k, PROVED, ty))
+    }
+
+    fn keep(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>, depth: u32) -> Result<u32, Stop> {
+        if !is_open(k, v) {
+            return Ok(v);
+        }
+        if let Some(r) = self.kept.get(v as u64) {
+            return Ok(r);
+        }
+        self.follow(k, depth)?;
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        let r = if tag == T_VAR {
+            if val.a >= FIRST { self.register(k, s, env, v, parts)? } else if val.a == PROVED { self.proved(k, s)? } else { v }
+        } else if tag == T_APP {
+            let f = self.keep(k, s, env, val.a, parts, depth + 1)?;
+            let its = self.keep_all(k, s, env, Run { at: val.b, n: val.c }, parts, depth + 1)?;
+            let run = k.heap.run_of(&its);
+            k.heap.apply(f, run)?
+        } else if tag == T_PROJ {
+            let of = self.keep(k, s, env, val.c, parts, depth + 1)?;
+            k.heap.projection(val.a, val.b, of)
+        } else if tag == T_TLAM {
+            let f = self.keep(k, s, env, val.a, parts, depth + 1)?;
+            k.heap.type_of_function(f)
+        } else {
+            let run = k.heap.captured(s, val);
+            let its = self.keep_all(k, s, env, run, parts, depth + 1)?;
+            k.heap.closure_of(tag, val.a, val.c, &its)?
+        };
+        self.kept.put(v as u64, r);
+        Ok(r)
+    }
+
+    fn keep_all(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run, parts: &mut Vec<u32>, depth: u32) -> Result<Vec<u32>, Stop> {
+        let mut its: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < run.n {
+            let x = k.heap.args[(run.at + i) as usize];
+            let x = self.keep(k, s, env, x, parts, depth)?;
+            its.push(x);
+            i += 1;
+        }
+        Ok(its)
+    }
+
+    /// Which of its arguments the constant `h` looks at, if it is a recursor that reduces or `Quot.lift`, and whether it goes by rule K.
+    fn looks_at(&self, k: &mut K2, s: &Store, env: &Env, h: u32, hv: Value) -> Option<(u32, bool)> {
+        let class = hv.core & CLASS;
+        if class == C_REC {
+            let rec = k.rec(s, env, h);
+            return if rec.flags & R_REDUCES == 0 { None } else { Some((rec.major, rec.flags & R_K != 0)) };
+        }
+        if class == C_QUOT && s.decls[hv.a as usize].name == k.known.quot_lift { Some((5, false)) } else { None }
+    }
+
+    fn is_operation(&self, k: &K2, v: u32) -> bool {
+        let val = k.heap.look(v);
+        val.tag() == T_APP && {
+            let h = k.heap.look(val.a);
+            let op = h.core >> OP_SHIFT;
+            h.tag() == T_CONST && op != 0 && op <= OP_SUCC && val.c == if op == OP_SUCC { 1 } else { 2 }
+        }
+    }
+
+    /// What a recursor or a projection looks at.
+    fn inside(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, parts: &mut Vec<u32>, depth: u32) -> Result<u32, Stop> {
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR || depth == 0 || !is_open(k, v) || self.is_operation(k, v) {
+            return self.part(k, s, env, v, parts, NESTED);
+        }
+        let h = if tag == T_APP { k.heap.look(val.a) } else { val };
+        if h.tag() == T_VAR || is_maker(s, h) {
+            return self.part(k, s, env, v, parts, NESTED);
+        }
+        self.whole(k, s, env, v, parts, depth - 1)
+    }
+
+    /// Whether `v` is `of` with `parts` in the places of its registers, and with anything at all in the places of the other variables.
+    /// To make a state takes many decisions, and this takes none.
+    /// What a proof proves counts where rule K looks at it.
+    fn is_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: u32, v: u32, parts: &[u32], depth: u32) -> bool {
+        if depth > DEEP {
+            return false;
+        }
+        let p = k.heap.look(of);
+        let tag = p.tag();
+        if tag == T_VAR && p.a == PROVED {
+            let claim = k.heap.look(p.b);
+            if claim.tag() == T_VAR && claim.a == CLAIM {
+                return true;
+            }
+            let Ok(ty) = k.type_of(s, env, v, 0) else { return false };
+            let Ok(ty) = k.whnf(s, env, ty, 0) else { return false };
+            return self.is_of(k, s, env, p.b, ty, parts, depth + 1);
+        }
+        if tag == T_VAR && p.a >= OWN {
+            let i = p.a.wrapping_sub(FIRST) as usize;
+            return p.a < FIRST || i < parts.len() && parts[i] == v;
+        }
+        if p.top() <= OWN {
+            return of == v;
+        }
+        let pair = (of as u64) << 32 | v as u64;
+        if self.found.get(pair).is_some() {
+            return true;
+        }
+        let w = k.heap.look(v);
+        if w.tag() != tag {
+            return false;
+        }
+        let yes = if tag == T_APP {
+            p.c == w.c && self.is_of(k, s, env, p.a, w.a, parts, depth + 1) && self.are_of(k, s, env, Run { at: p.b, n: p.c }, w.b, parts, depth + 1)
+        } else if tag == T_PROJ {
+            p.a == w.a && p.b == w.b && self.is_of(k, s, env, p.c, w.c, parts, depth + 1)
+        } else if tag == T_TLAM {
+            self.is_of(k, s, env, p.a, w.a, parts, depth + 1)
+        } else if tag == T_LAM || tag == T_PI || tag == T_LET {
+            let run = k.heap.captured(s, p);
+            p.a == w.a && p.c == w.c && self.are_of(k, s, env, run, w.b, parts, depth + 1)
+        } else {
+            false
+        };
+        if yes {
+            self.found.put(pair, 1);
+        }
+        yes
+    }
+
+    fn are_of(&mut self, k: &mut K2, s: &Store, env: &Env, of: Run, at: u32, parts: &[u32], depth: u32) -> bool {
+        let mut i = 0;
+        while i < of.n {
+            let (p, v) = (k.heap.args[(of.at + i) as usize], k.heap.args[(at + i) as usize]);
+            // A closure has 0 for a variable that its term doesn't read.
+            if p != v || p != 0 && k.heap.look(p).top() > OWN {
+                if p == 0 || v == 0 || !self.is_of(k, s, env, p, v, parts, depth) {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The state of a value, and what its registers hold.
+    fn settle(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(u32, Vec<u32>), Stop> {
+        self.follow(k, 0)?;
+        let mut parts: Vec<u32> = Vec::new();
+        let value = self.whole(k, s, env, v, &mut parts, NESTED)?;
+        self.found.clear();
+        if !self.is_of(k, s, env, value, v, &parts, 0) {
+            return self.give_up(28);
+        }
+        if let Some(st) = self.state_of.get(value as u64) {
+            return Ok((st, parts));
+        }
+        if self.states.len() == STATES {
+            return self.give_up(4);
+        }
+        let first = self.variables.len() as u32;
+        let mut i = 0;
+        while i < parts.len() {
+            let ty = k.type_of(s, env, parts[i], 0)?;
+            let ty = self.tidy(k, s, ty)?;
+            let x = variable(k, FIRST + i as u32, ty);
+            self.variables.push(x);
+            i += 1;
+        }
+        let st = self.states.len() as u32;
+        self.states.push(State { kind: NEW, value, count: parts.len() as u32, first, a: 0, at: 0, met: 0, then: 0, everywhere: false });
+        self.state_of.put(value as u64, st);
+        Ok((st, parts))
+    }
+}
+
+const R_PROOF: u32 = 0;
+const R_TYPE: u32 = 1;
+const R_CODE: u32 = 2;
+const R_DATA: u32 = 3;
+
+/// Whether a value is a constructor. `Quot.mk` is one here.
+fn is_maker(s: &Store, h: Value) -> bool {
+    h.tag() == T_CONST && (h.core & CLASS == C_CTOR || is_mk(s, h.a))
+}
+
+fn is_mk(s: &Store, d: u32) -> bool {
+    s.decls[d as usize].kind == DeclKind::Quot && s.decls[d as usize].hint == 1
+}
+
+/// How many parameters and how many fields a constructor has.
+fn shape_of(s: &Store, d: u32) -> (u32, u32) {
+    if is_mk(s, d) {
+        return (2, 1);
+    }
+    let more = s.decls[d as usize].more as usize;
+    (s.lists[more + 2], s.lists[more + 3])
+}
+
+/// Whether a constructor is the only one of a type that isn't recursive.
+fn is_plain(s: &Store, d: u32) -> bool {
+    if is_mk(s, d) {
+        return true;
+    }
+    let name = s.lists[s.decls[d as usize].more as usize];
+    if s.decl_of[name as usize] == 0 {
+        return false;
+    }
+    let of = s.decls[s.decl_of[name as usize] as usize - 1];
+    let more = of.more as usize;
+    of.kind == DeclKind::Induct && s.lists[more + 4 + s.lists[more + 3] as usize] == 1 && of.flags & IS_REC == 0
+}
+
+/// A constructor's application, by what it is of, and what it has after its parameters.
+#[derive(Clone, Copy, Drop)]
+struct Made {
+    ctor: u32,
+    fields: Run,
+}
+
+fn made(k: &K2, s: &Store, v: u32) -> Option<Made> {
+    let val = k.heap.look(v);
+    let (h, run) = if val.tag() == T_APP { (k.heap.look(val.a), Run { at: val.b, n: val.c }) } else { (val, Run { at: 0, n: 0 }) };
+    if !is_maker(s, h) {
+        return None;
+    }
+    let (params, fields) = shape_of(s, h.a);
+    if run.n == params + fields { Some(Made { ctor: h.a, fields: Run { at: run.at + params, n: fields } }) } else { None }
+}
+
+/// Whether a constructor is of a type that has itself among its fields.
+fn is_recursive(s: &Store, d: u32) -> bool {
+    if is_mk(s, d) {
+        return false;
+    }
+    let name = s.lists[s.decls[d as usize].more as usize];
+    s.decl_of[name as usize] == 0 || s.decls[s.decl_of[name as usize] as usize - 1].flags & IS_REC != 0
+}
+
+fn is_text(k: &K2, v: u32) -> bool {
+    let tag = k.heap.look(v).tag();
+    tag == T_STR || tag == T_BYTES
+}
+
+fn is_literal(k: &K2, v: u32) -> bool {
+    k.heap.look(v).tag() == T_NAT
+}
+
+impl Cases {
+    // States.
+
+    /// One reduction of `v` at the place where it is evaluated. 0 if there is none: it has come to something, or looks at data
+    /// that a register has to hold, which numbers and closed lists have to be as well, or a program would be run here.
+    fn step(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_LET {
+            return k.heap.zeta(s, env, v);
+        }
+        if tag == T_CONST {
+            return if val.core & CLASS == C_DEF { Ok(or_none(k.unfold(s, env, v, 0)?)) } else { Ok(0) };
+        }
+        if tag == T_PROJ {
+            if is_text(k, val.c) {
+                return k.field(s, env, val.c, val.a, val.b, 0);
+            }
+            if let Some(of) = made(k, s, val.c) {
+                // A definition whose own check isn't over may have a projection that isn't of this type, or one past its fields.
+                if is_mk(s, of.ctor) || s.lists[s.decls[of.ctor as usize].more as usize] != val.a || val.b >= of.fields.n {
+                    return self.give_up(32);
+                }
+                return if self.is_kept(k, s, of, val.c) { Ok(0) } else { Ok(k.heap.args[(of.fields.at + val.b) as usize]) };
+            }
+            let of = self.step_inside(k, s, env, val.c, depth)?;
+            return Ok(if of == 0 { 0 } else { k.heap.projection(val.a, val.b, of) });
+        }
+        if tag != T_APP {
+            return Ok(0);
+        }
+        let run = Run { at: val.b, n: val.c };
+        let hv = k.heap.look(val.a);
+        let ht = hv.tag();
+        if ht == T_LAM {
+            return k.heap.beta(s, env, val.a, &[run]);
+        }
+        if ht == T_PROJ || ht == T_LET {
+            let f = self.step(k, s, env, val.a, depth)?;
+            return if f == 0 { Ok(0) } else { k.heap.apply(f, run) };
+        }
+        if ht != T_CONST {
+            return Ok(0);
+        }
+        if self.is_operation(k, v) {
+            let mut i = 0;
+            while i < run.n {
+                if !is_literal(k, k.heap.args[(run.at + i) as usize]) {
+                    return Ok(0);
+                }
+                i += 1;
+            }
+            return Ok(or_none(k.unfold(s, env, v, 0)?));
+        }
+        let class = hv.core & CLASS;
+        if class == C_DEF {
+            return Ok(or_none(k.unfold(s, env, v, 0)?));
+        }
+        let Some((place, by_k)) = self.looks_at(k, s, env, val.a, hv) else { return Ok(0) };
+        if run.n <= place {
+            return Ok(0);
+        }
+        if by_k {
+            // It goes on if the two things that the premise says are equal are so whatever the registers hold.
+            return k.iota(s, env, val, 0);
+        }
+        let major = k.heap.args[(run.at + place) as usize];
+        if is_text(k, major) {
+            let of = self.spelled(k, s, env, major)?;
+            return in_place(k, val.a, run, place, of);
+        }
+        if let Some(of) = made(k, s, major) {
+            if self.is_kept(k, s, of, major) {
+                return Ok(0);
+            }
+            return if class == C_QUOT { k.quot(s, env, val, hv, 0) } else { k.iota(s, env, val, 0) };
+        }
+        let next = self.step_inside(k, s, env, major, depth)?;
+        if next == 0 { Ok(0) } else { in_place(k, val.a, run, place, next) }
+    }
+
+    fn step_inside(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, depth: u32) -> Result<u32, Stop> {
+        let tag = k.heap.look(v).tag();
+        if tag == T_VAR || depth == 0 {
+            return Ok(0);
+        }
+        if !is_open(k, v) && self.role(k, s, env, v)? != R_CODE {
+            return Ok(0);
+        }
+        self.step(k, s, env, v, depth - 1)
+    }
+
+    /// Whether a constructor's application without registers is data that one has to hold: a list, or a tree.
+    fn is_kept(&self, k: &K2, s: &Store, of: Made, v: u32) -> bool {
+        of.fields.n != 0 && !is_open(k, v) && is_recursive(s, of.ctor)
+    }
+
+    /// The literal of a string or of its bytes as a constructor's application.
+    ///
+    /// In 4.38 it is one only by eta: for Lean a recursor looks at its projections. So the type has to have eta, and with it one constructor. A file may
+    /// have a `String` of its own with two, and there nothing says which one a literal is.
+    fn spelled(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let val = k.heap.look(v);
+        let is_string = val.tag() == T_STR;
+        if is_string && !k.v438 {
+            let made = k.of_characters(s, env, val, 0)?;
+            return k.whnf(s, env, made, 0);
+        }
+        let name = if is_string { k.known.string } else { k.known.byte_array };
+        let d = k.heap.visible(s, env, name)?;
+        let decl = s.decls[d as usize];
+        if decl.kind != DeclKind::Induct || decl.flags & HAS_ETA == 0 {
+            return self.give_up(27);
+        }
+        let ctors = decl.more as usize + 4 + s.lists[decl.more as usize + 3] as usize;
+        if s.lists[ctors] != 1 {
+            return self.give_up(27);
+        }
+        let c = k.heap.named(s, env, s.lists[ctors + 1])?;
+        let h = k.heap.look(c);
+        if h.tag() != T_CONST || h.core & CLASS != C_CTOR || shape_of(s, h.a) != (0, if is_string { 2 } else { 1 }) {
+            return self.give_up(27);
+        }
+        let first = k.field(s, env, v, name, 0, 0)?;
+        if first == 0 {
+            return self.give_up(27);
+        }
+        let mut made = k.heap.apply_one(c, first)?;
+        if is_string {
+            // Of this literal, and not any proof: a file's own `String` may have data here.
+            let second = k.heap.projection(name, 1, v);
+            made = k.heap.apply_one(made, second)?;
+        }
+        Ok(made)
+    }
+
+    /// `v` as far as the program alone says, and how many reductions that took.
+    fn drive(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(u32, u32), Stop> {
+        // What this doesn't use the next one may. (An error ends all.)
+        let (fuel, left) = (k.fuel, k.heap.left);
+        let some = if fuel < STEPS { fuel } else { STEPS };
+        let much = if left < EVALUATIONS { left } else { EVALUATIONS };
+        k.fuel = some;
+        k.heap.left = much;
+        let mut w = v;
+        let mut n = 0;
+        while n < REDUCTIONS {
+            let next = self.step(k, s, env, w, NESTED)?;
+            if next == 0 || next == w {
+                break;
+            }
+            w = next;
+            n += 1;
+        }
+        k.fuel = fuel - (some - k.fuel);
+        k.heap.left = left - (much - k.heap.left);
+        Ok((w, n))
+    }
+
+    /// `v` with `to` in the place of the register that it looks at, and that register's variable. With 0 the first is `v`.
+    fn look_with(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32, to: u32, depth: u32) -> Result<(u32, u32), Stop> {
+        self.follow(k, depth)?;
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR {
+            return if val.a < FIRST { self.give_up(5) } else { Ok((to, v)) };
+        }
+        if tag == T_PROJ {
+            let (of, x) = self.look_with(k, s, env, val.c, to, depth + 1)?;
+            return Ok((if to == 0 { v } else { k.heap.projection(val.a, val.b, of) }, x));
+        }
+        if tag != T_APP {
+            return self.give_up(6);
+        }
+        let run = Run { at: val.b, n: val.c };
+        let hv = k.heap.look(val.a);
+        if hv.tag() == T_CONST {
+            let Some((place, by_k)) = self.looks_at(k, s, env, val.a, hv) else { return self.give_up(8) };
+            if run.n <= place {
+                return self.give_up(7);
+            }
+            let major = k.heap.args[(run.at + place) as usize];
+            if by_k {
+                self.by_k = true;
+                return if to == 0 { Ok((v, self.compared(k, s, env, major)?)) } else { self.give_up(29) };
+            }
+            let (of, x) = self.look_with(k, s, env, major, to, depth + 1)?;
+            return Ok((if to == 0 { v } else { in_place(k, val.a, run, place, of)? }, x));
+        }
+        let (f, x) = self.look_with(k, s, env, val.a, to, depth + 1)?;
+        Ok((if to == 0 { v } else { k.heap.apply(f, run)? }, x))
+    }
+
+    /// The register that keeps rule K from saying whether the two sides of what `v` proves are equal: that at which the last one gets stuck, or one before it.
+    fn compared(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<u32, Stop> {
+        let ty = k.type_of(s, env, v, 0)?;
+        let val = k.heap.look(ty);
+        if val.tag() == T_APP {
+            let mut i = val.c;
+            while i > 0 {
+                i -= 1;
+                let x = k.heap.args[(val.b + i) as usize];
+                if is_open(k, x) && self.role(k, s, env, x)? == R_DATA {
+                    let (x, _) = self.drive(k, s, env, x)?;
+                    if let Ok((_, x)) = self.look_with(k, s, env, x, 0, 0) {
+                        return Ok(x);
+                    }
+                }
+            }
+        }
+        self.give_up(7)
+    }
+
+    fn register_of(&self, k: &K2, x: u32) -> u32 {
+        k.heap.look(x).a - FIRST
+    }
+
+    /// Finds out what the state `st` does.
+    fn derive(&mut self, k: &mut K2, s: &Store, env: &Env, st: u32) -> Result<(), Stop> {
+        let v = self.states[st as usize].value;
+        let (w, n) = self.drive(k, s, env, v)?;
+        if n != 0 {
+            let at = self.go_on(k, s, env, w)?;
+            let to = self.plans[at as usize];
+            if to == st {
+                return self.give_up(9);
+            }
+            return self.is(st, JUMP, to, at + 1);
+        }
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR {
+            return self.is(st, GIVE, 0, 0);
+        }
+        if tag == T_LAM {
+            return self.is(st, FUNCTION, 0, 0);
+        }
+        if tag == T_NAT || tag == T_BIG {
+            let at = self.plans.len() as u32;
+            self.planned = at as usize;
+            self.plan(k, s, env, v)?;
+            return self.is(st, NUMBER, 0, at);
+        }
+        let run = if tag == T_APP { Run { at: val.b, n: val.c } } else { Run { at: 0, n: 0 } };
+        let hv = if tag == T_APP { k.heap.look(val.a) } else { val };
+        if run.n > REGISTERS as u32 {
+            return self.give_up(26);
+        }
+        if hv.tag() == T_VAR {
+            let at = self.plan_run(k, s, env, run)?;
+            let a = self.register_of(k, val.a);
+            return self.is(st, CALL, a | (run.n << 8), at);
+        }
+        if self.is_operation(k, v) {
+            let at = self.plan_run(k, s, env, run)?;
+            return self.is(st, OPERATE, hv.core >> OP_SHIFT, at);
+        }
+        if let Some(of) = made(k, s, v) {
+            let at = self.plan_run(k, s, env, of.fields)?;
+            return self.is(st, MADE, of.ctor, at);
+        }
+        let looks = hv.tag() == T_PROJ || tag == T_APP && hv.tag() == T_CONST && match self.looks_at(k, s, env, val.a, hv) {
+            Some((place, _)) => run.n > place,
+            None => false,
+        };
+        if !looks {
+            let ty = k.type_of(s, env, v, 0)?;
+            let ty = k.whnf(s, env, ty, 0)?;
+            let its = k.heap.look(ty).tag();
+            if its == T_PI || its == T_TLAM {
+                return self.is(st, FUNCTION, 0, 0);
+            }
+        }
+        self.by_k = false;
+        let (_, x) = self.look_with(k, s, env, v, 0, 0)?;
+        self.states[st as usize].everywhere = self.by_k;
+        let a = self.register_of(k, x);
+        self.is(st, LOOK, a, 0)
+    }
+
+    fn is(&mut self, st: u32, kind: u32, a: u32, at: u32) -> Result<(), Stop> {
+        let state = &mut self.states[st as usize];
+        state.kind = kind;
+        state.a = a;
+        state.at = at;
+        state.met = NONE;
+        Ok(())
+    }
+
+    /// The state that `w` is, and how its registers are made of those that `w` has: where in `plans`.
+    fn go_on(&mut self, k: &mut K2, s: &Store, env: &Env, w: u32) -> Result<u32, Stop> {
+        let (to, parts) = self.settle(k, s, env, w)?;
+        let at = self.plans.len();
+        self.planned = at;
+        self.plans.push(to);
+        let mut i = 0;
+        while i < parts.len() {
+            self.plan(k, s, env, parts[i])?;
+            i += 1;
+        }
+        if self.plans.len() - at > PLAN { self.give_up(10) } else { Ok(at as u32) }
+    }
+
+    fn plan_run(&mut self, k: &mut K2, s: &Store, env: &Env, run: Run) -> Result<u32, Stop> {
+        let at = self.plans.len();
+        self.planned = at;
+        let mut i = 0;
+        while i < run.n {
+            let v = k.heap.args[(run.at + i) as usize];
+            self.plan(k, s, env, v)?;
+            i += 1;
+        }
+        if self.plans.len() - at > PLAN { self.give_up(10) } else { Ok(at as u32) }
+    }
+
+    /// Adds to `plans` how the word for `v` is made of those that the registers hold.
+    /// A value that names its parts many times is written out, so the limit is asked for at each part. Every part takes a word before those in it.
+    fn plan(&mut self, k: &mut K2, s: &Store, env: &Env, v: u32) -> Result<(), Stop> {
+        if self.plans.len() - self.planned > PLAN {
+            return self.give_up(10);
+        }
+        let val = k.heap.look(v);
+        let tag = val.tag();
+        if tag == T_VAR {
+            self.plans.push(if val.a >= FIRST { REGISTER | ((val.a - FIRST) << PLAN_BITS) } else { NOTHING });
+            return Ok(());
+        }
+        if tag == T_NAT && val.b >> 31 == 0 {
+            self.plans.push(LITERAL);
+            self.plans.push(val.a);
+            self.plans.push(val.b);
+            return Ok(());
+        }
+        let role = self.role(k, s, env, v)?;
+        if role == R_PROOF || role == R_TYPE {
+            self.plans.push(NOTHING);
+            return Ok(());
+        }
+        if !is_open(k, v) {
+            let at = self.fixed_at(k, v)?;
+            self.plans.push(FIXED | (at << PLAN_BITS));
+            return Ok(());
+        }
+        let mut w = v;
+        if tag != T_LAM {
+            let (to, n) = self.drive(k, s, env, v)?;
+            w = to;
+            if n != 0 && n < REDUCTIONS {
+                return self.plan(k, s, env, w);
+            }
+            if !self.is_operation(k, w) {
+                if let Some(of) = made(k, s, w) {
+                    if of.fields.n > REGISTERS as u32 {
+                        return self.give_up(26);
+                    }
+                    self.plans.push(MAKE | (of.ctor << PLAN_BITS));
+                    self.plans.push(of.fields.n);
+                    let mut i = 0;
+                    while i < of.fields.n {
+                        let part = k.heap.args[(of.fields.at + i) as usize];
+                        self.plan(k, s, env, part)?;
+                        i += 1;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let (to, parts) = self.settle(k, s, env, w)?;
+        self.plans.push((if tag == T_LAM { CLOSE } else { DELAY }) | (to << PLAN_BITS));
+        self.plans.push(parts.len() as u32);
+        let mut i = 0;
+        while i < parts.len() {
+            self.plan(k, s, env, parts[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn fixed_at(&mut self, k: &K2, v: u32) -> Result<u32, Stop> {
+        if let Some(at) = self.fixed_of.get(v as u64) {
+            return Ok(at);
+        }
+        let at = self.fixed.len() as u32;
+        let tag = k.heap.look(v).tag();
+        let word = if tag == T_NAT || tag == T_BIG { self.big(k.heap.limbs(v, &mut [0; 2]).to_vec())? } else { 0 };
+        self.fixed.push(Fixed { value: v, word });
+        self.fixed_of.put(v as u64, at);
+        Ok(at)
+    }
+
+    /// Where the state `st` goes if the register that it looks at is `met`: `ZERO`, `NEXT`, or a constructor's declaration.
+    fn after_look(&mut self, k: &mut K2, s: &Store, env: &Env, st: u32, met: u32) -> Result<u32, Stop> {
+        let which = ((st as u64) << 32) | met as u64;
+        let mut at = 0;
+        if let Some(known) = self.after.get(which) {
+            at = known;
+        } else {
+            let from = Instant::now();
+            let state = self.states[st as usize];
+            let to = if met == ZERO {
+                self.zero
+            } else if met == NEXT {
+                let less = variable(k, FIRST + REGISTERS as u32, self.nat);
+                k.heap.apply_one(self.succ, less)?
+            } else {
+                let x = self.variables[(state.first + state.a) as usize];
+                self.constructor(k, s, env, x, met)?
+            };
+            let w = if state.everywhere {
+                let x = self.variables[(state.first + state.a) as usize];
+                self.with(k, s, state.value, x, to)?
+            } else {
+                self.look_with(k, s, env, state.value, to, 0)?.0
+            };
+            let (w, n) = self.drive(k, s, env, w)?;
+            if n == 0 {
+                return self.give_up(25);
+            }
+            at = self.go_on(k, s, env, w)?;
+            self.after.put(which, at);
+            self.finding += from.elapsed().as_micros() as u64;
+        }
+        let state = &mut self.states[st as usize];
+        state.met = met;
+        state.then = at;
+        Ok(at)
+    }
+
+    /// A constructor for the type of the variable `x`, at variables for its fields.
+    fn constructor(&mut self, k: &mut K2, s: &Store, env: &Env, x: u32, ctor: u32) -> Result<u32, Stop> {
+        let ty = k.type_of(s, env, x, 0)?;
+        let ty = k.whnf(s, env, ty, 0)?;
+        let tv = k.heap.look(ty);
+        let hv = if tv.tag() == T_APP { k.heap.look(tv.a) } else { tv };
+        let (params, fields) = shape_of(s, ctor);
+        let is_its = hv.tag() == T_CONST && {
+            let of = s.decls[hv.a as usize];
+            if is_mk(s, ctor) { of.kind == DeclKind::Quot && of.hint == 0 } else { of.name == s.lists[s.decls[ctor as usize].more as usize] }
+        };
+        if !is_its || params > 0 && (tv.tag() != T_APP || tv.c < params) || fields > REGISTERS as u32 {
+            return self.give_up(11);
+        }
+        let mut v = k.heap.constant(s, ctor, hv.b);
+        if params != 0 {
+            v = k.heap.apply(v, Run { at: tv.b, n: params })?;
+        }
+        let mut i = 0;
+        while i < fields {
+            let part = self.argument(k, s, env, v, i)?;
+            v = k.heap.apply_one(v, part)?;
+            i += 1;
+        }
+        Ok(v)
+    }
+
+    /// The variable for the next argument of `f`, which is the `i`th that is given from outside.
+    fn argument(&mut self, k: &mut K2, s: &Store, env: &Env, f: u32, i: u32) -> Result<u32, Stop> {
+        let ty = if k.heap.look(f).tag() == T_LAM { k.heap.type_of_function(f) } else { k.type_of(s, env, f, 0)? };
+        let ty = k.pi_of(s, env, ty, 0)?;
+        let of = k.heap.domain(s, env, ty)?;
+        if k.is_prop(s, env, of, 0)? {
+            return self.proved(k, s);
+        }
+        let of = self.tidy(k, s, of)?;
+        // A type has no register: one stands for all of its kind.
+        let x = variable(k, SOME, of);
+        if self.role(k, s, env, x)? == R_TYPE { Ok(x) } else { Ok(variable(k, FIRST + REGISTERS as u32 + i, of)) }
+    }
+
+    /// Where a function that is the state `st` goes with `n` arguments.
+    fn after_call(&mut self, k: &mut K2, s: &Store, env: &Env, st: u32, n: u32) -> Result<u32, Stop> {
+        let which = (1 << 63) | ((st as u64) << 32) | n as u64;
+        if let Some(at) = self.after.get(which) {
+            return Ok(at);
+        }
+        let from = Instant::now();
+        let mut v = self.states[st as usize].value;
+        let mut i = 0;
+        while i < n {
+            let part = self.argument(k, s, env, v, i)?;
+            v = k.heap.apply_one(v, part)?;
+            i += 1;
+        }
+        let (w, _) = self.drive(k, s, env, v)?;
+        let at = self.go_on(k, s, env, w)?;
+        self.after.put(which, at);
+        self.finding += from.elapsed().as_micros() as u64;
+        Ok(at)
+    }
+}
+
+/// A value's number, or 0 for `NO`.
+fn or_none(v: u32) -> u32 {
+    if v == NO { 0 } else { v }
+}
+
+/// `f` at the arguments with `to` in the place of the `i`th.
+fn in_place(k: &mut K2, f: u32, run: Run, i: u32, to: u32) -> Result<u32, Stop> {
+    let mut parts: Vec<u32> = Vec::new();
+    let mut j = 0;
+    while j < run.n {
+        parts.push(if j == i { to } else { k.heap.args[(run.at + j) as usize] });
+        j += 1;
+    }
+    let run = k.heap.run_of(&parts);
+    k.heap.apply(f, run)
+}
+
+// The machine: words, cells, and what waits.
+
+fn is_number(w: u64) -> bool {
+    w & 1 == 1
+}
+
+fn forward(from: &mut [u64], to: &mut Vec<u64>, w: u64) -> u64 {
+    let mut w = w;
+    loop {
+        if w == 0 || is_number(w) {
+            return w;
+        }
+        let p = (w >> 1) as usize;
+        let cell = from[p];
+        let kind = cell & 0xff;
+        if kind == C_MOVED {
+            return (cell >> COUNT_SHIFT) << 1;
+        }
+        if kind != C_DONE {
+            let at = to.len();
+            let n = count_of(cell);
+            let mut i = 0;
+            while i <= n {
+                to.push(from[p + i]);
+                i += 1;
+            }
+            from[p] = ((at as u64) << COUNT_SHIFT) | C_MOVED;
+            return (at as u64) << 1;
+        }
+        w = from[p + 1];
+    }
+}
+
+impl Cases {
+    /// What a closed value of `Bool` or `Nat` comes to.
+    pub fn compute(&mut self, k: &mut K2, s: &Store, env: &Env, question: u32, most: u64) -> Result<Came, Stop> {
+        let of = k.known.nat;
+        self.nat = k.heap.named(s, env, of)?;
+        let of = k.known.nat_zero;
+        self.zero = k.heap.named(s, env, of)?;
+        let of = k.known.nat_succ;
+        self.succ = k.heap.named(s, env, of)?;
+        self.steps = 0;
+        self.began = Some(Instant::now());
+        self.most = most;
+        self.cells.push(0);
+        // `Bool.false` and `Bool.true`, where `truth` finds them.
+        let of = k.known.bool_false;
+        let v = k.heap.named(s, env, of)?;
+        self.fixed_at(k, v)?;
+        let of = k.known.bool_true;
+        let v = k.heap.named(s, env, of)?;
+        self.fixed_at(k, v)?;
+        let mut i = 0;
+        while i < 2 {
+            let val = k.heap.look(self.fixed[i].value);
+            if val.tag() != T_CONST || val.core & CLASS != C_CTOR {
+                return self.give_up(33);
+            }
+            let d = val.a;
+            let w = self.cell(C_MADE, d, 1);
+            self.cells.push(0);
+            self.fixed[i].word = w;
+            i += 1;
+        }
+        while self.registers.len() < 2 * REGISTERS {
+            self.registers.push(0);
+            self.built.push(0);
+        }
+        while self.built.len() < 4 * REGISTERS {
+            self.built.push(0);
+        }
+        let w = self.run(k, s, env, question)?;
+        if is_number(w) {
+            return Ok(Came::Number(nat::from_u64(w >> 1)));
+        }
+        let p = (w >> 1) as usize;
+        let cell = self.cells[p];
+        let kind = cell & 0xff;
+        if kind == C_BIG {
+            return Ok(Came::Number(self.bigs[low(self.cells[p + 1] >> 1) as usize].clone()));
+        }
+        if kind == C_MADE { Ok(Came::Constructor(low(cell >> INFO_SHIFT))) } else { self.give_up(12) }
+    }
+
+    /// A cell's head, after which its `n` parts have to be pushed, one at least.
+    fn cell(&mut self, kind: u64, info: u32, n: usize) -> u64 {
+        let p = self.cells.len() as u64;
+        self.cells.push(head(kind, info, n));
+        p << 1
+    }
+
+    /// What a word is after all that was found out about it.
+    fn seen(&self, w: u64) -> u64 {
+        let mut w = w;
+        while w != 0 && !is_number(w) && self.cells[(w >> 1) as usize] & 0xff == C_DONE {
+            w = self.cells[(w >> 1) as usize + 1];
+        }
+        w
+    }
+
+    /// Makes `n` words by the plans from `at` on: `built` has them. Four words of a plan count as a step.
+    fn build(&mut self, at: u32, n: usize) {
+        let from = at as usize;
+        let mut at = from;
+        let mut i = 0;
+        while i < n {
+            let (w, next) = self.word(at);
+            self.built[i] = w;
+            at = next;
+            i += 1;
+        }
+        self.steps += (at - from) as u64 / 4;
+    }
+
+    /// The word that is planned at `at`, and where the next plan is.
+    fn word(&mut self, at: usize) -> (u64, usize) {
+        let plan = self.plans[at];
+        let kind = plan & 7;
+        let of = plan >> PLAN_BITS;
+        if kind == REGISTER {
+            return (self.registers[of as usize], at + 1);
+        }
+        if kind == LITERAL {
+            return (number_word(((self.plans[at + 2] as u64) << 32) | self.plans[at + 1] as u64), at + 3);
+        }
+        if kind == NOTHING {
+            return (0, at + 1);
+        }
+        if kind == FIXED {
+            if self.fixed[of as usize].word == 0 {
+                let w = self.cell(C_FIXED, of, 1);
+                self.cells.push(0);
+                self.fixed[of as usize].word = w;
+            }
+            return (self.seen(self.fixed[of as usize].word), at + 1);
+        }
+        let n = self.plans[at + 1] as usize;
+        let mut next = at + 2;
+        if kind == DELAY {
+            // An operation on numbers that are there is done at once.
+            let state = self.states[of as usize];
+            if state.kind == OPERATE {
+                if let Some(w) = self.at_once(next, state, NESTED) {
+                    let mut i = 0;
+                    while i < n {
+                        next = self.after_plan(next);
+                        i += 1;
+                    }
+                    return (w, next);
+                }
+            }
+        }
+        // The parts first, as they are cells themselves.
+        let from = self.stack.len();
+        let mut i = 0;
+        while i < n {
+            let (w, after) = self.word(next);
+            self.stack.push(w);
+            next = after;
+            i += 1;
+        }
+        let w = self.cell(if kind == MAKE { C_MADE } else if kind == CLOSE { C_FUNCTION } else { C_DELAYED }, of, if n == 0 { 1 } else { n });
+        i = 0;
+        while i < n {
+            let part = self.stack[from + i];
+            self.cells.push(part);
+            i += 1;
+        }
+        if n == 0 {
+            self.cells.push(0);
+        }
+        self.stack.truncate(from);
+        (w, next)
+    }
+
+    /// Where the plan after the one at `at` is.
+    fn after_plan(&self, at: usize) -> usize {
+        let kind = self.plans[at] & 7;
+        if kind == LITERAL {
+            return at + 3;
+        }
+        if kind == NOTHING || kind == REGISTER || kind == FIXED {
+            return at + 1;
+        }
+        let n = self.plans[at + 1];
+        let mut next = at + 2;
+        let mut i = 0;
+        while i < n {
+            next = self.after_plan(next);
+            i += 1;
+        }
+        next
+    }
+
+    /// The result of an operation whose state's registers are planned at `at`, if all it takes are small numbers that are there.
+    fn at_once(&mut self, at: usize, state: State, depth: u32) -> Option<u64> {
+        let mut found = [0u64; 2];
+        let n = if state.a == OP_SUCC { 1 } else { 2 };
+        let mut plan = state.at as usize;
+        let mut i = 0;
+        while i < n {
+            let kind = self.plans[plan] & 7;
+            if kind == LITERAL {
+                found[i] = number_word(((self.plans[plan + 2] as u64) << 32) | self.plans[plan + 1] as u64);
+            } else if kind == REGISTER {
+                // Which of the registers' plans, that is.
+                let mut of = at;
+                let mut j = self.plans[plan] >> PLAN_BITS;
+                while j > 0 {
+                    of = self.after_plan(of);
+                    j -= 1;
+                }
+                self.steps += (of - at) as u64 / 4;
+                if self.plans[of] & 7 > FIXED {
+                    // It is an operation itself, perhaps.
+                    let its = self.plans[of];
+                    if its & 7 != DELAY {
+                        return None;
+                    }
+                    let state = self.states[(its >> PLAN_BITS) as usize];
+                    if state.kind != OPERATE || depth == 0 {
+                        return None;
+                    }
+                    found[i] = self.at_once(of + 2, state, depth - 1)?;
+                } else {
+                    let (w, _) = self.word(of);
+                    found[i] = self.seen(w);
+                }
+            } else {
+                return None;
+            }
+            if !is_number(found[i]) {
+                return None;
+            }
+            plan = self.after_plan(plan);
+            i += 1;
+        }
+        self.small(state.a, found[0], found[1])
+    }
+
+    /// The result of an operation on two small numbers, if it is small too.
+    fn small(&self, op: u32, x: u64, y: u64) -> Option<u64> {
+        let (a, b) = (x >> 1, y >> 1);
+        if op == OP_BEQ {
+            return Some(self.truth(a == b));
+        }
+        if op == OP_BLE {
+            return Some(self.truth(a <= b));
+        }
+        let r = if op == OP_SUCC { a + 1 } else { nat_small_op(op as usize - 1, a, b)? };
+        if r >> 63 == 0 { Some(number_word(r)) } else { None }
+    }
+
+    fn truth(&self, holds: bool) -> u64 {
+        self.fixed[if holds { 1 } else { 0 }].word
+    }
+
+    fn operate(&mut self, k: &K2, op: u32, x: u64, y: u64) -> Result<u64, Stop> {
+        if is_number(x) && (is_number(y) || op == OP_SUCC) {
+            if let Some(w) = self.small(op, x, y) {
+                return Ok(w);
+            }
+        }
+        let (mut p, mut q) = ([0u32; 2], [0u32; 2]);
+        let y = if op == OP_SUCC { number_word(1) } else { y };
+        if !self.is_numeral(x) || !self.is_numeral(y) {
+            return self.give_up(13);
+        }
+        // One operation on large numbers takes as long as many steps: a product goes through each limb of one for each of the other.
+        let (n, m) = (self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
+        // Euclid's way takes a division for a few bits.
+        self.steps += (n + m + if op == GCD { n * m } else { n * m / 16 }) / 4;
+        if self.steps > self.most {
+            return self.give_up(16);
+        }
+        let (a, b) = (self.limbs(x, &mut p), self.limbs(y, &mut q));
+        if op == OP_BEQ || op == OP_BLE {
+            let c = nat::cmp(a, b);
+            return Ok(self.truth(if op == OP_BEQ { c == 0 } else { c <= 0 }));
+        }
+        let r = if op == OP_SUCC { nat::add(a, b) } else { nat_big_op(op as usize - 1, a, b, k.nat_max)? };
+        // A power or a shift says by its result what it took. One alone is in Lean's limit; many are not.
+        self.steps += r.len() as u64 * if op == POW { 64 } else { 1 };
+        self.big(r)
+    }
+
+    fn is_numeral(&self, w: u64) -> bool {
+        is_number(w) || w != 0 && self.cells[(w >> 1) as usize] & 0xff == C_BIG
+    }
+
+    /// The limbs of a number, where they are, and those of a small one in `room`.
+    fn limbs<'a>(&'a self, w: u64, room: &'a mut [u32; 2]) -> &'a [u32] {
+        if is_number(w) {
+            let x = w >> 1;
+            *room = [low(x), (x >> 32) as u32];
+            return &room[..if x >> 32 != 0 { 2 } else if x != 0 { 1 } else { 0 }];
+        }
+        &self.bigs[low(self.cells[(w >> 1) as usize + 1] >> 1) as usize]
+    }
+
+    fn big(&mut self, limbs: Vec<u32>) -> Result<u64, Stop> {
+        if let Some(x) = nat::to_u64(&limbs) {
+            if x >> 63 == 0 {
+                return Ok(number_word(x));
+            }
+        }
+        self.grown += limbs.len() / 2;
+        let at = self.bigs.len() as u64;
+        self.bigs.push(limbs);
+        let w = self.cell(C_BIG, 0, 1);
+        self.cells.push(number_word(at));
+        Ok(w)
+    }
+
+    /// Leaves what nothing reaches behind. The state in force has `count` registers.
+    fn collect(&mut self, count: usize) -> Result<(), Stop> {
+        self.collections += 1;
+        let mut from = mem::replace(&mut self.cells, Vec::new());
+        let mut to = mem::replace(&mut self.other, Vec::new());
+        to.truncate(0);
+        to.push(0);
+        let mut i = 0;
+        while i < count {
+            self.registers[i] = forward(&mut from, &mut to, self.registers[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < self.stack.len() {
+            self.stack[i] = forward(&mut from, &mut to, self.stack[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < self.fixed.len() {
+            self.fixed[i].word = forward(&mut from, &mut to, self.fixed[i].word);
+            i += 1;
+        }
+        let mut old = mem::replace(&mut self.bigs, Vec::new());
+        let mut large = 0;
+        let mut at = 1;
+        while at < to.len() {
+            let cell = to[at];
+            let n = count_of(cell);
+            if cell & 0xff == C_BIG {
+                let limbs = mem::replace(&mut old[low(to[at + 1] >> 1) as usize], Vec::new());
+                large += limbs.len();
+                to[at + 1] = number_word(self.bigs.len() as u64);
+                self.bigs.push(limbs);
+            } else {
+                let mut j = 1;
+                while j <= n {
+                    let part = to[at + j];
+                    to[at + j] = forward(&mut from, &mut to, part);
+                    j += 1;
+                }
+            }
+            at += n + 1;
+        }
+        let alive = to.len();
+        self.cells = to;
+        self.other = from;
+        if alive + large + self.stack.len() > MOST {
+            return self.give_up(14);
+        }
+        self.grown = large / 2;
+        self.room = if 3 * (alive + self.grown) > FEW { 3 * (alive + self.grown) } else { FEW };
+        Ok(())
+    }
+
+    /// Goes to what the cell at `p`, which wasn't evaluated yet, waits to do: its state, with its registers in force.
+    fn enter(&mut self, k: &mut K2, s: &Store, env: &Env, p: usize) -> Result<u32, Stop> {
+        let cell = self.cells[p];
+        let kind = cell & 0xff;
+        let info = low(cell >> INFO_SHIFT);
+        self.stack.push((p as u64) << 1);
+        self.stack.push(number_word(F_DONE));
+        let n = count_of(cell);
+        self.cells[p] = head(C_BUSY, 0, n);
+        if kind == C_FIXED {
+            let mut v = self.fixed[info as usize].value;
+            if is_text(k, v) {
+                v = self.spelled(k, s, env, v)?;
+            }
+            let at = self.go_on(k, s, env, v)?;
+            let st = self.plans[at as usize];
+            let count = self.states[st as usize].count as usize;
+            self.build(at + 1, count);
+            self.take(count);
+            return Ok(st);
+        }
+        if kind != C_DELAYED {
+            // One that is being evaluated waits for itself.
+            return self.give_up(15);
+        }
+        let count = self.states[info as usize].count as usize;
+        let mut i = 0;
+        while i < count {
+            self.registers[i] = self.cells[p + 1 + i];
+            self.cells[p + 1 + i] = 0;
+            i += 1;
+        }
+        Ok(info)
+    }
+
+    /// What was built is in the registers.
+    fn take(&mut self, count: usize) {
+        let mut i = 0;
+        while i < count {
+            self.registers[i] = self.built[i];
+            i += 1;
+        }
+    }
+
+    /// Goes by the plan at `at`: to its state.
+    fn go(&mut self, at: u32) -> u32 {
+        let st = self.plans[at as usize];
+        let count = self.states[st as usize].count as usize;
+        self.build(at + 1, count);
+        self.take(count);
+        st
+    }
+
+    /// Keeps the state `st` until what it looks at is evaluated.
+    fn wait(&mut self, st: u32) {
+        let count = self.states[st as usize].count as usize;
+        let mut i = 0;
+        while i < count {
+            self.stack.push(self.registers[i]);
+            i += 1;
+        }
+        self.stack.push(number_word(st as u64));
+        self.stack.push(number_word(F_LOOK));
+    }
+
+    fn pop(&mut self) -> u64 {
+        self.stack.pop().unwrap_or(0)
+    }
+
+    fn run(&mut self, k: &mut K2, s: &Store, env: &Env, question: u32) -> Result<u64, Stop> {
+        let at = self.go_on(k, s, env, question)?;
+        let mut st = self.go(at);
+        loop {
+            self.steps += 1;
+            if self.steps > self.most || self.stack.len() > MOST {
+                return self.give_up(16);
+            }
+            let state = self.states[st as usize];
+            self.now = st;
+            if self.cells.len() + self.grown + PLAN * 2 > self.room {
+                self.collect(state.count as usize)?;
+            }
+            let kind = state.kind;
+            let mut value = 0;
+            if kind == LOOK {
+                let w = self.seen(self.registers[state.a as usize]);
+                let mut met = NONE;
+                if is_number(w) {
+                    met = if w == 1 { ZERO } else { NEXT };
+                    self.registers[REGISTERS] = w.wrapping_sub(2);
+                } else if w == 0 {
+                    return self.give_up(17);
+                } else {
+                    let p = (w >> 1) as usize;
+                    let cell = self.cells[p];
+                    let its = cell & 0xff;
+                    if its == C_MADE {
+                        met = low(cell >> INFO_SHIFT);
+                        let n = count_of(cell);
+                        let mut i = 0;
+                        while i < n {
+                            self.registers[REGISTERS + i] = self.cells[p + 1 + i];
+                            i += 1;
+                        }
+                    } else if its == C_BIG {
+                        met = NEXT;
+                        self.steps += self.limbs(w, &mut [0; 2]).len() as u64 / 4;
+                        let less = nat::sub(self.limbs(w, &mut [0; 2]), &[1]);
+                        self.registers[REGISTERS] = self.big(less)?;
+                    } else if its == C_FUNCTION {
+                        return self.give_up(18);
+                    } else {
+                        self.wait(st);
+                        st = self.enter(k, s, env, p)?;
+                        continue;
+                    }
+                }
+                let at = if state.met == met { state.then } else { self.after_look(k, s, env, st, met)? };
+                st = self.go(at);
+                continue;
+            } else if kind == JUMP {
+                let at = state.at - 1;
+                st = self.go(at);
+                continue;
+            } else if kind == NEW {
+                let from = Instant::now();
+                self.derive(k, s, env, st)?;
+                self.finding += from.elapsed().as_micros() as u64;
+                continue;
+            } else if kind == CALL {
+                let w = self.seen(self.registers[(state.a & 0xff) as usize]);
+                if w == 0 || is_number(w) {
+                    return self.give_up(19);
+                }
+                let p = (w >> 1) as usize;
+                let cell = self.cells[p];
+                let its = cell & 0xff;
+                if its == C_DELAYED || its == C_FIXED || its == C_BUSY {
+                    self.wait(st);
+                    st = self.enter(k, s, env, p)?;
+                    continue;
+                }
+                if its != C_FUNCTION {
+                    return self.give_up(20);
+                }
+                let n = state.a >> 8;
+                self.build(state.at, n as usize);
+                let mut i = 0;
+                while i < n as usize {
+                    self.registers[REGISTERS + i] = self.built[i];
+                    i += 1;
+                }
+                let of = low(cell >> INFO_SHIFT);
+                let count = self.states[of as usize].count as usize;
+                i = 0;
+                while i < count {
+                    self.registers[i] = self.cells[p + 1 + i];
+                    i += 1;
+                }
+                let at = self.after_call(k, s, env, of, n)?;
+                st = self.go(at);
+                continue;
+            } else if kind == OPERATE {
+                let op = state.a;
+                let n = if op == OP_SUCC { 1 } else { 2 };
+                self.built[1] = 1;
+                self.build(state.at, n);
+                let x = self.seen(self.built[0]);
+                let y = self.seen(self.built[1]);
+                if self.waits(x)? {
+                    self.stack.push(y);
+                    self.stack.push(number_word(op as u64));
+                    self.stack.push(number_word(F_SECOND));
+                    st = self.enter(k, s, env, (x >> 1) as usize)?;
+                    continue;
+                }
+                if self.waits(y)? {
+                    self.stack.push(x);
+                    self.stack.push(number_word(op as u64));
+                    self.stack.push(number_word(F_BOTH));
+                    st = self.enter(k, s, env, (y >> 1) as usize)?;
+                    continue;
+                }
+                value = self.operate(k, op, x, y)?;
+            } else if kind == GIVE {
+                let w = self.seen(self.registers[0]);
+                if self.waits(w)? {
+                    st = self.enter(k, s, env, (w >> 1) as usize)?;
+                    continue;
+                }
+                value = w;
+            } else if kind == NUMBER {
+                self.build(state.at, 1);
+                value = self.built[0];
+                if self.waits(value)? {
+                    return self.give_up(21);
+                }
+            } else if kind == MADE {
+                let (_, n) = shape_of(s, state.a);
+                let n = n as usize;
+                self.build(state.at, n);
+                value = self.cell(C_MADE, state.a, if n == 0 { 1 } else { n });
+                let mut i = 0;
+                while i < n {
+                    let part = self.built[i];
+                    self.cells.push(part);
+                    i += 1;
+                }
+                if n == 0 {
+                    self.cells.push(0);
+                }
+            } else if kind == FUNCTION {
+                let n = state.count as usize;
+                value = self.cell(C_FUNCTION, st, if n == 0 { 1 } else { n });
+                let mut i = 0;
+                while i < n {
+                    let part = self.registers[i];
+                    self.cells.push(part);
+                    i += 1;
+                }
+                if n == 0 {
+                    self.cells.push(0);
+                }
+            } else {
+                return self.give_up(22);
+            }
+            // To what waits for it.
+            loop {
+                if self.stack.len() == 0 {
+                    return Ok(value);
+                }
+                let frame = self.pop() >> 1;
+                if frame == F_DONE {
+                    let p = (self.pop() >> 1) as usize;
+                    self.cells[p] = head(C_DONE, 0, 1);
+                    self.cells[p + 1] = value;
+                } else if frame == F_LOOK {
+                    st = low(self.pop() >> 1);
+                    let state = self.states[st as usize];
+                    let mut i = state.count as usize;
+                    while i > 0 {
+                        i -= 1;
+                        self.registers[i] = self.pop();
+                    }
+                    let a = if state.kind == CALL { state.a & 0xff } else { state.a };
+                    self.registers[a as usize] = value;
+                    break;
+                } else if frame == F_SECOND {
+                    let op = low(self.pop() >> 1);
+                    let y = self.pop();
+                    let y = self.seen(y);
+                    if self.waits(y)? {
+                        self.stack.push(value);
+                        self.stack.push(number_word(op as u64));
+                        self.stack.push(number_word(F_BOTH));
+                        st = self.enter(k, s, env, (y >> 1) as usize)?;
+                        break;
+                    }
+                    value = self.operate(k, op, value, y)?;
+                } else if frame == F_BOTH {
+                    let op = low(self.pop() >> 1);
+                    let x = self.pop();
+                    value = self.operate(k, op, x, value)?;
+                } else {
+                    return self.give_up(23);
+                }
+            }
+        }
+    }
+
+    /// Whether a word has to be evaluated yet.
+    fn waits(&mut self, w: u64) -> Result<bool, Stop> {
+        if is_number(w) {
+            return Ok(false);
+        }
+        if w == 0 {
+            return self.give_up(24);
+        }
+        let kind = self.cells[(w >> 1) as usize] & 0xff;
+        Ok(kind == C_DELAYED || kind == C_FIXED || kind == C_BUSY)
+    }
+}
+
+impl Cases {
+    /// What it came to, for a trial.
+    pub fn tell(&self, k: &K2, s: &Store) {
+        let mut kinds = [0u32; 10];
+        let mut i = 0;
+        while i < self.states.len() {
+            kinds[self.states[i].kind as usize] += 1;
+            i += 1;
+        }
+        let all = match self.began { Some(began) => began.elapsed().as_micros() as u64, None => 0 };
+        eprintln!("cases: {} us, {} of them to find the transitions;", all, self.finding);
+        eprintln!("cases: {} steps, {} states, {} words of plans, {} fixed, {} collections, {} values, why {} (K2 {})", self.steps, self.states.len(), self.plans.len(), self.fixed.len(), self.collections, k.heap.vals.len(), self.why, k.reason);
+        i = 0;
+        while i < 10 {
+            eprint!(" {}", kinds[i]);
+            i += 1;
+        }
+        eprintln!(" of each kind");
+        if (self.why != 0 || k.reason != 0) && (self.now as usize) < self.states.len() {
+            eprintln!("  in {}: {}", self.now, text(k, s, self.states[self.now as usize].value, 9));
+        }
+        i = 0;
+        while i < self.states.len() && i < 60 {
+            let state = self.states[i];
+            eprintln!("  {}: kind {} a {} registers {} {}", i, state.kind, state.a, state.count, text(k, s, state.value, 6));
+            i += 1;
+        }
+    }
+}
+
+/// A value in brief.
+pub fn text(k: &K2, s: &Store, v: u32, depth: u32) -> String {
+    let val = k.heap.look(v);
+    let tag = val.tag();
+    if tag == T_VAR {
+        return if val.a >= FIRST { format!("r{}", val.a - FIRST) } else if val.a == PROVED { String::from("proof") } else { String::from("_") };
+    }
+    if tag == T_NAT {
+        return format!("{}", ((val.b as u64) << 32) | val.a as u64);
+    }
+    if tag == T_CONST {
+        return crate::check::name_text(s, s.decls[val.a as usize].name);
+    }
+    if tag == T_PROJ {
+        return format!("{}.{}", text(k, s, val.c, depth), val.b);
+    }
+    if tag == T_APP {
+        if depth == 0 {
+            return String::from("(..)");
+        }
+        let mut out = format!("({}", text(k, s, val.a, depth - 1));
+        let mut i = 0;
+        while i < val.c {
+            out.push(' ');
+            out.push_str(&text(k, s, k.heap.args[(val.b + i) as usize], depth - 1));
+            i += 1;
+        }
+        out.push(')');
+        return out;
+    }
+    if tag == T_LAM {
+        let run = k.heap.captured(s, val);
+        let mut out = format!("fn{}[", val.a);
+        let mut i = 0;
+        while i < run.n && depth > 0 {
+            out.push(' ');
+            out.push_str(&text(k, s, k.heap.args[(run.at + i) as usize], depth - 1));
+            i += 1;
+        }
+        out.push(']');
+        return out;
+    }
+    String::from("type")
+}

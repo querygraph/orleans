@@ -84,6 +84,10 @@ const TOP_SHIFT: u32 = 20;
 /// And between: how many of the open scopes are of this type.
 const SCOPES_SHIFT: u32 = 8;
 const SCOPES: u32 = 0xfff;
+/// The variables that K2 names itself have numbers below this. Those from here on are for `k2::cases`, which
+/// takes them for something that they mustn't be anywhere else. There are as few of those as it can do with: a declaration with
+/// more binders of one type inside each other goes to K0, and the Arena's `perf/app-lam` has 4,000.
+pub const OWN: u32 = 4006;
 const NAMING: u32 = 2;
 
 /// What a constant may do at the head of an application.
@@ -130,6 +134,8 @@ pub const COPIED: u32 = 2;
 /// where its own begin. One declaration adds as many arguments at most: 16 million evaluations pay for four each, and six
 /// million values may have eight that nobody pays for. Numbers can be made without a step, so `number` itself sees to it that there are no more.
 const WORDS: usize = 1 << 27 >> SMALL;
+/// No declaration of K2's own comes near this: `run_of` alone asks for words that nobody pays for, and a value says in 32 bits where its own begin.
+const ARGUMENTS: usize = 1 << 30 >> SMALL;
 /// The arrays of a session that grew them past so many values are given back: one large
 /// declaration made them, and one of sixteen threads'.
 const KEPT: usize = 1 << 19 >> SMALL;
@@ -377,6 +383,10 @@ pub struct Heap {
     /// How many more arguments may be evaluated, or as much other work done; below 0 once there
     /// was too much.
     pub left: i64,
+    /// So many limbs of large numbers have room (`allow_numbers`).
+    words: usize,
+    /// So many words of arguments the session may come to (`allow_arguments`).
+    most_args: usize,
     given: i64,
     most: usize,
     began: usize,
@@ -576,6 +586,8 @@ impl Heap {
             forms: Vec::new(),
             form_first: Vec::new(),
             left: 0,
+            words: WORDS,
+            most_args: ARGUMENTS,
             given: 0,
             most: MOST,
             began: 0,
@@ -705,9 +717,25 @@ impl Heap {
         }
     }
 
-    /// Whether this declaration has made too many values, or done more than it may beside its steps.
+    /// Lets the declaration in hand make so many more limbs of large numbers, or without a number as many as there is room for.
+    pub fn allow_numbers(&mut self, more: Option<usize>) {
+        self.words = match more {
+            Some(more) if self.bigs.len() + more < WORDS => self.bigs.len() + more,
+            _ => WORDS,
+        };
+    }
+
+    /// Lets the declaration in hand keep so many more words of arguments, or without a number as many as a session may have.
+    pub fn allow_arguments(&mut self, more: Option<usize>) {
+        self.most_args = match more {
+            Some(more) if self.args.len() + more < ARGUMENTS => self.args.len() + more,
+            _ => ARGUMENTS,
+        };
+    }
+
+    /// Whether this declaration has made too many values or arguments, or done more than it may beside its steps.
     pub fn is_full(&self) -> bool {
-        self.vals.len() > self.most || self.left < 0
+        self.vals.len() > self.most || self.args.len() > self.most_args || self.left < 0
     }
 
     /// Whether the session holds so much that the next declaration needs another. For large numbers it has half of the room at least.
@@ -1119,7 +1147,7 @@ impl Heap {
         let count = (its >> SCOPES_SHIFT) & SCOPES;
         let own = its >> TOP_SHIFT;
         let number = if NAMING == 0 || NAMING == 2 && top < count { top } else { count };
-        if number >= SCOPES - 1 || count >= SCOPES - 1 {
+        if number >= OWN || count >= SCOPES - 1 {
             return Err(Stop::Later);
         }
         self.vals[ty as usize].bits = its + (1 << SCOPES_SHIFT);
@@ -1180,7 +1208,11 @@ impl Heap {
             }
             slot = (slot + 1) & mask;
         }
-        if self.bigs.len() + n > WORDS {
+        if self.bigs.len() + n > self.words {
+            // Of a try that has less room for them than there is, it ends the evaluations.
+            if self.words < WORDS {
+                self.left = -1;
+            }
             return Err(Stop::Later);
         }
         let a = self.bigs.len() as u32;
@@ -1847,6 +1879,20 @@ impl Heap {
             }
         }
         true
+    }
+
+    /// The closure of a term with these values in the places of those that it holds.
+    pub fn closure_of(&mut self, tag: u32, term: u32, sub: u32, held: &[u32]) -> Result<u32, Stop> {
+        let from = self.sp;
+        if from + held.len() > STACK {
+            return Err(Stop::Later);
+        }
+        let mut k = 0;
+        while k < held.len() {
+            self.args[from + k] = held[k];
+            k += 1;
+        }
+        Ok(self.make_run(tag, term, sub, from, held.len(), true))
     }
 
     /// The values that a closure holds.
