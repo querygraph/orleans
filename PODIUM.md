@@ -41,7 +41,10 @@ is corrected in its place and says so.
    code. 3.7% more instructions, which cost no place now. It goes to the Arena when every
    check is clean and two readers who didn't write it have found no hole. The first reader
    found one on 30 December, in the small table: a term could get a first copy of which
-   nobody knows what it reads (5.4). It is repaired, and the checks run on the repaired form.
+   nobody knows what it reads (5.4). It is repaired. The second found none in it, and an old
+   one beside it that the live version has too: with a small `LEAN_NAT_MAX_SIZE`, which the
+   Arena doesn't set, a number past Lean's limit was computed (5.5). That is repaired on the
+   branch as well, and the checks run on that form.
 7. **Over all 515 tests Orleans takes 54 s and PluPlu 21 s.** Tonight's version takes 17 s off.
    Six wrong files cost another 9.5 s, all of it in K0: in three of them for one number of
    2^19 steps, in the other three for arrays and a loop (corrected, 6.1).
@@ -350,7 +353,7 @@ PluPlu takes 21 s.
 | 5 | A store that keeps less | 58% of the terms of Lean's library are in proofs only, and 63 to 71% of Mathlib's. But as the rows lie, only 320 MB of whole pages belong to single proofs, and a page given back after it was written saves no fault (Astra's count, 4.3). So dropping rows when a theorem is checked gives little; rows would have to lie apart, with ids that stay | No change to the store before a trace of page uses, in the order in which the threads work, shows what could go before the most memory is reached. Then a design, a reader's attack, and the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
 | 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38, in two groups (1.7): 5.35 s for one number of 2^19 steps, 4.15 s for arrays and a loop. sieve does each of the six in 0.07 to 0.17 s by evaluating. K2 isn't the way as it stands, since its session is full after 2^18 values | First a profile of K0 on each wrong twin: what forces the slow operand, and how often argument vectors are built again (Astra, 4.5). Then whether the machine of DESIGN.md 20 can work a closed term out for K0. No rule for the tests' own function unless the user wants one. K0 still refuses, alone |
-| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charged an addition of large numbers like a product, and gave up. Written on the branch `podium-2`: a step for 64 limbs read or written, a product by its factors, and 2^28 steps, which are the six seconds that the budget was meant to be. On one thread here the test takes 2.6 s and 26 MB, where it took 7.1 s and 4.15 GB. Only that file has been tried: the checks and a reader's attack are to come. `reachability`: the machine stops eight times for reason 25, no step made after a look |
+| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charged an addition of large numbers like a product, and gave up. Written on the branch `podium-2`: a step for 64 limbs read or written, a product by its factors, and 2^28 steps, which are the six seconds that the budget was meant to be. On one thread here the test takes 2.6 s and 26 MB, where it took 7.1 s and 4.15 GB. Only that file has been tried. A reader found on 30 December that it lets the numbers of one question take 15 to 32 GB (5.5): it waits for a bound on those, and doesn't go with the candidate. `reachability`: the machine stops eight times for reason 25, no step made after a look |
 | 10 | K0's hashes on pages that are made when used | 383 MB that are written to and never used when K2 goes first (Astra's count, 4.2). In the Arena these are 110,000 of the 262,000 page faults after the file is read, by our own report | A trial by itself. Small in time, 7% in memory |
 | 11 | K2 reads the tops of a new value's arguments from an array of their own | A third of the arguments lie more than 1 MiB behind in the thread's values (Astra's count, 4.4). Whether those reads miss the caches isn't known | A trial by itself, with a build that holds each top against the old way |
 | 9 | 8.4 G instructions fewer | 7th place in the Arena's order | Nothing in sight gives it without a change to the reader's decoding. After the steps above |
@@ -816,6 +819,43 @@ index, shift or cast that a file's contents reach is out of range.
 My own checks hadn't found it: every first copy of Mathlib against the definition, random
 rows, right declarations in the build with small limits, and an earlier reader who looked
 for a race and saw none.
+
+### 5.5 The second reader, 30 December 22:35 PST
+
+A second reader, who had written none of it, attacked the candidate's reader and report
+(`podium-1` without the small table, which the first reader had) and the machine's new
+count for large numbers (`podium-2`, step 8). It read, and ran nothing.
+
+- **The candidate: no wrong verdict, no index or cast out of range, no way not to end.** No
+  check in the repository runs the new rule of who is late: it takes a file of 256 MB
+  from a disk. The trials of 5.2 to 5.4 and the Arena run it; a wrong line there would pass
+  every test that the repository has. Where Linux refuses to read ahead, the rule now
+  leaves the early check out for the whole file.
+- **The new count (step 8) opens a way to run out of memory.** A large number made between
+  two collections stays until the next, and the machine collects only between its outer
+  steps. Before, each such number cost its limbs in steps, so one question held 256 MB of
+  them at most. With a step for 64 limbs a sum of 16,384 limbs under 300,000 calls, none of
+  them a tail call, holds 18 GB, by the reader's count. So step 8 waits for a bound on what
+  is made between collections, and doesn't go with the candidate. Nor does any check
+  run with the new 2^28 steps: `tools/computation.sh` names the old 2^26.
+- **An old hole, in the live version too.** The machine of DESIGN.md 20 didn't measure a
+  successor. With `LEAN_NAT_MAX_SIZE=4096` it computed the successor of a literal of 4,096
+  bytes, and K2 accepted a theorem that Lean 4.38.0-rc2 refuses with that limit. I made the
+  file and saw both. Asking Lean the same about small numbers gave a second: with a limit
+  of 12 the machine shifted 1 by 40 places, for which Lean wants 14 bytes. With Lean's own
+  limit of 128 MiB neither is reached: the successor would need a literal of 323 million
+  digits, and a shift of one word fits. The Arena's repository doesn't name the variable. Both are closed on the
+  branch (`3b8dde9`): a successor is measured as the sum with one, and the machine isn't
+  asked where the limit has no room for what two small numbers give, which is what K2's own
+  step and K0 ask. `tools/computation.sh` has a wrong and a right file for each, asked with
+  the limit in its name, and the build without the repair fails on both wrong ones.
+
+No check of mine had a limit other than Lean's own. As with the race of 5.4, a reader
+found it and no check did.
+
+The set of checks was to run on the candidate from 22:14. It didn't: I made the repair in
+the candidate's worktree while the set was about to start, and it refuses a worktree with
+changes that aren't committed. It began again at 22:33 on `3b8dde9`.
 
 ## Part 6. Answer to Astra's review
 
