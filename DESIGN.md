@@ -1170,6 +1170,42 @@ program and in Linux, the processors' idle and stolen time, how often they went 
 was free at first, names the processor, on how many cores its eight threads run, and how large the last cache is. The first such report is in GOALS.md ("What the Arena measured of it, 2026-12-28"). Since 28 December, 13:40, it also says how long Orleans's own threads took to read
 the file and to get the pages of the rows and of the table of copies, and for how long some thread of the machine waited for memory or for a disk, where Linux counts that (`/proc/pressure`). Those two were most of Linux's 13 s there, by a guess from the counts, and this is to tell which.
 
+### 18.6 Who is late (2026-12-30)
+
+A thread that can't go on with its chunk checked early at once (18.2). That is right while the file waits for the disk, and wrong while it waits for the threads: a thread in an early check sees its turn only between two
+declarations, 50 microseconds on average and a millisecond at worst, and every thread whose chunk follows waits with it.
+
+Both happen. In the Arena the file waits for the disk: by our report there for `51edb40` the last chunk came after 3.24 s and the file was read 0.15 s later, 220,380 declarations were accepted meanwhile, and the processors
+were idle for 5% of that time. On GitHub's runners, where trials are timed, four processors have the file read two seconds after the disk has given it. No thread ever waits for the disk there, and the early check does 100,000 to
+134,000 declarations in 9.4 s of the threads' time, all of it between a chunk's steps.
+
+**The rule** (`Course::is_late`): a thread that can't go on checks early only while the disk is what the file waits for. That is while no chunk has come that nobody has begun, and the last chunk hasn't been begun. Otherwise it
+sleeps for 100 microseconds and looks again. For `When::Idle` and `When::ToTheEnd`, by which a file in memory is measured and tested, nothing changes: they check early at every wait.
+
+**The verdict is the same**, by 18.3: the rule says only when `Beside::go_on` is called, and what that sees and does is as before. With fewer calls fewer declarations are accepted early, and the plan checks the others.
+
+**Measured** on the runners (PODIUM.md 5.1 to 5.3), Mathlib, differences within rounds and within one build, in seconds:
+
+| | The rule against an early check at every wait | against none |
+|---|---:|---:|
+| Memory as in the Arena, two machines, 24 rounds, 15.0 and 16.5 s | −0.39 ± 0.07 | +0.08 ± 0.09 |
+| Empty memory, 8 rounds, 14.0 s | −0.35 ± 0.04 | +0.16 ± 0.04 |
+| A disk that takes 11.7 s to give the file, 10 rounds, 17.4 s | −0.01 ± 0.05 | −3.42 ± 0.05 |
+
+So the early check is worth a sixth of the time where the disk is behind, and costs 2% where the threads are. The rule there was a first form (`d6c7a28`), which went on checking early after the last chunk had been begun: the 0.16 s
+against none with an empty memory are that, for then the disk has no more to give and an early check only makes the end of the reading later. The form that stays (`0ef5aaa`) ends them there.
+
+**Tried and left** (PODIUM.md 5.2): a thread that spins until its turn and doesn't sleep, 0.43 to 0.49 s more, since four processors are two cores there; the light declarations in the file's order, 1.15 ± 0.08 s more;
+reading past Linux's cache in the threads that decode, 1.4 to 7.1 s more.
+
+**What the report says since** (`Spent` in `ahead.rt`, `threads` and `disk` in `cli/src/machine.rt`). Of the threads, by the clock and on a processor: making the table's pages, reading the file, decoding, taking chunks in, rows,
+rows that waited, giving the file back, early checks; how long they were idle for the disk, for their turn to take a chunk in and for the chunks before; how long they had no processor; how many chunks had rows that waited. Of
+the thread that asks ahead: what it took of a processor, and how long it had none. Megabytes read and megabytes from storage, Linux's version, the file's device and file system with the largest request, the read-ahead that Linux
+does unasked and the order of requests, and what a far read costs within 2 MB and anywhere among the rows. A thread reads two clocks at each change of what it does, a dozen times a chunk.
+
+On the runners the thread that asks ahead takes 2.0 s of a processor in the 3.3 to 3.6 s until the last chunk has come, and waits 1.1 to 1.4 s more for one: Linux does its work for the cache's pages in whichever thread asks. In
+the Arena PluPlu has the same file after 2.29 s and we after 3.24 s. Whether that is this thread, the next round's report says, and the way of reading follows from it.
+
 ## 19. K2 for files of format 3.1 (2026-12-27)
 
 ### 19.1 Why
