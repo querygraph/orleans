@@ -100,6 +100,11 @@ From our own report in the Arena (`51edb40`):
 - **The program's 37.1 s** make 165 G instructions: 4.4 G a second. Corn makes 8.2 with
   0.7 GB, AITP 5.6 with 0.7 GB. The three that keep 4 to 5 GB (PluPlu, BLean, Orleans) make
   3.5 to 4.5.
+- **The reader is probably the largest gap to PluPlu.** By instructions it is 29 G of 165.
+  By time it is more: the test machine gives it 13.0 s of processor, which would be 7.6 s
+  on the Arena's faster processors if memory were as kind there, and it isn't. PluPlu says
+  of itself that it parses for 5.6 to 6.2 s, all threads together. Checking costs the two
+  about the same. An estimate, until the report says what the threads do (step 2).
 - **The end, 0.23 s,** is 4% of the run and was never looked at.
 
 What nobody knows yet: how the 18.9 s before the file is read divide into decoding, placing,
