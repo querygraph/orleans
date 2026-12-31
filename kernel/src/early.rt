@@ -40,14 +40,16 @@ pub struct Early {
     /// `Run::nat_max`.
     nat_max: u64,
     slow: bool,
+    /// For a trial: K2 is asked nothing, and the threads wait as if it had nothing to do.
+    waits: bool,
     /// The first declaration that no thread has taken yet.
     next: AtomicUsize,
     accepted: Mutex<Vec<u32>>,
 }
 
 impl Early {
-    pub fn new(when: When, older: bool, nat_max: u64, slow: bool) -> Early {
-        Early { when, older, nat_max, slow, next: AtomicUsize::new(0), accepted: Mutex::new(Vec::new()) }
+    pub fn new(when: When, older: bool, nat_max: u64, slow: bool, waits: bool) -> Early {
+        Early { when, older, nat_max, slow, waits, next: AtomicUsize::new(0), accepted: Mutex::new(Vec::new()) }
     }
 
     /// The declarations that K2 has accepted, for `Run::early`.
@@ -76,7 +78,7 @@ impl Beside for Early {
 
     #[partial]
     fn go_on<G: Growing>(&self, hand: &mut Hand, growing: &G) -> bool {
-        if hand.is_out {
+        if hand.is_out || self.waits {
             return false;
         }
         if hand.from == hand.to {
