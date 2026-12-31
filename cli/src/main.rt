@@ -4,7 +4,7 @@
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 //! `orleans compare MARK FILE`: say of each declaration that is marked as a question what both kernels say of it.
 
-use orleans_export::{CHUNK, Failure, What, read_file_by};
+use orleans_export::{CHUNK, DOINGS, Doing, Failure, What, read_file_by};
 use orleans_kernel::pins::{Print, forged, knows, native_names, prints};
 use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, Stop, compare, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
@@ -39,6 +39,22 @@ fn reason(what: What) -> &'static str {
         What::Store(Fault::OpenStored) => "a declaration has a loose bound variable",
         What::Store(Fault::Redeclared) => "it declares a name again",
     }
+}
+
+/// What the reader's threads did until the file was read, all together and by the clock (`Doing`).
+fn spent(nanos: &[u64; DOINGS]) -> String {
+    let ms = |doing: Doing| nanos[doing as usize] / 1000000;
+    format!(
+        "{} ms to read the file, {} to decode it, {} to take chunks in, {} to place them; at early checks {} ms while the disk was behind and {} while others had their turn; with nothing to do {} ms and {}",
+        ms(Doing::Read),
+        ms(Doing::Decode),
+        ms(Doing::Take),
+        ms(Doing::Place),
+        ms(Doing::Beside),
+        ms(Doing::BesideInTurn),
+        ms(Doing::Wait),
+        ms(Doing::WaitInTurn)
+    )
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -438,6 +454,7 @@ fn main() {
                     info.page_nanos / 1000000,
                     start.elapsed().as_millis() as u64
                 );
+                eprintln!("orleans: the threads meanwhile: {}", spent(&info.spent));
                 eprintln!("orleans: on {}", processor());
                 eprintln!("orleans: until the file was read: {}", half_way.since(&began));
                 eprintln!("orleans: then: {}", done.since(&half_way));

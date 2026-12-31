@@ -1,6 +1,6 @@
 //! Resolving records into a store, and the loop that reads a file.
 
-use crate::ahead::{CHUNK, read_ahead};
+use crate::ahead::{CHUNK, DOINGS, read_ahead};
 use crate::record::{Batch, Record, Tag, What, decode};
 use orleans_term::{Beside, DeclKind, Fault, Nobody, Store};
 use std::fs::File;
@@ -44,6 +44,8 @@ pub struct Info {
     /// What the threads took together to read the file, and for the system to give the pages of the rows and of the table of copies.
     pub read_nanos: u64,
     pub page_nanos: u64,
+    /// The same by what the threads did: of each `ahead::Doing`.
+    pub spent: [u64; DOINGS],
 }
 
 impl Info {
@@ -371,7 +373,7 @@ fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
 
 impl Reading {
     fn new(threads: usize, target: u32) -> Reading {
-        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 };
+        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0, spent: [0; DOINGS] };
         let mut batches: Vec<Batch> = Vec::new();
         batches.push(Batch::new());
         while batches.len() < threads {

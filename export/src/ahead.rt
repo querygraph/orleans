@@ -754,6 +754,43 @@ enum Step {
     Sweep,
 }
 
+/// What a thread of the reader spends its time on, for `Info::spent`. A thread that can't go on with its chunk waits
+/// for the disk, where no chunk has come, or for its turn: the chunks before its own are taken and placed first. `Beside`
+/// is what it does meanwhile (`Course::run_beside`), and `Wait` is the time in which it does nothing.
+#[derive(Clone, Copy, Drop)]
+pub enum Doing {
+    Read,
+    Decode,
+    Take,
+    Place,
+    Beside,
+    BesideInTurn,
+    Wait,
+    WaitInTurn,
+}
+
+pub const DOINGS: usize = 8;
+
+/// The time of one thread by what it did, in nanoseconds by the clock.
+#[derive(Drop)]
+struct Log {
+    since: Instant,
+    spent: [u64; DOINGS],
+}
+
+impl Log {
+    fn new() -> Log {
+        Log { since: Instant::now(), spent: [0; DOINGS] }
+    }
+
+    /// What has passed since the last word of it was spent so. One look at the clock: a chunk has four or five.
+    fn was(&mut self, doing: Doing) {
+        let now = Instant::now();
+        self.spent[doing as usize] += now.duration_since(self.since).as_nanos() as u64;
+        self.since = now;
+    }
+}
+
 /// What a thread that decodes chunks has for them.
 #[derive(Drop)]
 struct Desk {
@@ -761,6 +798,20 @@ struct Desk {
     left: Vec<Left>,
     at: usize,
     step: Step,
+    log: Log,
+}
+
+impl Desk {
+    /// `Wait` or `Beside`, by what the thread can't go on for.
+    fn was_free(&mut self, idle: bool) {
+        let for_disk = self.step == Step::Decode;
+        self.log.was(match (idle, for_disk) {
+            (true, true) => Doing::Wait,
+            (true, false) => Doing::WaitInTurn,
+            (false, true) => Doing::Beside,
+            (false, false) => Doing::BesideInTurn,
+        });
+    }
 }
 
 impl Desk {
@@ -793,8 +844,9 @@ struct Course<'a> {
     /// When all this began, and how many nanoseconds later the last chunk had come.
     since: Instant,
     fetched: AtomicU64,
-    /// Nanoseconds of all threads together: to read the file, and till the system had given the pages of the rows and the table.
-    reading: AtomicU64,
+    /// Nanoseconds of all threads together: by what they did (`Doing`), and till the system had given the pages of the rows
+    /// and the table, most of which is part of decoding.
+    spent: Mutex<[u64; DOINGS]>,
     paging: AtomicU64,
     /// How many chunks the shelf has taken: the one with this number has its turn.
     taken: AtomicUsize,
@@ -810,6 +862,8 @@ struct Course<'a> {
     to_the_end: bool,
     /// Whether the file comes from a disk, and what has been read of it goes back.
     passing: bool,
+    /// For a trial (`ORLEANS_TURN=spin`): a thread that waits for its turn does nothing else.
+    in_turn: bool,
     /// For a trial (`ORLEANS_READ=past`): the threads read their chunks themselves and past the system's memory, nobody asks
     /// the disk ahead, and nothing has to go back. `passed` counts the bytes that came so.
     past: bool,
@@ -890,7 +944,7 @@ impl Course<'_> {
     }
 
     fn desk(&self) -> Desk {
-        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), at: 0, step: Step::Decode }
+        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), at: 0, step: Step::Decode, log: Log::new() }
     }
 
     /// Goes through chunks till none is left, or till a thread has failed: this is the thread
@@ -905,17 +959,29 @@ impl Course<'_> {
         loop {
             let at = self.next.fetch_add(1, Ordering::Relaxed);
             if at >= self.done.len() {
-                return;
+                break;
             }
             let mut fine = self.read_and_decode(at, &mut desk, &mut piece);
             while fine && desk.step != Step::Decode {
                 let step = desk.step;
-                fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk, &mut piece);
+                fine = self.wait(&|| self.is_ready(at, step));
+                desk.was_free(true);
+                fine = fine && self.go_on(&mut desk, &mut piece);
             }
             if !fine {
                 self.failed.store(true, Ordering::Relaxed);
-                return;
+                break;
             }
+        }
+        self.tell(&desk.log);
+    }
+
+    /// Adds a thread's times to those of all.
+    #[partial]
+    fn tell(&self, log: &Log) {
+        let mut spent = self.spent.lock();
+        for k in 0..DOINGS {
+            spent[k] += log.spent[k];
         }
     }
 
@@ -940,10 +1006,20 @@ impl Course<'_> {
                 if !self.to_the_end || !beside.go_on(&mut hand, &meanwhile) && all {
                     break;
                 }
-            } else if !beside.go_on(&mut hand, &meanwhile) {
+                desk.was_free(false);
+            } else if self.in_turn && desk.step != Step::Decode {
+                // For a trial (`ORLEANS_TURN=spin`): its turn comes sooner than `beside` gives the thread back.
+                let (at, step) = (desk.at, desk.step);
+                self.wait(&|| self.is_ready(at, step));
+                desk.was_free(true);
+            } else if beside.go_on(&mut hand, &meanwhile) {
+                desk.was_free(false);
+            } else {
                 thread::sleep(WAIT);
+                desk.was_free(true);
             }
         }
+        self.tell(&desk.log);
         beside.end(hand);
     }
 
@@ -1028,6 +1104,7 @@ impl Course<'_> {
                 }
                 self.taken.store(at + 1, Ordering::Release);
                 desk.step = Step::Place;
+                desk.log.was(Doing::Take);
                 return true;
             }
             Step::Place => {
@@ -1037,6 +1114,7 @@ impl Course<'_> {
                 }
                 if desk.left.len() > 0 {
                     desk.step = Step::Sweep;
+                    desk.log.was(Doing::Place);
                     return true;
                 }
             }
@@ -1052,6 +1130,7 @@ impl Course<'_> {
         if self.passing {
             self.give_back(at);
         }
+        desk.log.was(Doing::Place);
         true
     }
 
@@ -1089,14 +1168,14 @@ impl Course<'_> {
     #[unconfined]
     fn read_and_decode(&self, at: usize, desk: &mut Desk, piece: &mut Piece) -> bool {
         let (from, to) = self.bounds(at);
-        let since = Instant::now();
         let is_there = piece.read(self.file, self.size, from, to);
-        self.reading.fetch_add(nanos(since), Ordering::Relaxed);
+        desk.log.was(Doing::Read);
         self.passed.fetch_add(piece.passed, Ordering::Relaxed);
         piece.passed = 0;
         if !is_there || !desk.decode(at, piece.lines(), self.rows, self.room) {
             return false;
         }
+        desk.log.was(Doing::Decode);
         self.paging.fetch_add(desk.chunk.paging, Ordering::Relaxed);
         true
     }
@@ -1236,7 +1315,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let since = Instant::now();
     let mut shelf = Shelf {
         store,
-        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 },
+        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0, spent: [0; DOINGS] },
         nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
@@ -1275,7 +1354,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         shelf: Mutex::new(shelf),
         since,
         fetched: AtomicU64::new(0),
-        reading: AtomicU64::new(0),
+        spent: Mutex::new([0; DOINGS]),
         paging: AtomicU64::new(0),
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
@@ -1283,6 +1362,10 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         // Whoever measures with a file in memory wants it to stay there.
         passing: probed > SOON && !past,
         past,
+        in_turn: match env::var("ORLEANS_TURN") {
+            Ok(text) => text == "spin",
+            Err(_) => false,
+        },
         passed: AtomicU64::new(0),
     };
     thread::scope(|scope| {
@@ -1303,7 +1386,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
             handle.join();
         }
     });
-    let Course { shelf, failed, fetched, reading, paging, passed, .. } = course;
+    let Course { shelf, failed, fetched, spent, paging, passed, .. } = course;
     if past {
         eprintln!("orleans: {} of {} MB read past the system's memory", passed.into_inner() >> 20, size >> 20);
     }
@@ -1311,7 +1394,8 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     info.decode_nanos = nanos(since);
     info.probe_nanos = probed;
     info.fetch_nanos = fetched.into_inner();
-    info.read_nanos = reading.into_inner();
+    info.spent = spent.into_inner();
+    info.read_nanos = info.spent[Doing::Read as usize];
     info.page_nanos = paging.into_inner();
     if failed.load(Ordering::Relaxed) {
         return None;
