@@ -39,7 +39,12 @@ is corrected in its place and says so.
    time on. On four processors with the Arena's memory it takes 0.84 ± 0.08 s less of 16 to
    18, 5%, and 1.19 GB less of 4.98 (5.3). Where the disk is slow it takes as long as the live
    code. 3.7% more instructions, which cost no place now. It goes to the Arena when every
-   check is clean and two readers who didn't write it have found no hole.
+   check is clean and two readers who didn't write it have found no hole. The first reader
+   found one on 30 December, in the small table: a term could get a first copy of which
+   nobody knows what it reads (5.4). It is repaired. The second found none in it, and an old
+   one beside it that the live version has too: with a small `LEAN_NAT_MAX_SIZE`, which the
+   Arena doesn't set, a number past Lean's limit was computed (5.5). That is repaired on the
+   branch as well, and the checks run on that form.
 7. **Over all 515 tests Orleans takes 54 s and PluPlu 21 s.** Tonight's version takes 17 s off.
    Six wrong files cost another 9.5 s, all of it in K0: in three of them for one number of
    2^19 steps, in the other three for arrays and a loop (corrected, 6.1).
@@ -343,12 +348,12 @@ PluPlu takes 21 s.
 |---|---|---|---|
 | 1 | The reader's small table of first copies (DESIGN.md 22 on the branch) | 2 GB of tables become 134 MB. Measured on 29 December: 0.44 ± 0.07 and 0.65 ± 0.10 s less of 15.3 s where memory is as in the Arena; 0.05 ± 0.12 and 0.25 ± 0.07 s more of 14 s where it is empty. 160.5 G on one thread where there were 154.8 | Merged with `main` as branch `table-3`, builds, profile made again. Measured again (5.1): 0.30 ± 0.05 s less, 1.18 GB less. In the candidate (5.3). Left: all checks, and the reader on claims 28 to 31, who is at work |
 | 2 | The report says more: seconds of each thread by what it did (decoding, placing, early checks, the plan, waiting), bytes read against bytes from storage, Linux's version, what a far read costs | 1.8. Every later step is chosen by it | Written on the branch `podium-1`: the threads' time by eleven kinds, by the clock and on a processor, how long they had no processor, how many rows waited for the chunks before; of the thread that asks ahead, its time on a processor and without one; Linux's version; megabytes read and from storage; a far read within 2 MB and anywhere. Goes with step 1, since a report alone isn't an improvement |
-| 3 | The early check, measured alone | 1.3. If it gains nothing in the Arena's conditions, it goes, and K2's tables aren't made while the file is read | Measured twice (5.1, 5.2): on four processors it loses 0.28 to 0.58 s, all of it in threads that wait for their turn, and none for the disk, which is ahead there. In the Arena the disk is behind (our report there), so it stays for that, and gives way while a chunk has come that nobody has begun. Written on the branch `podium-1` and measured (5.3): 0.39 ± 0.07 s less than an early check at every wait where the threads are late, the same where the disk is (−0.01 ± 0.05 s), and there the early check is worth 3.4 s of 20.8. Since `0ef5aaa` it also ends when the last chunk has been begun; a fourth trial measures that |
+| 3 | The early check, measured alone | 1.3. If it gains nothing in the Arena's conditions, it goes, and K2's tables aren't made while the file is read | Measured twice (5.1, 5.2): on four processors it loses 0.28 to 0.58 s, all of it in threads that wait for their turn, and none for the disk, which is ahead there. In the Arena the disk is behind (our report there), so it stays for that, and gives way while a chunk has come that nobody has begun. Written on the branch `podium-1` and measured (5.3): 0.39 ± 0.07 s less than an early check at every wait where the threads are late, the same where the disk is (−0.01 ± 0.05 s), and there the early check is worth 3.4 s of 20.8. Since `0ef5aaa` it also ends when the last chunk has been begun, which the fourth trial found to change nothing that can be measured (5.4). On a disk half as fast as the threads the rule is 0.36 ± 0.07 s ahead of an early check at every wait |
 | 4 | Have the file as soon as the disk can give it, without filling Linux's cache | In the live round PluPlu has the file after 2.29 s and we after 3.24 s, from the same disk. It reads past the cache on 16 threads; ours come through the cache, asked for by one thread, which does all of Linux's work for those pages itself. Linux takes 5.9 s of processor while the file is read. How much of it is the cache's isn't known: the 1.0 s for reads and 2.2 s for pages in the report are by the clock and summed over threads, so they can't be taken from it, as Astra points out (4.1). The report gets each thread's processor time by activity first (step 2) | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. GitHub's runners have Linux 7.0, so the trial can measure it, against a control that reads the same way without the flag (6.1). `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
 | 5 | A store that keeps less | 58% of the terms of Lean's library are in proofs only, and 63 to 71% of Mathlib's. But as the rows lie, only 320 MB of whole pages belong to single proofs, and a page given back after it was written saves no fault (Astra's count, 4.3). So dropping rows when a theorem is checked gives little; rows would have to lie apart, with ids that stay | No change to the store before a trace of page uses, in the order in which the threads work, shows what could go before the most memory is reached. Then a design, a reader's attack, and the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
 | 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38, in two groups (1.7): 5.35 s for one number of 2^19 steps, 4.15 s for arrays and a loop. sieve does each of the six in 0.07 to 0.17 s by evaluating. K2 isn't the way as it stands, since its session is full after 2^18 values | First a profile of K0 on each wrong twin: what forces the slow operand, and how often argument vectors are built again (Astra, 4.5). Then whether the machine of DESIGN.md 20 can work a closed term out for K0. No rule for the tests' own function unless the user wants one. K0 still refuses, alone |
-| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charged an addition of large numbers like a product, and gave up. Written on the branch `podium-2`: a step for 64 limbs read or written, a product by its factors, and 2^28 steps, which are the six seconds that the budget was meant to be. On one thread here the test takes 2.6 s and 26 MB, where it took 7.1 s and 4.15 GB. Only that file has been tried: the checks and a reader's attack are to come. `reachability`: the machine stops eight times for reason 25, no step made after a look |
+| 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Astra found both causes (4.5, checked in 6.2). GF(3): the machine of DESIGN.md 20 charged an addition of large numbers like a product, and gave up. Written on the branch `podium-2`: a step for 64 limbs read or written, a product by its factors, and 2^28 steps, which are the six seconds that the budget was meant to be. On one thread here the test takes 2.6 s and 26 MB, where it took 7.1 s and 4.15 GB. Only that file has been tried. A reader found on 30 December that it lets the numbers of one question take 15 to 32 GB (5.5): it waits for a bound on those, and doesn't go with the candidate. `reachability`: the machine stops eight times for reason 25, no step made after a look |
 | 10 | K0's hashes on pages that are made when used | 383 MB that are written to and never used when K2 goes first (Astra's count, 4.2). In the Arena these are 110,000 of the 262,000 page faults after the file is read, by our own report | A trial by itself. Small in time, 7% in memory |
 | 11 | K2 reads the tops of a new value's arguments from an array of their own | A third of the arguments lie more than 1 MiB behind in the thread's values (Astra's count, 4.4). Whether those reads miss the caches isn't known | A trial by itself, with a build that holds each top against the old way |
 | 9 | 8.4 G instructions fewer | 7th place in the Arena's order | Nothing in sight gives it without a change to the reader's decoding. After the steps above |
@@ -357,7 +362,7 @@ PluPlu takes 21 s.
 
 1. **Tonight:** the trial of steps 1 and 3 on GitHub's runners (done, 5.1), a second one for
    the early check (done, 5.2), a third with the candidate (done, 5.3), a fourth with its
-   last form and a disk between the two cases (waiting for a runner), and the Arena's
+   last form and a disk between the two cases (done, 5.4), and the Arena's
    figures for tonight's version (pull request 678, merge at 00:17 PST). All go into this file.
 2. **31 December:** the candidate is the small table, the early check that gives way when
    the threads are late, and the report of step 2 (branch `podium-1`). Its profile made
@@ -760,6 +765,224 @@ four fifths of the time. All 260 runs accepted the file.
   chunks in 0.6 s; idle for their turn to take a chunk in 2.7 s and for the chunks before
   1.7 s. Together they had no processor for 4.65 s: five threads and the unpacking of the
   trial's disk share four processors.
+
+### 5.4 The candidate's last form, and a reader's finding, 30 December 22:20 PST
+
+The build is `0ef5aaa`: as in 5.3, and the early check also ends when the last chunk has
+been begun. Three jobs with memory as in the Arena, 12 rounds each, on an EPYC 7763, a Xeon
+6973P-C and a Xeon 6975P-C; one with empty memory, 8 rounds; the slow disk of 5.3, 10 rounds;
+and a new one between the two, 10 rounds, whose file takes 4.4 s to come, so that four threads
+wait for it 7% of their time. All 372 runs accepted the file.
+
+| Mathlib, seconds | Memory as in the Arena, 36 rounds | By machine | Empty memory | The disk between | The slow disk |
+|---|---:|---|---:|---:|---:|
+| The live code takes | | 17.7, 17.5 and 14.5 | 15.0 | 13.8 | 15.3 |
+| The candidate against it | −0.88 ± 0.05 | −0.88, −0.98, −0.79 | −0.56 ± 0.03 | −0.44 ± 0.07 | −0.09 ± 0.06 |
+| Its rule against an early check at every wait, in one build | | | | −0.36 ± 0.07 | |
+| Its rule against no early check, in one build | | | −0.05 ± 0.03 | +0.02 ± 0.08 | |
+| Its rule against the first form of 5.3, in one build | +0.05 ± 0.04 | +0.03, +0.13, −0.00 | −0.02 ± 0.03 | | −0.08 ± 0.07 |
+| With the machine's new count for large numbers (step 8) | −0.07 ± 0.06 | −0.16, −0.09, +0.04 | | | |
+| Each thread asks Linux for a chunk ahead, not one thread for all | +0.14 ± 0.05 | +0.13, +0.16, +0.13 | +0.24 ± 0.04 | +0.07 ± 0.08 | +0.08 ± 0.11 |
+| The threads that decode at nice 10, the one that asks at 0 | | | +0.02 ± 0.02 | | +0.05 ± 0.06 |
+
+- **The candidate holds on seven machines in two trials:** 0.84 ± 0.08 and 0.88 ± 0.05 s
+  less with the Arena's memory, 5%. With a disk that is a little behind the threads it is
+  3% ahead, and with one far behind it is level.
+- **Ending the early check with the last chunk changes nothing that these rounds can see.**
+  The 0.16 s of 5.3 against no early check weren't that: here the first form and the last
+  are level, and the last is level with none. It stays, since after the last chunk the disk
+  has nothing more to give.
+- **Mathlib is no slower with the machine's new count** (step 8), which is all this says of it.
+- **Asking ahead from every thread is worse,** and the last chunk comes 0.8 to 1.7 s later:
+  a thread asks only when it begins a chunk, so the disk is asked at the threads' pace. A
+  higher priority for the thread that asks gains nothing. Both are dropped. What the Arena's
+  disk waits for is still to be read from the candidate's report there.
+
+**A reader's finding.** The reader who attacked claims 28 to 31 of DESIGN.md 22 found a race
+in the small table, which is part of this candidate. `Rows::known` read a row's head twice:
+once for whether anybody knows what the row reads, once for its kind. Of an empty row
+everything is known. So a row that another thread filled in between the two looks was taken
+for known, and a term could get it as its first copy, which the first rule of soundness in
+`AGENTS.md` forbids: K2 opens what it kept for a term by that row. It takes two threads at
+one row and a file with more sets of variables than numbers for them: a made-up file with a
+quarter of its rows past the mask, or any file in the build with small limits. Mathlib has
+one such row in thirty. Whether K2 can be led to a wrong answer by it wasn't traced.
+
+The reader wrote two tests, and both fail on that form: with one thread filling such rows
+in while another looks for first copies, 236 of 17,604 looks and 508 of 32,852 gave such a
+row; and a file of 2.7 MB, read on four threads, gave two by its fifth reading. `known`
+reads the row once now (`e4860a4`), both tests pass, and they stay in the unit tests.
+DESIGN.md 22.3 has what was broken as claim 32. `main` and the Arena's version never had
+this code. The reader's other verdicts: claims 28, 29 and 31 hold as far as attacked, and no
+index, shift or cast that a file's contents reach is out of range.
+
+My own checks hadn't found it: every first copy of Mathlib against the definition, random
+rows, right declarations in the build with small limits, and an earlier reader who looked
+for a race and saw none.
+
+### 5.5 The second reader, 30 December 22:35 PST
+
+A second reader, who had written none of it, attacked the candidate's reader and report
+(`podium-1` without the small table, which the first reader had) and the machine's new
+count for large numbers (`podium-2`, step 8). It read, and ran nothing.
+
+- **The candidate: no wrong verdict, no index or cast out of range, no way not to end.** No
+  check in the repository runs the new rule of who is late: it takes a file of 256 MB
+  from a disk. The trials of 5.2 to 5.4 and the Arena run it; a wrong line there would pass
+  every test that the repository has. Where Linux refuses to read ahead, the rule now
+  leaves the early check out for the whole file.
+- **The new count (step 8) opens a way to run out of memory.** A large number made between
+  two collections stays until the next, and the machine collects only between its outer
+  steps. Before, each such number cost its limbs in steps, so one question held 256 MB of
+  them at most. With a step for 64 limbs a sum of 16,384 limbs under 300,000 calls, none of
+  them a tail call, holds 18 GB, by the reader's count. So step 8 waits for a bound on what
+  is made between collections, and doesn't go with the candidate. Nor does any check
+  run with the new 2^28 steps: `tools/computation.sh` names the old 2^26.
+- **An old hole, in the live version too.** The machine of DESIGN.md 20 didn't measure a
+  successor. With `LEAN_NAT_MAX_SIZE=4096` it computed the successor of a literal of 4,096
+  bytes, and K2 accepted a theorem that Lean 4.38.0-rc2 refuses with that limit. I made the
+  file and saw both. Asking Lean the same about small numbers gave a second: with a limit
+  of 12 the machine shifted 1 by 40 places, for which Lean wants 14 bytes. With Lean's own
+  limit of 128 MiB neither is reached: the successor would need a literal of 323 million
+  digits, and a shift of one word fits. The Arena's repository doesn't name the variable. Both are closed on the
+  branch (`3b8dde9`): a successor is measured as the sum with one, and the machine isn't
+  asked where the limit has no room for what two small numbers give, which is what K2's own
+  step and K0 ask. `tools/computation.sh` has a wrong and a right file for each, asked with
+  the limit in its name, and the build without the repair fails on both wrong ones.
+
+No check of mine had a limit other than Lean's own. As with the race of 5.4, a reader
+found it and no check did.
+
+The set of checks was to run on the candidate from 22:14. It didn't: I made the repair in
+the candidate's worktree while the set was about to start, and it refuses a worktree with
+changes that aren't committed. The package tests began at 22:33 on `3b8dde9`. The full set began at 22:39 on `8e16597`.
+
+### 5.6 The final commit, 30 December 23:00 PST
+
+The build is `8e16597`: the candidate with both repairs (5.4, 5.5) and its profile made
+again. Three jobs with memory as in the Arena, 16 rounds each, on an EPYC 9V74, an EPYC
+9V45 and a Xeon 6973P-C; one with empty memory, 10 rounds; the disk between and the slow
+disk of 5.4, 10 rounds each. All 224 runs accepted the file.
+
+| Mathlib, seconds | Memory as in the Arena, 48 rounds | By machine | Empty memory | The disk between | The slow disk |
+|---|---:|---|---:|---:|---:|
+| The live code takes | | 17.4, 13.0 and 16.6 | 15.4 | 12.3 | 21.5 |
+| The final commit against it | −1.04 ± 0.05 | −1.05, −1.10, −0.97 | −0.53 ± 0.05 | −0.44 ± 0.04 | +0.01 ± 0.11 |
+| The final commit against the form of 5.4 | +0.06 ± 0.04 | +0.06, +0.05, +0.06 | −0.10 ± 0.05 | +0.02 ± 0.03 | |
+| Most memory, GB, against the live code's 4.98 | −1.20 | | −1.26 | −1.28 | −1.60 |
+
+The repairs and the new profile cost nothing that these rounds can see: the final commit
+is level with the form of 5.4, within what two builds of the same code differ by. Against
+the live code it is 6% ahead with the Arena's memory, on ten machines in three trials now,
+and level where the disk is far behind.
+
+### 5.7 What the repairs cover, 30 December 23:57 PST
+
+Two more readers examined the repairs in 5.4 and 5.5. Both found that the single
+read in `Rows::known` closes the race. The machine measures a large successor
+when it computes it and gives up before starting with a limit below 16 bytes.
+The distinction is **when it computes it**. The first of these readers found two
+ways for `Cases::step` to skip a computation that Lean may require.
+
+- A recursor can take apart `Nat.succ n` and return a constant without computing
+  the successor. With a 4,096-byte limit, a literal that fills those bytes can
+  fit while its successor needs another limb.
+- Rule K can compare `2 ^ n` and `2 ^ (id n)` while `n` is still a register.
+  Lean can meet the same powers with `n = 2^40`, too large for its 32-bit
+  exponent even at the default limit.
+
+Both examples concern true statements that Lean may refuse for the size of a
+number. Both paths are present in `c928f07` and `8e16597`. These findings come
+from reading the code. Neither example has been run. Claim 23 of DESIGN.md
+20.7 assumes too much about which operations the machine must perform.
+
+All 115 package tests passed on `3b8dde9`, and the proofs for `orleans_nat`
+checked. The two-thread Mathlib comparison on `8e16597` reported a timeout after 415 s.
+Run alone on one thread, it finished in 1,368 s. K2 accepted 812,255 of 812,805
+declarations and K0 accepted every one of those. This compares the two kernels
+on Mathlib. It leaves both examples above open.
+
+### 5.8 Long records and the kernel comparisons, 31 December
+
+All 26 steps returned zero on `8e16597`, seed 131. The logs show why that
+alone cannot decide a submission.
+
+- In step 9 Orleans accepted mutant `131100003303` of `good_m41_trap_s1`.
+  Lean refused while replaying `s1good` because it reached its recursion
+  limit. The literal inside `slow` changed from 19 to 2^64 + 19. The theorem
+  says that the sum of `[slow, 1]` equals `slow + (1 + 0)`, which holds for
+  any value of `slow`. The live version also accepts the changed file.
+  Some other comparisons timed out, so agreement is incomplete.
+- Other mutants went the other way on primitive names. Step 13 reported
+  four reader differences, three changes from rejection to decline and one
+  changed digest. Step 17 recorded three differences between acceptance
+  and decline when checking early.
+- The long-record test changed an early name, a last name or a zero literal.
+  Four one-byte controls already changed the outcome across the two input
+  files. The test skipped the longer versions of those changes. In particular,
+  replacing a zero with a seven need not preserve the statement. These
+  controls cannot establish a bug that depends on record length.
+
+| Long-record test | Usual build, mismatches / runs | All early, mismatches / runs |
+|---|---:|---:|
+| 60 seconds per run | 36 / 243 | 45 / 243 |
+| 300 seconds, one thread count | 4 / 16 | 5 / 16 |
+
+The extra mismatches with all declarations offered early were timeouts on
+the million-digit number in the negative example. The usual build rejected
+it as expected. Each of the four test invocations exited 1. The wrapper
+printed the status and returned success after counting the files left over.
+
+I repeated the one-byte changes on the two ByteArray files with Lean
+4.38.0-rc2, the live build, the candidate and the candidate with all checks
+offered early. The three Orleans runs agreed in every case. On the positive
+file the effects were as follows.
+
+| Change | Lean | Orleans |
+|---|---|---|
+| `u_1` to `x`, line 3 | Refused `LE.rec` | Declined a duplicate name at line 705 |
+| `_proof_1` to `x`, line 8,509 | Accepted | Refused the changed prelude for `UInt8.ofNat` |
+| 0 to 7, line 807 | Type mismatch in `Nat.pow.match_1` | Refused the changed prelude for `Nat.sub` |
+
+The duplicate name also caused a decline on the negative file. As a separate
+check I ran `long_record` on `101_aNatLit` and `002_badDef` with two threads
+and lengths 1, 5,000 and 50,000. Each of the three Orleans configurations
+gave the expected answer in all 72 runs.
+
+The full run on that second pair on 31 December gave 279 of 279 expected
+answers in the usual build. With early checking forced, 270 finished as
+expected and the nine runs with a million-digit literal timed out at 60 s.
+Both modes passed all 16 trials with a 300 s limit, including the literal.
+
+I repeated the original million-digit change to `155_byteArrayGetOutOfBoundsWrong`
+with two threads. It changed a zero used by `Nat.sub` into a million sevens.
+The usual build rejected it immediately at the prelude check. With early
+checking forced it timed out at 320 s. A separate run with a longer limit
+rejected it for the same reason after about 804 s by the wall clock.
+Neither reached the declaration that made the unmodified file wrong.
+The forced run missed the 300 s test limit. We used the second pair to
+test record length because changing the first pair can change the verdict
+even at one byte. The delay on the damaged input remains a performance issue.
+
+The Arena checks reported 505 tests, zero wrong and the two known declines.
+The remaining 28 converted files brought the total to 3,189 of 3,189.
+The computation tests passed. The right-copy checks reported no wrong
+rejection by K2 in the usual, all-early and small-limit builds.
+
+### 5.9 The changed digest in step 13
+
+The last record of `bad-0-3549.ndjson` says that the inductive type `SBool`
+has 1,234,567,890 indices. Since `689f759`, `Store::counts` applies
+`expr::counted` to this field and stores at most 2^29. The digest includes
+the stored list of counts. The older reference reader kept the larger
+number. All three readers agreed at 2^29 − 1 and 2^29. At 2^29 + 1 only
+the old reference digest changed. The live build and candidate agreed at
+all 13 counts tested.
+
+Changing only that count to zero made all three builds and Lean 4.38.0-rc2
+accept the file. All four refused the damaged version. The changed digest
+therefore reflects a storage change that predates the candidate. The
+digest alone cannot tell whether the kernel accepts a declaration.
 
 ## Part 6. Answer to Astra's review
 
