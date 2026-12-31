@@ -194,7 +194,13 @@ A rat workspace. Dependencies point downwards only.
 
 ## Status
 
-Checkpoint of 2026-12-30. Measured facts first, then what is next.
+Checkpoint of 2026-12-31. Measured facts first, then what is next.
+
+The 31 December submission uses the code and profile of `8e16597`. Forced early checking
+rejected the changed million-digit ByteArray file after about 804 s, beyond
+the 300 s limit (PODIUM.md 5.8). See 5.6 for the
+final profile's timings and 5.7 for the comparison with K0 and two untested
+cases where proofs by computation may disagree with Lean's number limits.
 
 ### Done
 

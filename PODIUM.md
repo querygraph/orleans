@@ -855,7 +855,7 @@ found it and no check did.
 
 The set of checks was to run on the candidate from 22:14. It didn't: I made the repair in
 the candidate's worktree while the set was about to start, and it refuses a worktree with
-changes that aren't committed. It began again at 22:33 on `3b8dde9`.
+changes that aren't committed. The package tests began at 22:33 on `3b8dde9`. The full set began at 22:39 on `8e16597`.
 
 ### 5.6 The final commit, 30 December 23:00 PST
 
@@ -875,6 +875,114 @@ The repairs and the new profile cost nothing that these rounds can see: the fina
 is level with the form of 5.4, within what two builds of the same code differ by. Against
 the live code it is 6% ahead with the Arena's memory, on ten machines in three trials now,
 and level where the disk is far behind.
+
+### 5.7 What the repairs cover, 30 December 23:57 PST
+
+Two more readers examined the repairs in 5.4 and 5.5. Both found that the single
+read in `Rows::known` closes the race. The machine measures a large successor
+when it computes it and gives up before starting with a limit below 16 bytes.
+The distinction is **when it computes it**. The first of these readers found two
+ways for `Cases::step` to skip a computation that Lean may require.
+
+- A recursor can take apart `Nat.succ n` and return a constant without computing
+  the successor. With a 4,096-byte limit, a literal that fills those bytes can
+  fit while its successor needs another limb.
+- Rule K can compare `2 ^ n` and `2 ^ (id n)` while `n` is still a register.
+  Lean can meet the same powers with `n = 2^40`, too large for its 32-bit
+  exponent even at the default limit.
+
+Both examples concern true statements that Lean may refuse for the size of a
+number. Both paths are present in `c928f07` and `8e16597`. These findings come
+from reading the code. Neither example has been run. Claim 23 of DESIGN.md
+20.7 assumes too much about which operations the machine must perform.
+
+All 115 package tests passed on `3b8dde9`, and the proofs for `orleans_nat`
+checked. The two-thread Mathlib comparison on `8e16597` reported a timeout after 415 s.
+Run alone on one thread, it finished in 1,368 s. K2 accepted 812,255 of 812,805
+declarations and K0 accepted every one of those. This compares the two kernels
+on Mathlib. It leaves both examples above open.
+
+### 5.8 Long records and the kernel comparisons, 31 December
+
+All 26 steps returned zero on `8e16597`, seed 131. The logs show why that
+alone cannot decide a submission.
+
+- In step 9 Orleans accepted mutant `131100003303` of `good_m41_trap_s1`.
+  Lean refused while replaying `s1good` because it reached its recursion
+  limit. The literal inside `slow` changed from 19 to 2^64 + 19. The theorem
+  says that the sum of `[slow, 1]` equals `slow + (1 + 0)`, which holds for
+  any value of `slow`. The live version also accepts the changed file.
+  Some other comparisons timed out, so agreement is incomplete.
+- Other mutants went the other way on primitive names. Step 13 reported
+  four reader differences, three changes from rejection to decline and one
+  changed digest. Step 17 recorded three differences between acceptance
+  and decline when checking early.
+- The long-record test changed an early name, a last name or a zero literal.
+  Four one-byte controls already changed the outcome across the two input
+  files. The test skipped the longer versions of those changes. In particular,
+  replacing a zero with a seven need not preserve the statement. These
+  controls cannot establish a bug that depends on record length.
+
+| Long-record test | Usual build, mismatches / runs | All early, mismatches / runs |
+|---|---:|---:|
+| 60 seconds per run | 36 / 243 | 45 / 243 |
+| 300 seconds, one thread count | 4 / 16 | 5 / 16 |
+
+The extra mismatches with all declarations offered early were timeouts on
+the million-digit number in the negative example. The usual build rejected
+it as expected. Each of the four test invocations exited 1. The wrapper
+printed the status and returned success after counting the files left over.
+
+I repeated the one-byte changes on the two ByteArray files with Lean
+4.38.0-rc2, the live build, the candidate and the candidate with all checks
+offered early. The three Orleans runs agreed in every case. On the positive
+file the effects were as follows.
+
+| Change | Lean | Orleans |
+|---|---|---|
+| `u_1` to `x`, line 3 | Refused `LE.rec` | Declined a duplicate name at line 705 |
+| `_proof_1` to `x`, line 8,509 | Accepted | Refused the changed prelude for `UInt8.ofNat` |
+| 0 to 7, line 807 | Type mismatch in `Nat.pow.match_1` | Refused the changed prelude for `Nat.sub` |
+
+The duplicate name also caused a decline on the negative file. As a separate
+check I ran `long_record` on `101_aNatLit` and `002_badDef` with two threads
+and lengths 1, 5,000 and 50,000. Each of the three Orleans configurations
+gave the expected answer in all 72 runs.
+
+The full run on that second pair on 31 December gave 279 of 279 expected
+answers in the usual build. With early checking forced, 270 finished as
+expected and the nine runs with a million-digit literal timed out at 60 s.
+Both modes passed all 16 trials with a 300 s limit, including the literal.
+
+I repeated the original million-digit change to `155_byteArrayGetOutOfBoundsWrong`
+with two threads. It changed a zero used by `Nat.sub` into a million sevens.
+The usual build rejected it immediately at the prelude check. With early
+checking forced it timed out at 320 s. A separate run with a longer limit
+rejected it for the same reason after about 804 s by the wall clock.
+Neither reached the declaration that made the unmodified file wrong.
+The forced run missed the 300 s test limit. We used the second pair to
+test record length because changing the first pair can change the verdict
+even at one byte. The delay on the damaged input remains a performance issue.
+
+The Arena checks reported 505 tests, zero wrong and the two known declines.
+The remaining 28 converted files brought the total to 3,189 of 3,189.
+The computation tests passed. The right-copy checks reported no wrong
+rejection by K2 in the usual, all-early and small-limit builds.
+
+### 5.9 The changed digest in step 13
+
+The last record of `bad-0-3549.ndjson` says that the inductive type `SBool`
+has 1,234,567,890 indices. Since `689f759`, `Store::counts` applies
+`expr::counted` to this field and stores at most 2^29. The digest includes
+the stored list of counts. The older reference reader kept the larger
+number. All three readers agreed at 2^29 − 1 and 2^29. At 2^29 + 1 only
+the old reference digest changed. The live build and candidate agreed at
+all 13 counts tested.
+
+Changing only that count to zero made all three builds and Lean 4.38.0-rc2
+accept the file. All four refused the damaged version. The changed digest
+therefore reflects a storage change that predates the candidate. The
+digest alone cannot tell whether the kernel accepts a declaration.
 
 ## Part 6. Answer to Astra's review
 
