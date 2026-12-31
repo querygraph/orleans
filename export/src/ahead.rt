@@ -658,6 +658,9 @@ struct Course<'a> {
     to_the_end: bool,
     /// Whether `Beside` has its turn only while the disk is what the threads wait for.
     for_the_disk: bool,
+    never: bool,
+    /// Trial: early checks go on after the last chunk has been begun.
+    at_end: bool,
     /// Whether the file comes from a disk, and what has been read of it goes back.
     passing: bool,
 }
@@ -813,7 +816,7 @@ impl Course<'_> {
     /// told no.
     #[partial]
     fn is_late(&self) -> bool {
-        self.for_the_disk && (self.is_begun() || self.has_come())
+        self.never || self.for_the_disk && (self.is_begun() && !self.at_end || self.has_come())
     }
 
     /// Whether a chunk has come that nobody has begun.
@@ -1162,7 +1165,10 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
-        for_the_disk: when == When::Waiting,
+        // For a trial only: ORLEANS_TURN=early checks early at every wait, as before, and ORLEANS_TURN=never at none.
+        for_the_disk: when == When::Waiting && std::env::var("ORLEANS_TURN").map_or(true, |turn| turn != "early"),
+        never: std::env::var("ORLEANS_TURN").is_ok_and(|turn| turn == "never"),
+        at_end: std::env::var("ORLEANS_TURN").is_ok_and(|turn| turn == "end"),
         // Whoever measures with a file in memory wants it to stay there.
         passing: probed > SOON,
     };
