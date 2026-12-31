@@ -1913,6 +1913,12 @@ variables, 1.9 whatever has none. No length stands out, from 1 µs to 1 ms, nor 
 the Arena, the table gets them for its four seconds, and the rows, which everything reads until the end, get small ones. Giving memory back shows too: from the verdict to the end of the process our VM takes 36 ms with huge pages and 274 with
 small ones, and the Arena 109. Of the 13 million terms of `Lean.ndjson` 58% are in proofs only, and nothing after the proof names them. A store that forgets them would be less than half as large; Corn needs 0.7 GB.
 
+**One queue for all work, 2026-12-30.** slean's build tool got faster with one pool of threads, one place that says what is begun ahead, and then without the one lock in front of it (`d53294ac`, `405d6459`). Orleans has that already:
+`share.rt` hands out all records from one counter, a thread takes a run of them with one atomic step, and one that has nothing left takes half of another's. No lock is on that way. In the Arena's run of `51edb40` the eight processors stood
+idle for 1.43 s of 46.2, or 3.1%: 1.29 s while the file was read and 0.14 s after that. So threads that never wait would save 0.18 s of 6.00 at most, and nearly all of it in the reader. More is in the work itself and in Linux's 6.4 s.
+From the verdict to the end of the process, the start included, it took 0.23 s there: one thread gives 3 GB of small pages back. Unmapping them in parts by several threads can't help, since Linux lets one unmap at a time;
+`madvise(MADV_DONTNEED)` goes side by side, and Rattle's library has none.
+
 **Lean's kernel after 4.38.0-rc2**, read on 28 December up to `af6fc3207d`: 20 commits. Orleans follows rc2, and so has none of the three that change a verdict:
 
 - #17319 hides the value of a `have` (a `let` with `nondep`) from its body, so it is checked as a function applied to that value. Our terms keep the mark (`NONDEP`), and neither kernel looks at it.
