@@ -35,7 +35,7 @@ Rattle.
 - Rattle: `~/src/rattle` (`rattle/` the language, `antt/` the prover). Read
   `~/src/rattle/skills/rattle/SKILL.md` and `rattle/docs/GUIDE.md` before
   writing `.rt` or `.antt`.
-- rat, Rattle's package manager: `~/src/rat/target/release/rat` (0.2.0, not on
+- rat, Rattle's package manager: `~/src/rat/target/release/rat` (0.3.0, not on
   `PATH`). Rox is `~/src/rox` and the den's checkout `~/src/den`. All three
   are ours: fix them directly when Orleans exposes a gap.
 - LeanOx (`~/src/leanox`) is the OxCaml counterpart with the same aim against

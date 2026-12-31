@@ -1180,7 +1180,7 @@ were idle for 5% of that time. On GitHub's runners, where trials are timed, four
 134,000 declarations in 9.4 s of the threads' time, all of it between a chunk's steps.
 
 **The rule** (`Course::is_late`): a thread that can't go on checks early only while the disk is what the file waits for. That is while no chunk has come that nobody has begun, and the last chunk hasn't been begun. Otherwise it
-sleeps for 100 microseconds and looks again. For `When::Idle` and `When::ToTheEnd`, by which a file in memory is measured and tested, nothing changes: they check early at every wait.
+sleeps for 100 microseconds and looks again. If Linux refuses `readahead`, the disk reader skips early checking for the whole file. For `When::Idle` and `When::ToTheEnd`, by which a file in memory is measured and tested, nothing changes: they check early at every wait.
 
 **The verdict is the same**, by 18.3: the rule says only when `Beside::go_on` is called, and what that sees and does is as before. With fewer calls fewer declarations are accepted early, and the plan checks the others.
 
@@ -1369,9 +1369,11 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
     proposition for its type of which K2 takes whatever is applied to a proof of it for another proof, so nothing else may ever be that variable. The first version let K2's own numbers go on to 4,093, so a theorem under 3,500 binders
     `Prop` could have met it; found when this claim was written down. What K2 keeps for a value is kept by the value, so what it finds for one with registers is never
     taken for one without.
-23. **Numbers.** Every operation goes through the function that K2 uses too, with Lean's limit; past it the machine gives up. By need, a number that nobody asks for isn't computed, as in Lean's `whnf`.
-    What the machine doesn't do is put a power, product or shift on the list that `K2::measure` goes through (17.8), since each one that the answer depends on has been computed.
-    A successor is the sum with one, and measured as that. What two numbers of a word give isn't measured, by K2's own step either; so the machine is asked only where the limit has room for it, 16 bytes of K2's
+23. **Numbers.** The machine checks a large successor as addition with one when it computes it. It does not put powers, products or shifts on the list for `K2::measure` (17.8).
+    Two paths in `Cases::step` can skip a computation that Lean may require. A recursor can take apart a successor without measuring it. Rule K can compare powers while the exponent
+    is still a register, before a closed exponent would exceed Lean's limit. The first case needs a small limit and the second can arise at the default limit. Both are findings from
+    reading the code and remain untested (PODIUM.md 5.7).
+    What two numbers of a word give isn't measured, by K2's own step either; so the machine is asked only where the limit has room for it, 16 bytes of K2's
     quarter, which is what `K2::operate` asks before it takes that way (`K2::come_to`). Until 30 December 2026 neither was so, and with a small `LEAN_NAT_MAX_SIZE` the machine found right what Lean refuses: with 4,096 the
     successor of a literal of 4,096 bytes, and with 12 a shift of 1 by 40 places, for which Lean wants 14 (`tests/computation/bad-successor-at-4096` and `bad-shift-at-12`, with a right file beside each). With Lean's own
     limit neither is reached: the successor would need a literal of 128 MiB, which takes 323 million digits, and a shift of a word fits it.
