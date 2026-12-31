@@ -1466,22 +1466,23 @@ fn forward(from: &mut [u64], to: &mut Vec<u64>, w: u64) -> u64 {
 
 /// The steps that an operation on numbers of `n` and `m` limbs counts as before it is made. Most go through their operands once.
 /// A product goes through each limb of one factor for each of the other, and where both are long, three products of halves do
-/// for four (`nat::mul`). A division does as a product, and Euclid's way takes one for a few bits. A number has fewer than 2^32
-/// limbs.
+/// for four (`nat::mul`). A division does as a product, and Euclid's way takes one for a few bits. Nothing says how many limbs
+/// a number has where `LEAN_NAT_MAX_SIZE` is large, so the count stops at the most that fits.
 fn toll(op: u32, n: u64, m: u64) -> u64 {
-    let once = (n + m) / LIMBS + 1;
+    let once = n.saturating_add(m) / LIMBS + 1;
+    let each = n.saturating_mul(m);
     if op == MUL {
         let mut short = if n < m { n } else { m };
-        let mut steps = n * m / (2 * LIMBS);
+        let mut steps = each / (2 * LIMBS);
         while short >= HALVED {
             steps -= steps / 4;
             short /= 2;
         }
         once + steps
     } else if op == GCD {
-        once + n * m / 4
+        once + each / 4
     } else if op == POW || op == MOD || op == DIV {
-        once + n * m / LIMBS
+        once + each / LIMBS
     } else {
         once
     }
@@ -1724,7 +1725,7 @@ impl Cases {
             return self.give_up(13);
         }
         // One operation on large numbers takes as long as many steps.
-        self.steps += toll(op, self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64);
+        self.steps = self.steps.saturating_add(toll(op, self.limbs(x, &mut p).len() as u64, self.limbs(y, &mut q).len() as u64));
         if self.steps > self.most {
             return self.give_up(16);
         }
@@ -1735,7 +1736,7 @@ impl Cases {
         }
         let r = if op == OP_SUCC { nat::add(a, b) } else { nat_big_op(op as usize - 1, a, b, k.nat_max)? };
         // The result is written, and a power says by its result what it took. One alone is in Lean's limit; many are not.
-        self.steps += if op == POW { r.len() as u64 * LIMBS } else { r.len() as u64 / LIMBS };
+        self.steps = self.steps.saturating_add(if op == POW { r.len() as u64 * LIMBS } else { r.len() as u64 / LIMBS });
         self.big(r)
     }
 
