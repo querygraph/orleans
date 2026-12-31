@@ -36,8 +36,8 @@ is corrected in its place and says so.
    What we lose in the Arena is the disk's time: PluPlu has the same file after 2.29 s.
 6. **The candidate is on a branch (`podium-1`):** the reader's small table of first copies,
    the early check for the disk's time only, and a report of what the threads spent their
-   time on. On four processors with the Arena's memory it takes 0.80 ± 0.10 s less of 16,
-   5%, and 1.19 GB less of 4.98 (5.3). Where the disk is slow it takes as long as the live
+   time on. On four processors with the Arena's memory it takes 0.84 ± 0.08 s less of 16 to
+   18, 5%, and 1.19 GB less of 4.98 (5.3). Where the disk is slow it takes as long as the live
    code. 3.7% more instructions, which cost no place now. It goes to the Arena when every
    check is clean and two readers who didn't write it have found no hole.
 7. **Over all 515 tests Orleans takes 54 s and PluPlu 21 s.** Tonight's version takes 17 s off.
@@ -723,22 +723,22 @@ what its threads did while the file was read.
 
 The candidate is `d6c7a28`: the small table, the early check only while no chunk has come
 that nobody has begun, and the report. A second build of it (`a786412`) has a switch for the
-trial: early checks at every wait, as in the live code, or none. Two jobs with memory as in
-the Arena, 12 rounds each, on an EPYC 9V74 and a Xeon 6973P-C; a third was still running when
-this was written. One with empty memory, 8 rounds, on a Xeon 8573C. One with a disk made
+trial: early checks at every wait, as in the live code, or none. Three jobs with memory as in
+the Arena, 12 rounds each, on an EPYC 9V74, a Xeon 6973P-C and an EPYC 7763. One with empty
+memory, 8 rounds, on a Xeon 8573C. One with a disk made
 slow, 10 rounds, on an EPYC 9V74: its file takes 11.7 s to come, so the threads wait for it
-four fifths of the time. All 200 runs accepted the file.
+four fifths of the time. All 260 runs accepted the file.
 
-| | Memory as in the Arena, 24 rounds | By machine | Empty memory | A slow disk |
+| | Memory as in the Arena, 36 rounds | By machine | Empty memory | A slow disk |
 |---|---:|---|---:|---:|
-| The live code takes | | 15.7 and 17.5 s | 14.4 s | 17.3 s |
-| The candidate against it | −0.80 ± 0.10 s | −0.68, −0.93 | −0.45 ± 0.04 s | +0.00 ± 0.06 s |
-| Its rule against an early check at every wait, in one build | −0.39 ± 0.07 s | −0.44, −0.33 | −0.35 ± 0.04 s | −0.01 ± 0.05 s |
-| Its rule against no early check, in one build | +0.08 ± 0.09 s | +0.06, +0.10 | +0.16 ± 0.04 s | −3.42 ± 0.05 s |
+| The live code takes | | 15.7, 17.5 and 18.5 s | 14.4 s | 17.3 s |
+| The candidate against it | −0.84 ± 0.08 s | −0.68, −0.93, −0.92 | −0.45 ± 0.04 s | +0.00 ± 0.06 s |
+| Its rule against an early check at every wait, in one build | −0.47 ± 0.06 s | −0.44, −0.33, −0.63 | −0.35 ± 0.04 s | −0.01 ± 0.05 s |
+| Its rule against no early check, in one build | +0.06 ± 0.09 s | +0.06, +0.10, +0.02 | +0.16 ± 0.04 s | −3.42 ± 0.05 s |
 | Its most memory against the live code's | −1.19 GB of 4.98 | | −1.24 GB of 5.00 | −1.43 GB of 5.17 |
 
-- **Where the threads are the limit the candidate is 5% faster.** The file is read 1.8 s
-  sooner, Linux takes 0.78 s less, and there are 0.46 million page faults fewer of 1.28
+- **Where the threads are the limit the candidate is 5% faster.** The file is read 1.9 s
+  sooner, Linux takes 1.0 s less, and there are 0.47 million page faults fewer of 1.28
   million. Half of the gain is the rule and half the table.
 - **Where the disk is the limit it takes as long as the live code,** and the rule is the old
   one there: every wait is one for the disk. The early check is worth 3.4 s of 20.8: it
