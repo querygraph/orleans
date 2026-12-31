@@ -74,6 +74,8 @@ jobs:
       - name: The builds
         run: bash tools/trial/build.sh "$HOME/builds"
       - name: A disk as fast as the Arena's
+        env:
+          AHEAD_KB: ${{ (matrix.plan == 'arena-1' || matrix.plan == 'arena-2') && '1024' || '128' }}
         run: bash tools/trial/disk.sh mathlib.ndjson.zst /arena
       - name: The runs
         timeout-minutes: 70
