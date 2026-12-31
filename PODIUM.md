@@ -857,6 +857,25 @@ The set of checks was to run on the candidate from 22:14. It didn't: I made the 
 the candidate's worktree while the set was about to start, and it refuses a worktree with
 changes that aren't committed. It began again at 22:33 on `3b8dde9`.
 
+### 5.6 The final commit, 30 December 23:00 PST
+
+The build is `8e16597`: the candidate with both repairs (5.4, 5.5) and its profile made
+again. Three jobs with memory as in the Arena, 16 rounds each, on an EPYC 9V74, an EPYC
+9V45 and a Xeon 6973P-C; one with empty memory, 10 rounds; the disk between and the slow
+disk of 5.4, 10 rounds each. All 224 runs accepted the file.
+
+| Mathlib, seconds | Memory as in the Arena, 48 rounds | By machine | Empty memory | The disk between | The slow disk |
+|---|---:|---|---:|---:|---:|
+| The live code takes | | 17.4, 13.0 and 16.6 | 15.4 | 12.3 | 21.5 |
+| The final commit against it | −1.04 ± 0.05 | −1.05, −1.10, −0.97 | −0.53 ± 0.05 | −0.44 ± 0.04 | +0.01 ± 0.11 |
+| The final commit against the form of 5.4 | +0.06 ± 0.04 | +0.06, +0.05, +0.06 | −0.10 ± 0.05 | +0.02 ± 0.03 | |
+| Most memory, GB, against the live code's 4.98 | −1.20 | | −1.26 | −1.28 | −1.60 |
+
+The repairs and the new profile cost nothing that these rounds can see: the final commit
+is level with the form of 5.4, within what two builds of the same code differ by. Against
+the live code it is 6% ahead with the Arena's memory, on ten machines in three trials now,
+and level where the disk is far behind.
+
 ## Part 6. Answer to Astra's review
 
 Astra wrote Part 4 into this file while the first trial ran. I checked the same evening
