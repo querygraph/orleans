@@ -186,9 +186,13 @@ Seconds in the Arena, live version, and the best of the others.
 
 Measured today on the six wrong files: with K0 alone they take as long as with both
 kernels, and with a K2 that may take 1,000 steps too. So K2 costs nothing there, and K0
-spends all of it on a number that the test tells every checker to work out (`g 19 0`, 2^19
-additions of one). K0 does that by substitution, as Lean does, which takes 2.4 to 4.7 s
-for them. K2 is the faster machine for such steps, and may not refuse.
+spends all of it on one number (`g 19 0`, 2^19 additions of one), by substitution, as
+Lean does, which takes 2.4 to 4.7 s for them. The tests say that a checker may work the
+number out in the projection files, and has to in `unfold-before-literal-bad`. K2 can't
+work it out as it stands: a session keeps every value, and on the right twin it gives up
+after 2^18 of them (40,000 reductions, 15 to 19 ms), where K0 then needs 5 ms. PluPlu has
+two kernels as we have, only its reference kernel refuses, and it refuses these in 0.02 to
+0.06 s. How is asked of it.
 
 All tests together: Orleans 54.1 s, PluPlu 21.3, AITP 29.1, sieve 35.6. The best other
 checker on each test adds up to 16.5 s. Tonight's version should come to about 38 s.
@@ -240,7 +244,7 @@ on `mathlib` and the `perf` tests, and the arithmetic of the targets are all rig
 | **Tests for rows that are published while reading:** a first block that comes late, a name twice, built-ins that come late, literals across blocks, a declaration that fails twice | Our reader refuses a name twice, and moved declarations are tested with the early check on (`tools/early-all.sh`). I know of no test of ours where the built-ins come late: to look for, and to write |
 | **Measure the end from outside the process** | Adopted (step 6) |
 | **Compare four pairs of sibling processors with eight cores** | Can't be set up on any machine we have |
-| **Leaner: look through a projection, compare heights, unfold one layer; put native addition off** | These make Leaner's one kernel quick on the wrong files. Ours are slow for another reason (1.7), and K0 is to stay Lean's way. Step 7 takes the gain otherwise |
+| **Leaner: look through a projection, compare heights, unfold one layer; put native addition off** | These spare a checker a number that it needn't work out, and Leaner refuses three of the wrong files with 0.026 G instructions each. Lean's kernel works the number out, because native addition asks for both numbers first, and K0 follows Lean. Putting native addition off in K0 is the first thing to try in step 7 |
 | **Leaner: one stored copy of a large number, a result buffer used again** | A lead for `gf3-matrix-product`, where we hold 4.25 GB. Step 8 |
 | **Leaner: workers that move forward through the file** | Measured here by instructions only: the file's order takes 174.4 G, ours 161.9. By time it is open, and one trial build away |
 | **Leaner: make retired storage unreadable in a debug run** | The check that a store which forgets proofs will need (step 5) |
@@ -294,7 +298,7 @@ PluPlu takes 21 s.
 | 4 | Read the file without filling Linux's cache | Of Linux's 5.9 s while the file is read, 1.0 s is the copy out of the cache and 2.2 s our own pages (both in the report). The other 2.7 s are the cache's work, by difference. A direct read takes away the copy and most of that | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
 | 5 | A store that keeps less: proofs' terms apart, dropped when their theorem is checked | 58% of the terms of Lean's library are in proofs only. Fewer pages to get from Linux, fewer far reads, a shorter end. The only step here that changes what sets our rate | A design first (a section of DESIGN.md), then a reader's attack. Needs the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
-| 7 | K0 takes the value of a closed term from K2 | The six wrong files: 9.5 s of all tests' 38. K2 is the faster machine for such steps, and K2 saying "equal" is what its acceptances already rest on. K0 still refuses, alone | Measure K2 on the number first. Then a design, and a reader's attack: it is a new way for K2's word to count |
+| 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38. K0 takes about 9 microseconds a step here for a number of 2^19 steps. K2 isn't the way as it stands, since its session is full after 2^18 values (1.7) | First see which of the six need the number at all: Leaner puts native addition off (2.2), and PluPlu's reference kernel refuses all six in 0.02 to 0.06 s (asked how). Then a design, and a reader's attack. K0 still refuses, alone |
 | 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Find who holds the large numbers. For `reachability` the next comparisons of DESIGN.md 20 |
 | 9 | 8.4 G instructions fewer | 7th place in the Arena's order | Nothing in sight gives it without a change to the reader's decoding. After the steps above |
 
@@ -315,7 +319,7 @@ No date for passing Corn or PluPlu before the first report by activity is in fro
 - Cutting instructions where they cost time.
 - Huge pages beyond those that are ready.
 - Tuning the early check's shares before step 3 has said whether it stays.
-- Lean's shortcuts in K0 for the wrong files: K0 stays Lean's way, and step 7 gets the time.
+- A K2 that refuses. Only K0 does, and step 7 keeps it so.
 
 ### What waits for the user
 
