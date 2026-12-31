@@ -1,1 +1,1 @@
-12 scattered:1100:12000 now c1 c1x c1x+ORLEANS_TURN=early c1x+ORLEANS_TURN=never
+12 scattered:1100:12000 now c2 g2 c2x c2x+ORLEANS_TURN=end c2x+ORLEANS_ASK=all

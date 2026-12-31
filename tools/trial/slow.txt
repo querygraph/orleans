@@ -1,1 +1,1 @@
-10 empty c1x c1x+ORLEANS_TURN=early c1x+ORLEANS_TURN=never now
+10 empty c2x c2x+ORLEANS_TURN=end c2x+ORLEANS_ASK=all c2x+ORLEANS_ASK=nice now
