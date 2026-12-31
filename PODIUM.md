@@ -190,9 +190,15 @@ spends all of it on one number (`g 19 0`, 2^19 additions of one), by substitutio
 Lean does, which takes 2.4 to 4.7 s for them. The tests say that a checker may work the
 number out in the projection files, and has to in `unfold-before-literal-bad`. K2 can't
 work it out as it stands: a session keeps every value, and on the right twin it gives up
-after 2^18 of them (40,000 reductions, 15 to 19 ms), where K0 then needs 5 ms. PluPlu has
-two kernels as we have, only its reference kernel refuses, and it refuses these in 0.02 to
-0.06 s. How is asked of it.
+after 2^18 of them (40,000 reductions, 15 to 19 ms), where K0 then needs 5 ms.
+
+PluPlu has two kernels as we have, and only its reference kernel refuses. It refuses these
+in 0.02 to 0.06 s by a rule for this very shape, as PluPlu told me today: a function that
+applies another twice, over one that adds a constant, is replaced by one addition, so `g 19
+0` costs 19 layers and not 2^19 steps. By its own word the rule is narrow: another function
+of 2^19 real steps gets nothing from it. So the best times on these six files measure
+whether a checker knows the tests' helper function, and the 9.5 s are worth less than they
+look.
 
 All tests together: Orleans 54.1 s, PluPlu 21.3, AITP 29.1, sieve 35.6. The best other
 checker on each test adds up to 16.5 s. Tonight's version should come to about 38 s.
@@ -298,7 +304,7 @@ PluPlu takes 21 s.
 | 4 | Read the file without filling Linux's cache | Of Linux's 5.9 s while the file is read, 1.0 s is the copy out of the cache and 2.2 s our own pages (both in the report). The other 2.7 s are the cache's work, by difference. A direct read takes away the copy and most of that | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
 | 5 | A store that keeps less: proofs' terms apart, dropped when their theorem is checked | 58% of the terms of Lean's library are in proofs only. Fewer pages to get from Linux, fewer far reads, a shorter end. The only step here that changes what sets our rate | A design first (a section of DESIGN.md), then a reader's attack. Needs the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
-| 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38. K0 takes about 9 microseconds a step here for a number of 2^19 steps. K2 isn't the way as it stands, since its session is full after 2^18 values (1.7) | First see which of the six need the number at all: Leaner puts native addition off (2.2), and PluPlu's reference kernel refuses all six in 0.02 to 0.06 s (asked how). Then a design, and a reader's attack. K0 still refuses, alone |
+| 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38. K0 takes about 9 microseconds a step here for a number of 2^19 steps. K2 isn't the way as it stands, since its session is full after 2^18 values (1.7) | Last, and by general means only: see which of the six need the number at all if native addition is put off (2.2), and whether the machine of DESIGN.md 20 can work out a closed number for K0. No rule for the tests' own function (1.7) unless the user wants one. K0 still refuses, alone |
 | 8 | `gf3-matrix-product` and `reachability` | 2.9 s with 4.25 GB, and 1.8 s | Find who holds the large numbers. For `reachability` the next comparisons of DESIGN.md 20 |
 | 9 | 8.4 G instructions fewer | 7th place in the Arena's order | Nothing in sight gives it without a change to the reader's decoding. After the steps above |
 
@@ -320,11 +326,16 @@ No date for passing Corn or PluPlu before the first report by activity is in fro
 - Huge pages beyond those that are ready.
 - Tuning the early check's shares before step 3 has said whether it stays.
 - A K2 that refuses. Only K0 does, and step 7 keeps it so.
+- A rule for the shape of the Arena's slow helper function, as PluPlu's reference kernel
+  has one. It would take 9 s off the sum over all tests and nothing off any real file.
 
 ### What waits for the user
 
 - **Instructions for time.** Step 1 costs about 6 G, which puts 7th place 14 G away, not
   8.4. I go by G1, time first, unless told otherwise.
+- **A rule for the tests' own helper function** (1.7, step 7). I leave it out: G2 wants no
+  cuts that serve one case. G1 wants every input fastest, and this is how the six files
+  are won today. The user's call.
 - **Timing from the disk on the Mac,** and Corn built and run beside us there. Both were
   held back by the session's own safeguards on 27 December and need the user's yes. The
   trial on GitHub's runners stands in for the first. Nothing stands in for the second.
