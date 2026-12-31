@@ -17,10 +17,10 @@ the Arena's saved tables, from what Orleans and PluPlu print on standard error t
    to 234 G our time didn't fall, and the last five versions, at 165 to 178 G, took 6.00 to
    7.52 s. I went on choosing by instructions all the same, and shelved a change that was
    measured faster.
-4. **One of its findings doesn't hold for us.** A lone read far outside the caches costs 335
-   to 457 ns on our test machine and 304 to 493 ns in the Arena: the same. What differs there
+4. **One of its findings doesn't hold for us.** A lone read far outside the caches costs 320
+   to 460 ns on our test machine and 304 to 493 ns in the Arena: the same. What differs there
    is that huge pages gain nothing, that memory is short, and that eight processors are four
-   cores.
+   cores. GitHub's runners, where we time trials, read faster than both: 230 ns.
 5. **Our early check was never measured alone.** `ORLEANS_EARLY=0` turns off three things at
    once. A trial with a switch for the check alone is the first measurement of the plan.
 6. **The first step is ready on a branch:** the reader's small table of first copies. 1.5 GB
@@ -109,26 +109,35 @@ early checks and waiting. The report doesn't say.
 
 | | Arena | Our test machine (a VM) | GitHub's runner, as the trial sets it up |
 |---|---|---|---|
-| Processors | 8 on 4 cores, AMD EPYC | 16, Xeon W-2191B | 4 on 2 cores, Xeon |
+| Processors | 8 on 4 cores, AMD EPYC | 16, Xeon W-2191B | 4 on 2 cores, AMD EPYC 9V74 tonight, Xeons before |
+| Last cache | 32 MB or 96 MB | 25 MB, shared with other work | 32 MB tonight |
 | Memory | 16 GB, 2.4 free, 11.8 with other files | 59 GB, most of it free | 16 GB, filled and broken up the same way |
 | Disk | 2.9 GB a second | the file is in memory | held to the Arena's speed |
 | Huge pages | about 450 ready, no gain from them | there for the asking | about 430 ready (268 to 582) |
-| A lone read within 2 MB | 109 to 142 ns | 133 to 169 ns | not measured |
-| A lone read anywhere, small pages | 304 to 493 ns | 335 to 457 ns | not measured |
-| The same while all threads work | 340 to 425 ns, one probe beside the checker's threads | 306 to 368 ns, eight probes at once | not measured |
-| The same on huge pages | 474 ns against 465 | 239 to 276 ns alone, 206 to 225 with 8 threads | |
+| A lone read within 2 MB | 109 to 142 ns | 133 to 169 ns | 139 to 140 ns |
+| A lone read anywhere, small pages | 304 to 493 ns | 323 to 457 ns | 227 to 238 ns |
+| The same on huge pages | 474 ns, against 465 on small ones | 203 to 276 ns | 134 to 137 ns |
+| The same while all threads work, small pages | 340 to 425 ns | 294 to 305 ns | to measure |
+| Linux | not known | 6.8 | 7.0 |
 | Counters of the processor | a checker can read them | none | not looked at |
 
-The Arena's column is from PluPlu's and our reports there. Ours is today's, with the same
-loop as PluPlu's: 1,000 reads in 2.7 GB, each at a place that the one before decides
-(`far.c`, kept with the trial's tools).
+The Arena's column is from PluPlu's and our reports there. The others are today's, with the
+same loop as PluPlu's: 1,000 reads in 2.7 GB, each at a place that the one before decides
+(`tools/trial/far.c` on the branch `trials`). In the Arena one such probe ran beside the
+checker's threads; here eight ran at once, each on a way of its own.
 
-So memory isn't slower in the Arena than here: a far read on small pages costs about 350 ns
-on both, which is what a virtual machine takes to find a page. The difference is that
-**here huge pages take a third off and there they take nothing off**. Orleans asks for
-them and gets them here, so every timing in the test machine was of a store whose far reads
-cost about 250 ns, and the Arena ran one whose reads cost 350 to 450. The trial on GitHub's
-runners has as few huge pages ready as the Arena: it is the measure that counts.
+Three things follow.
+
+- **Memory isn't slower in the Arena than in our test machine.** A far read on small pages
+  costs 300 to 450 ns on both. That is what finding a page costs a virtual machine: within
+  2 MB the same read takes 110 to 170 ns everywhere.
+- **Here huge pages take 40% off, and there they take nothing off.** Orleans asks for them
+  and gets them here, so every timing in the test machine was of a store whose far reads
+  cost about 200 ns, where the Arena ran one whose reads cost 300 to 450.
+- **No machine of ours is the Arena.** The test machine has its far reads and none of its
+  shortage of memory. GitHub's runner has the shortage, set up by the trial, and reads 40%
+  faster. So a change that makes fewer far reads is worth more in the Arena than the trial
+  shows, and the trial is still the best measure we have of what Linux costs.
 
 ### 1.5 What I got wrong
 
@@ -209,7 +218,8 @@ checker on each test adds up to 16.5 s. Tonight's version should come to about 3
 - Whether the early check gains or loses in the Arena. Tonight's trial asks.
 - The Arena's Linux version, which decides whether a read can leave Linux's cache alone
   with what Rattle's library has (step 4).
-- What a far read costs on GitHub's runners. The probe goes into tonight's trial.
+- What a far read costs GitHub's runners while all threads work, and on its other kinds
+  of machine.
 - Corn's and PluPlu's times on the machine of one of our rounds.
 - What the 0.23 s at the end are.
 
@@ -219,7 +229,7 @@ checker on each test adds up to 16.5 s. Tonight's version should come to about 3
 
 | It says | For Orleans |
 |---|---|
-| Tuned for a machine that isn't the Arena's | Half true. Huge pages and free memory, yes, and mended by `51edb40`. Far reads, no (1.4) |
+| Tuned for a machine that isn't the Arena's | Half true. Huge pages and free memory, yes, and mended by `51edb40`. Far reads cost the test machine the same (1.4) |
 | In the Arena memory sets the time, not instructions | Yes (1.2). The rule for judging changes below |
 | The early start is probably a loss | Ours is another thing: only threads with nothing to do, 20,000 steps at most, no file read twice. But it was never measured alone |
 | Don't submit huge pages | We did, for three rounds, and lost by it |
@@ -257,10 +267,10 @@ on `mathlib` and the `perf` tests, and the arithmetic of the targets are all rig
 | **Leaner: definitions that return a parameter** | 1% of applications on `Init`. No |
 | Its counts of uses in two bitmaps, the block search, the 904 MB scan | BLean's own structures. Nothing here corresponds |
 
-One thing I would put otherwise than both: BLean's line that reads from memory cost "3 to 5
-times as much as on an ordinary machine" in the Arena isn't a fact about the Arena. They
-cost that on any virtual machine with small pages, ours included. The fact about the Arena
-is that huge pages don't mend it there.
+One thing I would put otherwise than both. BLean's review has it that reads from memory
+cost 3 to 5 times as much in the Arena as on an ordinary machine, and that our own machine
+answers faster. Measured, the Docker machine in which we all test answers no faster on small
+pages (1.4). What is particular to the Arena is that huge pages don't mend it.
 
 ## Part 3. Plan
 
@@ -301,7 +311,7 @@ PluPlu takes 21 s.
 | 1 | The reader's small table of first copies (DESIGN.md 22 on the branch) | 2 GB of tables become 134 MB. Measured on 29 December: 0.44 ± 0.07 and 0.65 ± 0.10 s less of 15.3 s where memory is as in the Arena; 0.05 ± 0.12 and 0.25 ± 0.07 s more of 14 s where it is empty. 160.5 G on one thread where there were 154.8 | Merged with `main` today as branch `table-3`, builds, profile made again. In tonight's trial. Left: all checks, a reader on claims 28 to 31 |
 | 2 | The report says more: seconds of each thread by what it did (decoding, placing, early checks, the plan, waiting), bytes read against bytes from storage, Linux's version, what a far read costs | 1.8. Every later step is chosen by it | To write, in `cli/src/machine.rt` and the reader. Goes with step 1, since a report alone isn't an improvement |
 | 3 | The early check, measured alone | 1.3. If it gains nothing in the Arena's conditions, it goes, and K2's tables aren't made while the file is read | In tonight's trial: the same build with and without, by a switch that changes nothing else |
-| 4 | Read the file without filling Linux's cache | Of Linux's 5.9 s while the file is read, 1.0 s is the copy out of the cache and 2.2 s our own pages (both in the report). The other 2.7 s are the cache's work, by difference. A direct read takes away the copy and most of that | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
+| 4 | Read the file without filling Linux's cache | Of Linux's 5.9 s while the file is read, 1.0 s is the copy out of the cache and 2.2 s our own pages (both in the report). The other 2.7 s are the cache's work, by difference. A direct read takes away the copy and most of that | Two ways. `preadv2` with `RWF_DONTCACHE`: Rattle's library allows the flag, Linux has it from 6.14 and refuses it before, so it can be tried with a fallback; it keeps the copy. GitHub's runners have Linux 7.0, so the trial can measure it. `O_DIRECT`: Rattle's contract for `open` refuses it, asked for in `UPSTREAM.md` |
 | 5 | A store that keeps less: proofs' terms apart, dropped when their theorem is checked | 58% of the terms of Lean's library are in proofs only. Fewer pages to get from Linux, fewer far reads, a shorter end. The only step here that changes what sets our rate | A design first (a section of DESIGN.md), then a reader's attack. Needs the debug run that makes dropped rows unreadable |
 | 6 | The end, and what runs on one thread | 0.23 s and unknown stretches between the phases | Measure from outside first |
 | 7 | A K0 that is quick on the six wrong files | 9.5 s of all tests' 38. K0 takes about 9 microseconds a step here for a number of 2^19 steps. K2 isn't the way as it stands, since its session is full after 2^18 values (1.7) | Last, and by general means only: see which of the six need the number at all if native addition is put off (2.2), and whether the machine of DESIGN.md 20 can work out a closed number for K0. No rule for the tests' own function (1.7) unless the user wants one. K0 still refuses, alone |
