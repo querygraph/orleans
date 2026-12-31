@@ -185,8 +185,19 @@ fn early_asked() -> When {
         Ok(text) if text == "0" => When::Never,
         Ok(text) if text == "1" => When::Idle,
         Ok(text) if text == "all" => When::ToTheEnd,
+        Ok(text) if text == "wait" => When::Waiting,
         Ok(_) => usage(),
         Err(_) => When::Waiting,
+    }
+}
+
+/// For a trial: with `ORLEANS_EARLY=wait` the threads take the file as they do when K2 begins meanwhile, and K2 doesn't
+/// begin. So the early check is measured by itself: `0` also drops the thread that follows the disk, and keeps what
+/// has been read in the system's memory.
+fn early_waits() -> bool {
+    match env::var("ORLEANS_EARLY") {
+        Ok(text) => text == "wait",
+        Err(_) => false,
     }
 }
 
@@ -269,7 +280,7 @@ fn main() {
     };
     // Only a verdict is worth a start.
     let when = if command == "check" && kernels_asked(false) == Kernels::K2First { early_asked() } else { When::Never };
-    let early = Early::new(when, by_format, nat_max, env::var("ORLEANS_SLOW").is_ok());
+    let early = Early::new(when, by_format, nat_max, env::var("ORLEANS_SLOW").is_ok(), early_waits());
     let read = read_file_by(&path, threads, target, chunk, &early);
     let early = early.accepted();
     match read {

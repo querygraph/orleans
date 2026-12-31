@@ -310,7 +310,7 @@ fn k2_takes_some_true_equations_that_lean_refuses() {
 #[unconfined]
 fn verdict_after_early(path: &str, text: &str, chunk: usize, threads: usize) -> (Vec<String>, Option<bool>) {
     assert!(fs::write(path, text.as_bytes()).is_ok());
-    let early = Early::new(When::ToTheEnd, true, NAT_MAX_SIZE, false);
+    let early = Early::new(When::ToTheEnd, true, NAT_MAX_SIZE, false, false);
     let Ok((mut store, info)) = read_file_by(path, threads, 0, chunk, &early) else { panic!("the reader refuses it") };
     let early = early.accepted();
     let mut names = Vec::new();
