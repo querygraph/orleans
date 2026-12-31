@@ -17,7 +17,7 @@ mod rows;
 pub mod scan;
 mod usual;
 
-pub use ahead::CHUNK;
+pub use ahead::{CHUNK, DOINGS, Doing, Spent};
 pub use read::{Failure, Info, read_bytes, read_file, read_file_by};
 pub use record::What;
 

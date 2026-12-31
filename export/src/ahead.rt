@@ -28,12 +28,16 @@
 //!
 //! If the system has to get the file from a disk first, these threads would wait for it most of the
 //! time. Then one more asks the system for chunks long before their turn, and says when they are in
-//! memory (`Course::watch`). Whenever the next one isn't there yet, or a thread's own chunk has to wait
-//! for those before it, these do something with the declarations that are there (`Beside`): those of the
-//! first chunks, as far as every one of them is done. What they see is never written again, and the
-//! store's arrays move only while nobody looks at them. The disk always has its next requests, whether or
-//! not a thread gets a processor in time to make them. What has been read goes back to the system
-//! (`Course::give_back`).
+//! memory (`Course::watch`). While the disk is what they wait for, a thread that can't go on does
+//! something with the declarations that are there (`Beside`): those of the first chunks, as far as every
+//! one of them is done. What it sees is never written again, and the store's arrays move only while
+//! nobody looks at them. While a chunk has come that nobody has begun, the threads are what the file waits
+//! for (`Course::is_late`): then one whose chunk has to wait for those before it sleeps, so that it goes
+//! on as soon as it can and the thread on the same core has all of the core till then. The disk always
+//! has its next requests, whether or not a thread gets a processor in time to make them. What has been
+//! read goes back to the system (`Course::give_back`).
+//!
+//! What the threads spent their time on is counted (`Spent`), for the caller to tell.
 
 use crate::copies::Table;
 use crate::read::{Info, first_line_is_3_2, lone, resolve_one};
@@ -42,7 +46,7 @@ use crate::rows::{Left, Rows, sweep};
 use orleans_term::expr::{self, Kind, Node};
 use orleans_term::name::{hash_number, hash_text};
 use orleans_term::{Beside, Deep, Growing, Pages, Sizes, Store, When};
-use std::fs::File;
+use std::fs::{self, File};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::linux;
 use std::os::unix::fs::FileExt;
@@ -86,6 +90,125 @@ const DONT_NEED: u32 = 4;
 const PROBES: u64 = 4;
 const PROBE: usize = 1 << 18;
 const SOON: u64 = 500_000;
+
+/// What a thread that fills the store does with its time.
+#[derive(Clone, Copy, Drop)]
+pub enum Doing {
+    /// Making the pages of its part of the table of copies.
+    Touch,
+    /// Getting a chunk's bytes from the system, which has them in memory if `Course::watch` said so.
+    Read,
+    /// With the pages of the chunk's rows.
+    Decode,
+    /// `Shelf::take`, with the wait for the shelf.
+    Take,
+    /// `Chunk::place`, with its sweep.
+    Place,
+    /// The sweep after the chunks before its own.
+    Sweep,
+    GiveBack,
+    /// `Beside`.
+    Beside,
+    /// Nothing: no chunk had come, or the chunks before its own weren't taken, or they weren't done.
+    ForDisk,
+    ForTake,
+    ForSweep,
+}
+
+pub const DOINGS: usize = 11;
+
+/// Nanoseconds by `Doing`, of one thread or of all together: by the clock, and those of them for which the thread had a
+/// processor. The difference is what it waited: for the disk, for memory, or for a processor that others had.
+#[derive(Clone, Copy, Drop)]
+pub struct Spent {
+    pub clock: [u64; DOINGS],
+    pub processor: [u64; DOINGS],
+    /// Nanoseconds for which it could have gone on, and had no processor.
+    pub queued: u64,
+}
+
+impl Spent {
+    pub const NONE: Spent = Spent { clock: [0; DOINGS], processor: [0; DOINGS], queued: 0 };
+
+    fn add(&mut self, other: &Spent) {
+        let mut k = 0;
+        while k < DOINGS {
+            self.clock[k] += other.clock[k];
+            self.processor[k] += other.processor[k];
+            k += 1;
+        }
+        self.queued += other.queued;
+    }
+}
+
+/// A thread's own count of them: the clock's time and the processor's when it last said what it had done, and how long it had
+/// waited for a processor when it began.
+#[derive(Drop)]
+struct Log {
+    clock: Instant,
+    processor: u64,
+    queued: u64,
+    spent: Spent,
+}
+
+impl Log {
+    fn new() -> Log {
+        Log { clock: Instant::now(), processor: on_processor(), queued: queued(), spent: Spent::NONE }
+    }
+
+    /// All its time since it last said so went into this.
+    fn was(&mut self, doing: Doing) {
+        let (clock, processor) = (Instant::now(), on_processor());
+        self.spent.clock[doing as usize] += clock.duration_since(self.clock).as_nanos() as u64;
+        self.spent.processor[doing as usize] += processor.saturating_sub(self.processor);
+        self.clock = clock;
+        self.processor = processor;
+    }
+
+    /// What the thread has spent, when it ends.
+    fn end(self) -> Spent {
+        Spent { queued: queued().saturating_sub(self.queued), ..self.spent }
+    }
+}
+
+/// Nanoseconds for which this thread has had a processor, in its own code and in the system's; 0 if the system doesn't say.
+#[unconfined]
+fn on_processor() -> u64 {
+    // `CLOCK_THREAD_CPUTIME_ID` gives seconds and nanoseconds, in eight bytes each.
+    let mut time = [0; 16];
+    if linux::clock_gettime(3, &mut time) != 0 {
+        return 0;
+    }
+    word(&time[0..8]).wrapping_mul(1_000_000_000).wrapping_add(word(&time[8..16]))
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    let mut word = 0;
+    let mut k = bytes.len();
+    while k > 0 {
+        k -= 1;
+        word = word << 8 | bytes[k] as u64;
+    }
+    word
+}
+
+/// Nanoseconds for which this thread has waited for a processor so far: the second number that the system keeps of it. 0 if it
+/// keeps none.
+#[unconfined]
+fn queued() -> u64 {
+    let Ok(numbers) = fs::read("/proc/thread-self/schedstat") else { return 0 };
+    let mut k = 0;
+    while k < numbers.len() && numbers[k] != b' ' {
+        k += 1;
+    }
+    k += 1;
+    let mut nanos = 0u64;
+    while k < numbers.len() && numbers[k] >= b'0' && numbers[k] <= b'9' {
+        nanos = nanos.wrapping_mul(10).wrapping_add((numbers[k] - b'0') as u64);
+        k += 1;
+    }
+    nanos
+}
 
 /// A record that isn't a row made of other rows, and its place among the chunk's. They are kept
 /// apart, one after another, for the one thread that goes through them: the records themselves
@@ -473,6 +596,7 @@ struct Desk {
     left: Vec<Left>,
     at: usize,
     step: Step,
+    log: Log,
 }
 
 impl Desk {
@@ -480,6 +604,15 @@ impl Desk {
         self.at = at;
         self.step = Step::Take;
         self.chunk.decode(lines, rows)
+    }
+
+    /// The thread had nothing to do, for what its next step waits for.
+    fn was_idle(&mut self) {
+        self.log.was(match self.step {
+            Step::Decode => Doing::ForDisk,
+            Step::Take | Step::Place => Doing::ForTake,
+            Step::Sweep => Doing::ForSweep,
+        });
     }
 }
 
@@ -503,9 +636,14 @@ struct Course<'a> {
     /// When all this began, and how many nanoseconds later the last chunk had come.
     since: Instant,
     fetched: AtomicU64,
-    /// Nanoseconds of all threads together: to read the file, and till the system had given the pages of the rows and the table.
-    reading: AtomicU64,
+    /// Of the thread that follows the disk: nanoseconds on a processor, and waiting for one.
+    asking: [AtomicU64; 2],
+    /// Nanoseconds of all threads together till the system had given the pages of the rows and the table.
     paging: AtomicU64,
+    /// What the threads that have ended spent their time on.
+    spent: Mutex<Spent>,
+    /// How many chunks had rows that waited for the chunks before, and how many such rows.
+    swept: [AtomicU64; 2],
     /// How many chunks the shelf has taken: the one with this number has its turn.
     taken: AtomicUsize,
     /// Of each chunk, whether every row of it is filled in.
@@ -518,6 +656,8 @@ struct Course<'a> {
     looking: AtomicUsize,
     /// Whether `Beside` goes on when all chunks are done.
     to_the_end: bool,
+    /// Whether `Beside` has its turn only while the disk is what the threads wait for.
+    for_the_disk: bool,
     /// Whether the file comes from a disk, and what has been read of it goes back.
     passing: bool,
 }
@@ -596,7 +736,12 @@ impl Course<'_> {
     }
 
     fn desk(&self) -> Desk {
-        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), at: 0, step: Step::Decode }
+        Desk { chunk: Chunk::new(self.strict), left: Vec::new(), at: 0, step: Step::Decode, log: Log::new() }
+    }
+
+    /// A thread ends, and has done this.
+    fn tell(&self, log: Log) {
+        self.spent.lock().add(&log.end());
     }
 
     /// Goes through chunks till none is left, or till a thread has failed: this is the thread
@@ -604,32 +749,38 @@ impl Course<'_> {
     #[partial]
     #[unconfined]
     fn run(&self, part: usize) {
-        self.touch(part);
         let mut desk = self.desk();
+        self.touch(part);
+        desk.log.was(Doing::Touch);
         let mut piece = Piece::new();
         loop {
             let at = self.next.fetch_add(1, Ordering::Relaxed);
             if at >= self.done.len() {
-                return;
+                break;
             }
             let mut fine = self.read_and_decode(at, &mut desk, &mut piece);
             while fine && desk.step != Step::Decode {
                 let step = desk.step;
-                fine = self.wait(&|| self.is_ready(at, step)) && self.go_on(&mut desk, &mut piece);
+                fine = self.wait(&|| self.is_ready(at, step));
+                desk.was_idle();
+                fine = fine && self.go_on(&mut desk, &mut piece);
             }
             if !fine {
                 self.failed.store(true, Ordering::Relaxed);
-                return;
+                break;
             }
         }
+        self.tell(desk.log);
     }
 
-    /// The same for a file that comes from a disk: whenever the thread would have to wait, it goes on with `beside`.
+    /// The same for a file that comes from a disk: where the thread would have to wait, it goes on with `beside`, unless the
+    /// threads are late themselves.
     #[partial]
     #[unconfined]
     fn run_beside<B: Beside>(&self, part: usize, beside: &B) {
-        self.touch(part);
         let mut desk = self.desk();
+        self.touch(part);
+        desk.log.was(Doing::Touch);
         let mut piece = Piece::new();
         let mut hand = beside.hand(self.strict);
         while !self.failed.load(Ordering::Relaxed) {
@@ -644,20 +795,49 @@ impl Course<'_> {
                 if !self.to_the_end || !beside.go_on(&mut hand, &meanwhile) && all {
                     break;
                 }
-            } else if !beside.go_on(&mut hand, &meanwhile) {
+                desk.log.was(Doing::Beside);
+            } else if !self.is_late() && beside.go_on(&mut hand, &meanwhile) {
+                desk.log.was(Doing::Beside);
+            } else {
                 thread::sleep(WAIT);
+                desk.was_idle();
             }
         }
         beside.end(hand);
+        self.tell(desk.log);
+    }
+
+    /// Whether the threads are what the file waits for, and not the disk: a chunk has come that nobody has begun. Then a thread
+    /// that did something else until its turn would come to its turn late, and all whose chunks follow would wait with it. Whoever
+    /// measures or tests with a file in memory wants `Beside` at every wait, and is told no.
+    #[partial]
+    fn is_late(&self) -> bool {
+        self.for_the_disk && self.has_come()
+    }
+
+    /// Whether a chunk has come that nobody has begun.
+    #[partial]
+    fn has_come(&self) -> bool {
+        !self.is_begun() && self.next.load(Ordering::Relaxed) < self.come.load(Ordering::Relaxed)
     }
 
     /// Follows the disk, one thread for all: asks the system for chunks long before their turn, and waits for each
     /// in the file's order. It takes one byte of each piece, so it has next to nothing to do itself, and the last piece
     /// first: when that is there, the others mostly are too, and it sleeps once for a chunk. Nobody else says that a
-    /// chunk has come, so it ends with all of them, or with `failed`.
+    /// chunk has come, so it ends with all of them, or with `failed`. What the system did for it on its processor, and how
+    /// long it had none, is kept: the file comes no sooner than this thread asks.
     #[partial]
     #[unconfined]
     fn watch(&self) {
+        let waited = queued();
+        self.follow();
+        self.asking[0].store(on_processor(), Ordering::Relaxed);
+        self.asking[1].store(queued().saturating_sub(waited), Ordering::Relaxed);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn follow(&self) {
         let mut asked = 0;
         for at in 0..self.done.len() {
             while asked <= at + AHEAD && asked < self.done.len() {
@@ -704,7 +884,7 @@ impl Course<'_> {
     #[partial]
     fn is_ready(&self, at: usize, step: Step) -> bool {
         match step {
-            Step::Decode => !self.is_begun() && self.next.load(Ordering::Relaxed) < self.come.load(Ordering::Relaxed),
+            Step::Decode => self.has_come(),
             Step::Take => self.taken.load(Ordering::Acquire) == at,
             // No place of the table is looked at before all its pages are there.
             Step::Place => self.touched.load(Ordering::Acquire) == self.threads,
@@ -728,6 +908,7 @@ impl Course<'_> {
                 }
                 self.taken.store(at + 1, Ordering::Release);
                 desk.step = Step::Place;
+                desk.log.was(Doing::Take);
                 return true;
             }
             Step::Place => {
@@ -735,13 +916,17 @@ impl Course<'_> {
                 if !chunk.place(self.rows, left) {
                     return false;
                 }
+                desk.log.was(Doing::Place);
                 if desk.left.len() > 0 {
+                    self.swept[0].fetch_add(1, Ordering::Relaxed);
+                    self.swept[1].fetch_add(desk.left.len() as u64, Ordering::Relaxed);
                     desk.step = Step::Sweep;
                     return true;
                 }
             }
             Step::Sweep => {
                 sweep(self.rows, &mut desk.left);
+                desk.log.was(Doing::Sweep);
                 if desk.left.len() > 0 {
                     return false;
                 }
@@ -751,6 +936,7 @@ impl Course<'_> {
         desk.step = Step::Decode;
         if self.passing {
             self.give_back(at);
+            desk.log.was(Doing::GiveBack);
         }
         true
     }
@@ -789,12 +975,12 @@ impl Course<'_> {
     #[unconfined]
     fn read_and_decode(&self, at: usize, desk: &mut Desk, piece: &mut Piece) -> bool {
         let (from, to) = self.bounds(at);
-        let since = Instant::now();
         let is_there = piece.read(self.file, self.size, from, to);
-        self.reading.fetch_add(nanos(since), Ordering::Relaxed);
+        desk.log.was(Doing::Read);
         if !is_there || !desk.decode(at, piece.lines(), self.rows) {
             return false;
         }
+        desk.log.was(Doing::Decode);
         self.paging.fetch_add(desk.chunk.paging, Ordering::Relaxed);
         true
     }
@@ -934,7 +1120,7 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
     let since = Instant::now();
     let mut shelf = Shelf {
         store,
-        info: Info { format: Vec::new(), lean: Vec::new(), lean_4_38: strict, target, records: 0, bytes: size, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 },
+        info: Info::new(strict, target, size),
         nodes: Pages::zeros(count(file, size)),
         rows: 0,
         names: 1,
@@ -968,11 +1154,14 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
         shelf: Mutex::new(shelf),
         since,
         fetched: AtomicU64::new(0),
-        reading: AtomicU64::new(0),
+        asking: [AtomicU64::new(0), AtomicU64::new(0)],
         paging: AtomicU64::new(0),
+        spent: Mutex::new(Spent::NONE),
+        swept: [AtomicU64::new(0), AtomicU64::new(0)],
         whole: AtomicUsize::new(0),
         looking: AtomicUsize::new(0),
         to_the_end: when == When::ToTheEnd,
+        for_the_disk: when == When::Waiting,
         // Whoever measures with a file in memory wants it to stay there.
         passing: probed > SOON,
     };
@@ -994,13 +1183,17 @@ pub fn read_ahead<B: Beside>(file: &File, size: u64, threads: usize, target: u32
             handle.join();
         }
     });
-    let Course { shelf, failed, fetched, reading, paging, .. } = course;
+    let Course { shelf, failed, fetched, asking, paging, spent, swept, .. } = course;
     let Shelf { mut store, mut info, mut nodes, rows, names: _, ends: _ } = shelf.into_inner();
     info.decode_nanos = nanos(since);
     info.probe_nanos = probed;
     info.fetch_nanos = fetched.into_inner();
-    info.read_nanos = reading.into_inner();
     info.page_nanos = paging.into_inner();
+    info.spent = spent.into_inner();
+    let [on_processor, without] = asking;
+    info.asking = [on_processor.into_inner(), without.into_inner()];
+    let [chunks, waiting] = swept;
+    info.swept = [chunks.into_inner(), waiting.into_inner()];
     if failed.load(Ordering::Relaxed) {
         return None;
     }

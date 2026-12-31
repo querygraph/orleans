@@ -4,7 +4,7 @@
 //! `orleans check FILE`: say whether Lean's kernel takes it.
 //! `orleans compare MARK FILE`: say of each declaration that is marked as a question what both kernels say of it.
 
-use orleans_export::{CHUNK, Failure, What, read_file_by};
+use orleans_export::{CHUNK, Doing, Failure, What, read_file_by};
 use orleans_kernel::pins::{Print, forged, knows, native_names, prints};
 use orleans_kernel::{ByK0, Early, Kernels, Outcome, PATIENCE, Run, Stop, compare, replay};
 use orleans_term::{DeclKind, Fault, Store, When};
@@ -16,7 +16,7 @@ mod machine;
 #[cfg(test)]
 mod verdicts;
 
-use machine::{Times, processor};
+use machine::{NEAR, Times, far_read, processor, threads as threads_of};
 
 fn reason(what: What) -> &'static str {
     match what {
@@ -411,6 +411,8 @@ fn main() {
             };
             let read = start.elapsed().as_millis() as u64;
             let half_way = if is_told { Times::now() } else { began };
+            // Before the threads go on: one read at a time is what is to be measured.
+            let far = if is_told { (far_read(&store.nodes, NEAR), far_read(&store.nodes, store.nodes.len())) } else { (0, 0) };
             let answer = replay(&mut store, &run, threads);
             if is_told {
                 // The Arena publishes this, which is how we learn what its machine does.
@@ -423,11 +425,12 @@ fn main() {
                     info.probe_nanos / 1000,
                     info.fetch_nanos / 1000000,
                     early.len(),
-                    info.read_nanos / 1000000,
+                    info.spent.clock[Doing::Read as usize] / 1000000,
                     info.page_nanos / 1000000,
                     start.elapsed().as_millis() as u64
                 );
-                eprintln!("orleans: on {}", processor());
+                eprintln!("orleans: its threads, ms by the clock/on a processor: {}", threads_of(&info));
+                eprintln!("orleans: on {}; a far read takes {} ns within 2 MB and {} ns anywhere among the rows", processor(), far.0, far.1);
                 eprintln!("orleans: until the file was read: {}", half_way.since(&began));
                 eprintln!("orleans: then: {}", done.since(&half_way));
             }

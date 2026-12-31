@@ -1,6 +1,6 @@
 //! Resolving records into a store, and the loop that reads a file.
 
-use crate::ahead::{CHUNK, read_ahead};
+use crate::ahead::{CHUNK, Spent, read_ahead};
 use crate::record::{Batch, Record, Tag, What, decode};
 use orleans_term::{Beside, DeclKind, Fault, Nobody, Store};
 use std::fs::File;
@@ -41,12 +41,37 @@ pub struct Info {
     /// come if a thread followed the disk. 0 if there was no such thing.
     pub probe_nanos: u64,
     pub fetch_nanos: u64,
-    /// What the threads took together to read the file, and for the system to give the pages of the rows and of the table of copies.
-    pub read_nanos: u64,
+    /// What the threads took together for the system to give the pages of the rows and of the table of copies.
     pub page_nanos: u64,
+    /// What the threads that filled the store spent their time on, all together; and of the one that followed the disk, the
+    /// nanoseconds on a processor and those in which it waited for one.
+    pub spent: Spent,
+    pub asking: [u64; 2],
+    /// How many chunks had rows that waited for the chunks before, and how many such rows.
+    pub swept: [u64; 2],
 }
 
 impl Info {
+    /// Of a file of so many bytes, before anything of it is read.
+    pub fn new(lean_4_38: bool, target: u32, bytes: u64) -> Info {
+        Info {
+            format: Vec::new(),
+            lean: Vec::new(),
+            lean_4_38,
+            target,
+            records: 0,
+            bytes,
+            decode_nanos: 0,
+            resolve_nanos: 0,
+            probe_nanos: 0,
+            fetch_nanos: 0,
+            page_nanos: 0,
+            spent: Spent::NONE,
+            asking: [0; 2],
+            swept: [0; 2],
+        }
+    }
+
     /// Whether the file is of a pair of format and Lean version that Orleans is held against.
     /// For another pair the caller has to say whose kernel to answer for.
     pub fn has_oracle(&self) -> bool {
@@ -371,7 +396,7 @@ fn decode_all(bytes: &[u8], batches: &mut Vec<Batch>) {
 
 impl Reading {
     fn new(threads: usize, target: u32) -> Reading {
-        let info = Info { format: Vec::new(), lean: Vec::new(), lean_4_38: false, target, records: 0, bytes: 0, decode_nanos: 0, resolve_nanos: 0, probe_nanos: 0, fetch_nanos: 0, read_nanos: 0, page_nanos: 0 };
+        let info = Info::new(false, target, 0);
         let mut batches: Vec<Batch> = Vec::new();
         batches.push(Batch::new());
         while batches.len() < threads {

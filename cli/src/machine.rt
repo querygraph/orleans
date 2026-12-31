@@ -1,7 +1,12 @@
 //! What the machine did while Orleans ran. The Arena publishes what `check` writes to standard error, and tells
 //! nothing else about its machine.
 
+use orleans_export::{DOINGS, Doing, Info};
+use orleans_term::Pages;
+use orleans_term::expr::Node;
 use std::fs;
+use std::hint::black_box;
+use std::time::Instant;
 
 /// What `/proc/stat` has for all processors together, in ticks of 10 ms, by Linux's names. `steal` is what other machines
 /// on the same processors took.
@@ -23,6 +28,19 @@ const COUNTED: [(&str, &[u8]); COUNTS] = [
 const COUNTS: usize = 8;
 /// What a thread can wait for, by Linux's names. Linux tells for how long some thread has.
 const WAITS: [&str; 2] = ["memory", "io"];
+/// What the threads that read a file do (`Doing`), in our words: first what is work, then what they wait for.
+const DONE: [(Doing, &str); WORKS] = [
+    (Doing::Touch, "the table's pages"),
+    (Doing::Read, "the file"),
+    (Doing::Decode, "decoding"),
+    (Doing::Take, "taking chunks in"),
+    (Doing::Place, "rows"),
+    (Doing::Sweep, "rows that waited"),
+    (Doing::GiveBack, "giving the file back"),
+    (Doing::Beside, "early checks"),
+];
+const WORKS: usize = 8;
+const IDLE: [(Doing, &str); DOINGS - WORKS] = [(Doing::ForDisk, "for the disk"), (Doing::ForTake, "to take a chunk in"), (Doing::ForSweep, "for the chunks before")];
 
 /// The machine's times so far, and this process's own.
 #[derive(Clone, Copy, Drop)]
@@ -39,10 +57,13 @@ pub struct Times {
     /// Milliseconds of all its threads: in its own code, and in the system's.
     own: u64,
     system: u64,
+    /// Megabytes that it has read, and that storage had to give for it: the rest was in memory.
+    read: u64,
+    stored: u64,
 }
 
 impl Times {
-    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, counts: [0; COUNTS], waits: [0; 2], free: 0, files: 0, own: 0, system: 0 };
+    pub const NONE: Times = Times { processors: [0; KINDS], switches: 0, counts: [0; COUNTS], waits: [0; 2], free: 0, files: 0, own: 0, system: 0, read: 0, stored: 0 };
 
     pub fn now() -> Times {
         let mut processors = [0; KINDS];
@@ -73,7 +94,12 @@ impl Times {
             let rest = after_name(&stat);
             (own, system) = (10 * field(rest, 12), 10 * field(rest, 13));
         }
-        Times { processors, switches, counts, waits, free, files, own, system }
+        let (mut read, mut stored) = (0, 0);
+        if let Ok(io) = fs::read("/proc/self/io") {
+            // In the megabytes that the file's size is told in.
+            (read, stored) = (fact(&io, b"rchar: ") / 1000000, fact(&io, b"read_bytes: ") / 1000000);
+        }
+        Times { processors, switches, counts, waits, free, files, own, system, read, stored }
     }
 
     /// What has come to them since `before`, in words. Linux may take back some of the time that a processor was idle.
@@ -97,12 +123,36 @@ impl Times {
             k += 1;
         }
         text.push_str(&format!("; memory at first: {} MB free, {} MB with files", before.free, before.files));
+        text.push_str(&format!("; {} MB read, {} of them from storage", self.read.saturating_sub(before.read), self.stored.saturating_sub(before.stored)));
         text
     }
 }
 
+/// What the threads that read the file spent their time on, all together: milliseconds by the clock, and how many of them a
+/// thread had a processor for. Where the two differ, the thread waited for the disk, for memory or for a processor.
+pub fn threads(info: &Info) -> String {
+    let ms = |nanos: u64| nanos / 1000000;
+    let mut text = String::new();
+    let mut k = 0;
+    while k < WORKS {
+        let (doing, name) = DONE[k];
+        text.push_str(&format!("{}{} {}/{}", if k == 0 { "" } else { ", " }, name, ms(info.spent.clock[doing as usize]), ms(info.spent.processor[doing as usize])));
+        k += 1;
+    }
+    k = 0;
+    while k < IDLE.len() {
+        let (doing, name) = IDLE[k];
+        text.push_str(&format!("{} {} {}", if k == 0 { "; idle" } else { "," }, name, ms(info.spent.clock[doing as usize])));
+        k += 1;
+    }
+    text.push_str(&format!("; {} without a processor; {} chunks had {} rows that waited for the chunks before", ms(info.spent.queued), info.swept[0], info.swept[1]));
+    text.push_str(&format!("; the thread that asks ahead: {} on a processor, {} without one", ms(info.asking[0]), ms(info.asking[1])));
+    text
+}
+
 /// What Linux says of the first processor: its name and its speed now, how many processors its chip shows and on how many
-/// cores, how large its last cache is, whom Linux gives huge pages, and who waits for one.
+/// cores, how large its last cache is, whom Linux gives huge pages, and who waits for one. And which Linux it is: what a
+/// program can ask of it goes by that.
 pub fn processor() -> String {
     let Ok(facts) = fs::read("/proc/cpuinfo") else { return String::from("unknown") };
     let mut cache = 0;
@@ -113,16 +163,43 @@ pub fn processor() -> String {
     // The one in brackets counts.
     let huge = fs::read("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or(Vec::new());
     let made = fs::read("/sys/kernel/mm/transparent_hugepage/defrag").unwrap_or(Vec::new());
+    let linux = fs::read("/proc/sys/kernel/osrelease").unwrap_or(Vec::new());
     format!(
-        "{} at {} MHz, {} processors on {} cores, last cache {} KB, huge pages: {}, made while one waits: {}",
+        "{} at {} MHz, {} processors on {} cores, last cache {} KB, huge pages: {}, made while one waits: {}, Linux {}",
         name,
         field(line(&facts, b"cpu MHz\t\t: "), 0),
         field(line(&facts, b"siblings\t: "), 0),
         field(line(&facts, b"cpu cores\t: "), 0),
         cache,
         std::str::from_utf8(line(&huge, b"")).unwrap_or("unknown"),
-        std::str::from_utf8(line(&made, b"")).unwrap_or("unknown")
+        std::str::from_utf8(line(&made, b"")).unwrap_or("unknown"),
+        std::str::from_utf8(line(&linux, b"")).unwrap_or("unknown")
     )
+}
+
+/// How many reads `far_read` takes the mean of, and the rows of 2 MB: within that a read costs what lies past the caches, and
+/// further apart what it takes to find the page as well.
+const READS: u64 = 1000;
+pub const NEAR: usize = (2 << 20) / 24;
+
+/// What a read costs that the processor can't see coming, in nanoseconds: among the first `among` rows, each read at a place
+/// that the one before decides. This is PluPlu's measure, which the Arena's reports have of its machines.
+pub fn far_read(rows: &Pages<Node>, among: usize) -> u64 {
+    let among = if among < rows.len() { among } else { rows.len() };
+    if among == 0 || among >> 32 != 0 {
+        return 0;
+    }
+    let since = Instant::now();
+    let mut x: u64 = 1;
+    let mut k = 0;
+    while k < READS {
+        // Below `among`: both factors are below 2^32.
+        let row = rows[(((x >> 32) * among as u64) >> 32) as usize];
+        x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add((row.a as u64) << 32 | row.copy as u64).wrapping_add(k);
+        k += 1;
+    }
+    black_box(x);
+    since.elapsed().as_nanos() as u64 / READS
 }
 
 /// The milliseconds so far in which some thread waited, by `/proc/pressure`; 0 where Linux doesn't count them.
@@ -193,7 +270,9 @@ fn field(text: &[u8], gaps: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::assert;
-    use super::{KINDS, Times, after_name, fact, field, line, processor, total};
+    use orleans_term::Pages;
+    use orleans_term::expr::Node;
+    use super::{KINDS, NEAR, Times, after_name, fact, far_read, field, line, processor, total};
 
     #[test]
     fn times_come_after_the_name() {
@@ -227,5 +306,17 @@ mod tests {
         let after = Times::now();
         assert!(before.processors[0] + before.processors[2] + before.processors[3] > 0 && before.switches > 0);
         assert!(after.own >= before.own && before.since(&after).len() > 80 && processor().len() > 8);
+        assert!(after.read >= before.read && processor().contains("Linux "));
+    }
+
+    #[test]
+    fn a_far_read_is_within_the_rows() {
+        let none: Pages<Node> = Pages::zeros(0);
+        assert!(far_read(&none, NEAR) == 0);
+        // Any place past the rows would be read here: there are fewer than the reads.
+        let few: Pages<Node> = Pages::zeros(7);
+        assert!(far_read(&few, NEAR) < 1000000 && far_read(&few, 3) < 1000000);
+        let io = b"rchar: 7340032\nwchar: 12\nread_bytes: 3145728\n";
+        assert!(fact(io, b"rchar: ") == 7340032 && fact(io, b"read_bytes: ") == 3145728 && fact(io, b"wchar: ") == 12);
     }
 }
