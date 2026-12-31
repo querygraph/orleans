@@ -1928,7 +1928,9 @@ impl Cases {
                         }
                     } else if its == C_BIG {
                         met = NEXT;
-                        self.steps += self.limbs(w, &mut [0; 2]).len() as u64 / 4;
+                        // The number before it is an operation as any other: read once and written once.
+                        let n = self.limbs(w, &mut [0; 2]).len() as u64;
+                        self.steps = self.steps.saturating_add(toll(OP_SUCC, n, 1) + n / LIMBS);
                         let less = nat::sub(self.limbs(w, &mut [0; 2]), &[1]);
                         self.registers[REGISTERS] = self.big(less)?;
                     } else if its == C_FUNCTION {
