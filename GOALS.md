@@ -1919,6 +1919,12 @@ idle for 1.43 s of 46.2, or 3.1%: 1.29 s while the file was read and 0.14 s afte
 From the verdict to the end of the process, the start included, it took 0.23 s there: one thread gives 3 GB of small pages back. Unmapping them in parts by several threads can't help, since Linux lets one unmap at a time;
 `madvise(MADV_DONTNEED)` goes side by side, and Rattle's library has none.
 
+**Proofs by computation, 2026-12-30** (section 20 of DESIGN.md; `4213c8a`). Where a proof runs a program, K2 finds the program's states by its own rules and goes from one to the next with registers, and doesn't make a value for every step.
+On the VM, one run each, with other work beside it: `perf/magma-list-deep-n36` takes 0.66 s where `51edb40` takes 42.9, and 23 MB, not 5.2 GB; `perf/magma-list-pair-n21` 0.49 and 20.6 s; `perf/magma-string-pair-n9` 0.40 and 6.5 s. Mathlib gains nothing: 155.0 G
+instructions on one thread where it was 154.8, and on GitHub's machines, with the file from the disk and 16 rounds each, +0.12 ± 0.16, -0.12 ± 0.06 and -0.14 ± 0.10 s. No verdict changed on the Arena's 505 tests, and both kernels agree on every
+declaration of both Mathlibs. A trial build let a file with a `String` of its own that has two constructors prove `False`. A reader who hadn't
+written it found that, and three ways to take all memory or to crash, after all checks had passed (claims 24 to 26); `tests/computation` has the file. With 3,500 variables for K2 itself and not 4,006, the Arena's `app-lam` went to K0 and took 6 s for 0.06: `tools/arena-slower.sh` showed it.
+
 **Lean's kernel after 4.38.0-rc2**, read on 28 December up to `af6fc3207d`: 20 commits. Orleans follows rc2, and so has none of the three that change a verdict:
 
 - #17319 hides the value of a `have` (a `let` with `nondep`) from its body, so it is checked as a function applied to that value. Our terms keep the mark (`NONDEP`), and neither kernel looks at it.
@@ -1964,10 +1970,7 @@ Its reader takes a file with N threads and not 2 N + 4: 15.4 s of processor time
    may only say "equal", and each needs its proof.
 5. **Tools before tricks**: `tools/arena-slower.sh` names the tests that a new build takes much longer for; a build that computes every memo hit again; both projects'
    710 crafted files, as they are and as format 3.2, in the repository's own checks.
-6. **Proofs by computation**: of the 63 s that all of the Arena's tests take there, 23 s are eleven small files in which one proof runs a program (`reachability`, `perf/magma-…`, `perf/gf3-matrix-product`,
-   and six wrong ones). K2 makes a value for every step of it, and gives most of them to K0. A trial machine that evaluates closed terms in a heap of its own takes `perf/magma-list-deep-n36` from 40 s to 9, and
-   `perf/magma-string-pair-n9` from 3 s to 47. Another, on branch `cases`, finds a program's states by K2's own rules and takes them from 40 s to 0.4 and from 4 s to 0.3 (section 20 of DESIGN.md there). Astra's
-   review is suspended since 29 December, so it can land once all checks and a reader who didn't write it find nothing.
+6. **Proofs by computation** (section 20 of DESIGN.md) are in for a closed `Bool` against `Bool.true`. What gains nothing yet: other comparisons, which `reachability` needs, and `perf/gf3-matrix-product`.
 7. **`num-bigint` in the den** (G7): make Rox give `adc` a portable body.
 8. **Mathlib**: both Leans' exports are in the container and accepted, by K0 alone too. K0's memory on it is 11.6 GB with four threads, too much for the Arena's machine if it ever had to do all.
 9. `rat run --with FILE` is in rat's `main`: try it on Mathlib's file, and see what `tools/bench.sh` can

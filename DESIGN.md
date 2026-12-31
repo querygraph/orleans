@@ -1254,9 +1254,9 @@ and with the quotient moved, on three builds, and each accepts the three and no 
 Files of format 3.2 are checked as before: the same answers as by `cdbd67e` on the Arena's 505 tests, the 114 cases of `tools/cases.sh` and lojok's 3,336 files; of 49,841 broken copies and 1,760 files with their
 declarations moved, none is accepted that Lean 4.38 refuses; both kernels agree on every declaration of Lean 4.38's `Lean` and of `mathlib`, which takes 166.5 G instructions on 2 threads, where `cdbd67e` takes 166.2.
 
-## 20. Proofs by computation (2026-12-27): a trial, for review
+## 20. Proofs by computation (begun 2026-12-27, in use since 2026-12-30)
 
-Nothing of this is on `main`. It is on the branch `cases` (`kernel/src/k2/cases.rt`), where it takes 2^26 steps for one question at most; `ORLEANS_CASES=0` turns it off.
+The code is in `kernel/src/k2/cases.rt`. It takes 2^26 steps for one declaration at most; `ORLEANS_CASES=0` turns it off.
 
 ### 20.1 Why
 
@@ -1329,7 +1329,7 @@ In `K2::same_new`, for a closed value against `Bool.true`, after K2 itself has t
     But rule K compares, and one variable stands for all data that is left out: `T n` and `T m` are the same value then, and a cast from one to the other would go through though Lean stops there. With an axiom that says that two such types are equal
     a false statement could follow. So `K2::iota` doesn't compare what names that variable (`leaves_out`), here or in any reduction that K2 does on the way. Proofs may be compared by their one variable: what a proof proves is said by the function that it is given to and by
     the arguments before it, which have been found equal by then. This was missing in the first version with rule K; found when this claim was read again, before anything was built.
-22. **Nothing of a state gets into K2's own values.** Its variables have numbers from 3,500 on, and K2 stops where one of its own would get there (`Heap::fresh`). The variable that stands for every proof has a
+22. **Nothing of a state gets into K2's own values.** Its variables have numbers from 4,006 on, and K2 stops where one of its own would get there (`Heap::fresh`). The variable that stands for every proof has a
     proposition for its type of which K2 takes whatever is applied to a proof of it for another proof, so nothing else may ever be that variable. The first version let K2's own numbers go on to 4,093, so a theorem under 3,500 binders
     `Prop` could have met it; found when this claim was written down. What K2 keeps for a value is kept by the value, so what it finds for one with registers is never
     taken for one without.
