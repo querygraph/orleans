@@ -1188,7 +1188,7 @@ sleeps for 100 microseconds and looks again. For `When::Idle` and `When::ToTheEn
 
 | | The rule against an early check at every wait | against none |
 |---|---:|---:|
-| Memory as in the Arena, two machines, 24 rounds, 15.0 and 16.5 s | −0.39 ± 0.07 | +0.08 ± 0.09 |
+| Memory as in the Arena, three machines, 36 rounds, 15.0 to 17.6 s | −0.47 ± 0.06 | +0.06 ± 0.09 |
 | Empty memory, 8 rounds, 14.0 s | −0.35 ± 0.04 | +0.16 ± 0.04 |
 | A disk that takes 11.7 s to give the file, 10 rounds, 17.4 s | −0.01 ± 0.05 | −3.42 ± 0.05 |
 
