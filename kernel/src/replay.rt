@@ -1648,8 +1648,13 @@ pub fn replay(store: &mut Store, run: &Run, threads: usize) -> Result<Answer, St
     let threads = if threads == 0 { 1 } else { threads };
     let k2 = run.kernels != Kernels::K0;
     // Where K2 checks, K0 has little to do but the inductive types.
+    // For a trial: `ORLEANS_ORDER=file` leaves the light records in the file's order (`Plan::order_light`).
+    let by_types = match std::env::var("ORLEANS_ORDER") {
+        Ok(text) => text != "file",
+        Err(_) => true,
+    };
     let short = prepare(store, threads, run.kernels != Kernels::K2First, |store| {
-        if k2 { plan(store, threads, run.v438, true, true, run.early, run.slow) } else { None }
+        if k2 { plan(store, threads, run.v438, by_types, true, run.early, run.slow) } else { None }
     });
     let store: &Store = store;
     let mut disputed = 0;
